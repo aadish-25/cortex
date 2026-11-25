@@ -18,6 +18,7 @@ from backend.models.document_log import DocumentProcessingLog
 from backend.models.enums import AuditCategory, CLEARANCE_RANK, ClearanceLevel, DocumentStatus, Role
 from backend.models.user import User
 from backend.services.auth.audit_service import log_audit_event
+from backend.services.vector.vector_service import purge_superseded_versions
 
 logger = logging.getLogger(__name__)
 
@@ -161,19 +162,16 @@ async def finalize_document_activation(
     if qdrant_client is None:
         from backend.db.qdrant import get_qdrant_client
         qdrant_client = get_qdrant_client()
-    for older_doc in old_versions:
-        # SQL row and Qdrant payload must agree; otherwise stale versions remain searchable.
+    # Collect superseded revision UUIDs (each upload creates a distinct Document.id UUID)
+    superseded_ids = [older_doc.id for older_doc in old_versions]
+    if superseded_ids:
         try:
-            qdrant_client.set_payload(
-                collection_name=settings.QDRANT_COLLECTION,
-                payload={"is_live": False},
-                points=models.Filter(
-                    must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(older_doc.id)))]
-                ),
-            )
+            purge_superseded_versions(qdrant_client, superseded_ids)
         except Exception:
-            logger.exception("Failed to deactivate old Qdrant version document_id=%s", older_doc.id)
-            raise
+            # Non-fatal: row deactivation proceeds in SQL; sweeper reverse pass cleans orphans.
+            logger.warning("Failed to purge superseded Qdrant vectors for %s", superseded_ids)
+
+    for older_doc in old_versions:
         older_doc.is_live = False
         if older_doc.status == DocumentStatus.UPDATING:
             older_doc.status = DocumentStatus.ACTIVE
