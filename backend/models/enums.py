@@ -52,6 +52,7 @@ class TicketPriority(str, Enum):
 
 class ActionDraftStatus(str, Enum):
     PENDING = "PENDING"
+    CONFIRMING = "CONFIRMING"  # Intermediate: Jira dispatch in-flight (prevents concurrent double-confirm)
     CONFIRMED = "CONFIRMED"
     DISCARDED = "DISCARDED"
     EXPIRED = "EXPIRED"
