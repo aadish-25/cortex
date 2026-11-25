@@ -10,12 +10,13 @@ Performs bidirectional consistency checks between PostgreSQL and Qdrant:
      no longer exists or is no longer marked is_live=True.
 
 Guarded by Redis Distributed Lock ('cortex:lock:reconcile_lock') with a 60s TTL
-to prevent concurrent execution across multi-worker deployments.
+and an owner token for safe release (prevents a process from deleting another
+worker's lock after TTL expiry).
 """
 
 import logging
 import uuid
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from qdrant_client import QdrantClient, models
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,6 +34,73 @@ logger = logging.getLogger(__name__)
 
 RECONCILE_LOCK_KEY = "cortex:lock:reconcile_lock"
 RECONCILE_LOCK_TTL = 60  # seconds
+SCROLL_BATCH_SIZE = 200  # Points per Qdrant scroll page
+
+# Lua script: atomically release lock only if owner token matches
+_RELEASE_LOCK_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
+end
+"""
+
+
+async def _acquire_lock(redis, lock_key: str, ttl: int) -> Optional[str]:
+    """
+    Acquire a distributed Redis lock with an owner token.
+    Returns the owner token string on success, None if lock is already held.
+    """
+    token = str(uuid.uuid4())
+    acquired = await redis.set(lock_key, token, nx=True, ex=ttl)
+    return token if acquired else None
+
+
+async def _release_lock(redis, lock_key: str, owner_token: str) -> bool:
+    """
+    Atomically release a Redis lock only if our owner token still matches.
+    Returns True if released, False if the lock had expired and was claimed by another worker.
+    """
+    try:
+        result = await redis.eval(_RELEASE_LOCK_LUA, 1, lock_key, owner_token)
+        return bool(result)
+    except Exception as exc:
+        logger.warning("Failed to release reconcile lock '%s': %s", lock_key, exc)
+        return False
+
+
+async def _scroll_all_points(qdrant_client: QdrantClient, collection_name: str) -> List[Any]:
+    """
+    Paginate through all points in a Qdrant collection using the scroll API.
+    Fetches SCROLL_BATCH_SIZE points per page until exhausted.
+    """
+    all_points: List[Any] = []
+    offset = None
+
+    while True:
+        scroll_kwargs: Dict[str, Any] = {
+            "collection_name": collection_name,
+            "limit": SCROLL_BATCH_SIZE,
+            "with_payload": True,
+            "with_vectors": False,
+        }
+        if offset is not None:
+            scroll_kwargs["offset"] = offset
+
+        try:
+            scroll_res = qdrant_client.scroll(**scroll_kwargs)
+        except Exception as exc:
+            logger.warning("Qdrant scroll failed at offset=%s: %s", offset, exc)
+            break
+
+        points, next_offset = scroll_res if isinstance(scroll_res, tuple) else (scroll_res[0], scroll_res[1] if len(scroll_res) > 1 else None)
+        all_points.extend(points)
+
+        if not next_offset:
+            break
+        offset = next_offset
+
+    return all_points
 
 
 async def run_reconciliation_sweeper(
@@ -41,20 +109,24 @@ async def run_reconciliation_sweeper(
 ) -> Dict[str, Any]:
     """
     Executes bidirectional reconciliation between PostgreSQL and Qdrant under a Redis lock.
+    Fail-closed: if Redis is unavailable, skips the sweep to prevent concurrent corruption.
     """
     redis = get_redis_client()
-    lock_acquired = False
 
-    # Attempt to acquire non-blocking distributed lock
-    if redis is not None:
-        try:
-            acquired = await redis.set(RECONCILE_LOCK_KEY, "locked", nx=True, ex=RECONCILE_LOCK_TTL)
-            if not acquired:
-                logger.info("Reconciliation sweeper skipped: lock '%s' is held by another worker.", RECONCILE_LOCK_KEY)
-                return {"status": "SKIPPED", "reason": "Distributed lock already held"}
-            lock_acquired = True
-        except Exception as exc:
-            logger.warning("Redis lock acquisition failed (proceeding without lock): %s", exc)
+    # Fail-closed: require Redis for distributed lock
+    if redis is None:
+        logger.warning("Reconciliation sweeper skipped: Redis unavailable (fail-closed mode).")
+        return {"status": "SKIPPED", "reason": "Redis unavailable — fail-closed"}
+
+    owner_token: Optional[str] = None
+    try:
+        owner_token = await _acquire_lock(redis, RECONCILE_LOCK_KEY, RECONCILE_LOCK_TTL)
+        if owner_token is None:
+            logger.info("Reconciliation sweeper skipped: lock '%s' is held by another worker.", RECONCILE_LOCK_KEY)
+            return {"status": "SKIPPED", "reason": "Distributed lock already held"}
+    except Exception as exc:
+        logger.warning("Redis lock acquisition failed (aborting sweep — fail-closed): %s", exc)
+        return {"status": "SKIPPED", "reason": f"Lock acquisition error: {exc}"}
 
     try:
         stats: Dict[str, Any] = {
@@ -80,7 +152,6 @@ async def run_reconciliation_sweeper(
 
         for doc in active_docs:
             try:
-                # Probe Qdrant for at least 1 chunk belonging to this doc_id
                 filter_cond = models.Filter(
                     must=[
                         models.FieldCondition(
@@ -108,34 +179,25 @@ async def run_reconciliation_sweeper(
 
         # -------------------------------------------------------------------
         # 2. Reverse Pass: Qdrant Vectors -> Active SQL Document Existence
+        #    Uses paginated scroll to avoid loading all points into memory at once.
         # -------------------------------------------------------------------
         try:
-            # Scroll points in Qdrant to detect orphaned vectors
-            # (Limit scroll to batch of 500 to keep memory bounded)
-            scroll_res = qdrant_client.scroll(
-                collection_name=settings.QDRANT_COLLECTION,
-                limit=500,
-                with_payload=True,
-                with_vectors=False,
-            )
-            points = scroll_res[0] if scroll_res else []
-            orphan_point_ids: List[Any] = []
+            all_points = await _scroll_all_points(qdrant_client, settings.QDRANT_COLLECTION)
 
-            for p in points:
-                payload = p.payload or {}
-                p_doc_id = payload.get("doc_id")
-                # If point has doc_id not in active_doc_ids, it is an orphan
-                if p_doc_id and str(p_doc_id) not in active_doc_ids:
-                    orphan_point_ids.append(p.id)
+            orphan_ids: List[str] = []
+            for point in all_points:
+                payload = point.payload or {}
+                doc_id = payload.get("doc_id") or payload.get("document_id")
+                if doc_id and str(doc_id) not in active_doc_ids:
+                    orphan_ids.append(str(point.id))
 
-            if orphan_point_ids:
-                logger.info("Sweeper: Purging %d orphan points from Qdrant collection '%s'", len(orphan_point_ids), settings.QDRANT_COLLECTION)
+            if orphan_ids:
                 qdrant_client.delete(
                     collection_name=settings.QDRANT_COLLECTION,
-                    points_selector=models.PointIdsList(points=orphan_point_ids),
+                    points_selector=models.PointIdsList(points=orphan_ids),
                 )
-                stats["orphan_points_purged"] = len(orphan_point_ids)
-
+                stats["orphan_points_purged"] = len(orphan_ids)
+                logger.info("Sweeper: Purged %d orphan Qdrant points.", len(orphan_ids))
         except Exception as exc:
             logger.warning("Reverse sweep Qdrant scroll failed: %s", exc)
             stats["errors"].append(f"Reverse sweep failed: {exc}")
@@ -166,12 +228,14 @@ async def run_reconciliation_sweeper(
         return stats
 
     finally:
-        # Release distributed lock
-        if lock_acquired and redis is not None:
-            try:
-                await redis.delete(RECONCILE_LOCK_KEY)
-            except Exception as exc:
-                logger.warning("Failed to release reconcile lock '%s': %s", RECONCILE_LOCK_KEY, exc)
+        # Safe release: only deletes the lock if our token still matches
+        if owner_token and redis is not None:
+            released = await _release_lock(redis, RECONCILE_LOCK_KEY, owner_token)
+            if not released:
+                logger.warning(
+                    "Sweeper lock '%s' could not be released (may have expired and been acquired by another worker).",
+                    RECONCILE_LOCK_KEY,
+                )
 
 
 async def reconcile_user_memories(
@@ -183,6 +247,7 @@ async def reconcile_user_memories(
       1. Retries rows with `sync_status = pending_upsert`.
       2. Retries rows with `sync_status = pending_delete`.
       3. Purges orphan vectors in Qdrant whose ID is not an active PostgreSQL memory.
+         Uses paginated scroll to handle large memory collections.
     """
     mem_stats: Dict[str, Any] = {
         "upserted": 0,
@@ -220,6 +285,7 @@ async def reconcile_user_memories(
             await session.commit()
 
         # 3. Reverse pass: purge Qdrant points not active in PostgreSQL
+        #    Paginated scroll to handle large memory collections.
         if qdrant_client.collection_exists(settings.QDRANT_USER_MEMORIES_COLLECTION):
             active_ids = {
                 str(mid)
@@ -229,16 +295,10 @@ async def reconcile_user_memories(
                     )
                 ).scalars().all()
             }
-            scroll_res = qdrant_client.scroll(
-                collection_name=settings.QDRANT_USER_MEMORIES_COLLECTION,
-                limit=500,
-                with_payload=True,
-                with_vectors=False,
-            )
-            points = scroll_res[0] if scroll_res else []
+            all_mem_points = await _scroll_all_points(qdrant_client, settings.QDRANT_USER_MEMORIES_COLLECTION)
             orphan_ids = [
                 str(p.id)
-                for p in points
+                for p in all_mem_points
                 if (p.payload or {}).get("user_id") and str(p.id) not in active_ids
             ]
             if orphan_ids and await memory_store._delete_qdrant_points(qdrant_client, orphan_ids):
