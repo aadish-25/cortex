@@ -11,7 +11,7 @@ class Ticket(SQLModel, table=True):
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     user_id: uuid.UUID = Field(foreign_key="users.id", index=True)
-    draft_id: Optional[uuid.UUID] = Field(default=None, foreign_key="action_drafts.id", nullable=True)
+    draft_id: Optional[uuid.UUID] = Field(default=None, foreign_key="action_drafts.id", nullable=True, unique=True, index=True)
     title: str
     description: str
     department: str
