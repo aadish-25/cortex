@@ -359,9 +359,16 @@ class RateLimiter:
                 try:
                     reset_time = float(val)
                     if reset_time > now:
-                        penalty_seconds = reset_time - now
+                        # Clamp far-future clock skew to max 1 hour so a corrupted header
+                        # cannot wedge the provider across workers.
+                        penalty_seconds = min(3600.0, reset_time - now)
+                    elif reset_time > 1_000_000_000:
+                        # Unix epoch timestamp <= now (clock skew / window boundary).
+                        # Never assign the raw epoch (~1.7e9s / 55 years); clamp to 1s.
+                        penalty_seconds = max(1.0, reset_time - now)
                     else:
-                        penalty_seconds = reset_time
+                        # Relative second hint or non-positive reset header, bounded to [1s, 300s].
+                        penalty_seconds = min(300.0, max(1.0, reset_time)) if reset_time > 0 else 5.0
                 except ValueError:
                     penalty_seconds = 3.0
 
