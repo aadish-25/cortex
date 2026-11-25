@@ -76,8 +76,9 @@ async def test_sweeper_forward_pass_flags_missing_vectors(async_session_factory)
             assert doc.status == DocumentStatus.UPDATING
             assert doc.is_live is False
 
-            # Lock should be deleted in finally block
-            mock_redis.delete.assert_called_with(RECONCILE_LOCK_KEY)
+            # Lock should be released atomically via Lua script (not unsafe unconditional DEL)
+            mock_redis.eval.assert_called_once()
+            mock_redis.delete.assert_not_called()
 
 
 @pytest.mark.asyncio
