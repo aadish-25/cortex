@@ -493,18 +493,45 @@ async def rollback_document_version(session: AsyncSession, doc_id: uuid.UUID) ->
     from qdrant_client import models
     client = get_qdrant_client()
 
-    # Fail closed: make all versions inactive, then activate exactly one prior version.
+    # Fail closed: make all versions inactive, then activate (or re-index if purged) prior version.
     for version in versions:
         client.set_payload(
             collection_name=settings.QDRANT_COLLECTION,
             payload={"is_live": False},
             points=models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(version.id))) ]),
         )
-    client.set_payload(
-        collection_name=settings.QDRANT_COLLECTION,
-        payload={"is_live": True},
-        points=models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(previous.id))) ]),
-    )
+    prev_filter = models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(previous.id))) ])
+    count_res = client.count(collection_name=settings.QDRANT_COLLECTION, count_filter=prev_filter, exact=False)
+    if getattr(count_res, "count", 0) == 0 and previous.storage_path:
+        from pathlib import Path
+        source_path = Path(previous.storage_path)
+        if source_path.is_file():
+            from backend.services.ingestion.ingestion_service import parse_file
+            from backend.services.ingestion.chunking_service import chunk_sections
+            from backend.services.vector.vector_service import index_document_chunks
+            sections = parse_file(previous.filename, source_path.read_bytes())
+            chunks = chunk_sections(
+                sections=sections,
+                title=previous.title,
+                version=previous.version,
+                department=previous.department,
+            )
+            if chunks:
+                index_document_chunks(
+                    client=client,
+                    document_id=previous.id,
+                    version=previous.version,
+                    department=previous.department,
+                    clearance_level=previous.clearance_level,
+                    chunks=chunks,
+                    is_live=True,
+                )
+    else:
+        client.set_payload(
+            collection_name=settings.QDRANT_COLLECTION,
+            payload={"is_live": True},
+            points=prev_filter,
+        )
 
     for version in versions:
         version.is_live = version.id == previous.id

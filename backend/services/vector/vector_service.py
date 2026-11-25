@@ -89,16 +89,49 @@ def index_document_chunks(
     return len(points)
 
 
+def purge_superseded_versions(
+    client: QdrantClient,
+    superseded_ids: List[uuid.UUID],
+    collection_name: Optional[str] = None,
+) -> int:
+    """
+    Purges Qdrant vectors belonging to superseded document version UUIDs.
+    Because each uploaded document revision receives its own document_id UUID,
+    deactivating older versions requires matching against all superseded IDs.
+    """
+    if not superseded_ids:
+        return 0
+
+    target_collection = collection_name or settings.QDRANT_COLLECTION
+    id_strings = [str(uid) for uid in superseded_ids]
+    client.delete(
+        collection_name=target_collection,
+        points_selector=models.FilterSelector(
+            filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchAny(any=id_strings),
+                    )
+                ]
+            )
+        ),
+    )
+    logger.info("Purged superseded Qdrant vectors for %d document version(s).", len(id_strings))
+    return len(id_strings)
+
+
 def activate_document_version(
     client: QdrantClient,
     document_id: uuid.UUID,
     active_version: int,
+    superseded_ids: Optional[List[uuid.UUID]] = None,
     collection_name: Optional[str] = None,
 ) -> None:
     """
     Atomic version flip switchover (Decision D4):
     1. Sets is_live = True for all chunks of active_version.
-    2. Purges (deletes) all older chunks for this document.
+    2. Purges (deletes) all older chunks for this document_id and any superseded_ids.
     """
     target_collection = collection_name or settings.QDRANT_COLLECTION
     doc_id_str = str(document_id)
@@ -121,7 +154,7 @@ def activate_document_version(
         ),
     )
 
-    # Step 2: Delete old version chunks (version != active_version)
+    # Step 2: Delete any older-version chunks sharing this document_id
     client.delete(
         collection_name=target_collection,
         points_selector=models.FilterSelector(
@@ -141,6 +174,11 @@ def activate_document_version(
             )
         ),
     )
+
+    # Step 3: Purge chunks belonging to prior document revisions (distinct UUIDs)
+    if superseded_ids:
+        purge_superseded_versions(client, superseded_ids, collection_name=target_collection)
+
     logger.info(
         "Activated document %s v%d: is_live flipped to True, older versions purged.",
         document_id,
