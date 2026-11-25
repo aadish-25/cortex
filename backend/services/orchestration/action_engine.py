@@ -5,6 +5,7 @@ import re
 from typing import Any, Dict, Optional, Tuple
 import uuid
 
+from sqlalchemy import select as sa_select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, or_, select
@@ -98,7 +99,7 @@ class ActionEngine:
     Coordinates:
       1. Action feasibility evaluation (Anti-frivolous filter)
       2. 15-minute expiring ActionDraft preparation
-      3. Idempotent confirmation with live Jira Cloud dispatch
+      3. Row-locked, two-phase confirmation with live Jira Cloud dispatch
       4. PostgreSQL Ticket record persistence and status transitions
     """
 
@@ -147,58 +148,85 @@ class ActionEngine:
     ) -> ActionDraftResponse:
         """
         Evaluates operational feasibility and creates a 15-minute expiring ActionDraft.
+        Enforces strict taxonomy validation and auto-populates domain context.
         """
-        guard_result = await action_guard.evaluate(
+        feasibility = await action_guard.evaluate_feasibility(
             query=request.query,
-            department_hint=request.department,
-            taxonomy_hint=request.taxonomy_tier,
+            user_department=request.department or user.department,
+            context=request.context,
         )
 
-        if not guard_result.is_feasible:
-            logger.info("ActionDraft rejected by ActionGuard for user_id=%s", user.id)
-            raise ActionInfeasibleError(guard_result.refusal_reason)
+        if not feasibility.is_feasible:
+            logger.info(
+                "Action request rejected by anti-frivolous filter for user %s: %s",
+                user.email,
+                feasibility.rejection_reason,
+            )
+            raise ActionInfeasibleError(
+                feasibility.rejection_reason or "Request lacks clear operational merit for ticketing."
+            )
 
-        target_project = jira_service.resolve_project_key(guard_result.department)
+        target_dept = (
+            request.department
+            or feasibility.suggested_department
+            or user.department
+            or "Engineering"
+        )
+        target_project = jira_service.resolve_project_key(target_dept)
+
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES)
 
-        # Merge domain fields
-        merged_domain = dict(guard_result.domain_fields)
-        if request.domain_fields:
-            merged_domain.update(request.domain_fields)
-
-        final_priority = request.priority or guard_result.priority or TicketPriority.MEDIUM
-        final_taxonomy = request.taxonomy_tier or guard_result.taxonomy_tier or TicketTaxonomy.SERVICE_REQUEST
+        title = request.title or feasibility.suggested_title or request.query[:80].strip()
+        description = request.description or request.query
 
         payload = ActionDraftPayload(
-            department=guard_result.department,
+            department=target_dept,
             project_key=target_project,
-            taxonomy_tier=final_taxonomy,
-            title=guard_result.title,
-            description=guard_result.description,
-            priority=final_priority,
-            domain_fields=merged_domain,
+            taxonomy_tier=request.taxonomy_tier or feasibility.suggested_taxonomy,
+            title=title,
+            description=description,
+            priority=request.priority or feasibility.suggested_priority,
+            domain_fields=request.domain_fields or {},
             status=ActionDraftStatus.PENDING,
+            feasibility_reason=feasibility.rejection_reason,
         )
 
         draft = ActionDraft(
             user_id=user.id,
-            action_type="RAISE_TICKET",
+            action_type=request.action_type,
             payload=payload.model_dump_json(),
             expires_at=expires_at,
             is_committed=False,
             created_at=now,
         )
-
         session.add(draft)
+
+        # Log audit trail
+        audit_log = AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CREATED",
+            category=AuditCategory.WORKFLOW,
+            status_code=201,
+            details=json.dumps({
+                "draft_id": str(draft.id),
+                "department": target_dept,
+                "project_key": target_project,
+                "taxonomy": payload.taxonomy_tier.value,
+            }),
+            created_at=now,
+        )
+        session.add(audit_log)
+
         await session.commit()
         await session.refresh(draft)
 
         logger.info(
-            "Created ActionDraft %s for user %s (Project: %s, TTL: 15m)",
+            "Created ActionDraft %s for user %s (dept=%s, project=%s)",
             draft.id,
             user.email,
             target_project,
+            target_dept,
         )
 
         return self._to_response(draft)
@@ -235,7 +263,7 @@ class ActionEngine:
         domain_fields: Optional[Dict[str, Any]] = None,
     ) -> ActionDraftResponse:
         """Updates fields of a pending ActionDraft before user commits it."""
-        stmt = select(ActionDraft).where(ActionDraft.id == draft_id)
+        stmt = sa_select(ActionDraft).where(ActionDraft.id == draft_id).with_for_update()
         result = await session.execute(stmt)
         draft = result.scalar_one_or_none()
 
@@ -245,7 +273,8 @@ class ActionEngine:
         if draft.user_id != user.id and user.role != Role.ADMIN:
             raise DraftAccessDeniedError("Access denied: You cannot edit an action draft belonging to another user.")
 
-        if draft.is_committed:
+        payload = draft.parsed_payload
+        if draft.is_committed or payload.status == ActionDraftStatus.CONFIRMING:
             raise ActionError("Cannot edit a draft that has already been confirmed.")
 
         now = datetime.now(timezone.utc)
@@ -255,7 +284,6 @@ class ActionEngine:
         if now > expires_at:
             raise DraftExpiredError(f"Action draft {draft_id} has expired.")
 
-        payload = draft.parsed_payload
         if title is not None and title.strip():
             payload.title = title.strip()
         if description is not None:
@@ -281,13 +309,15 @@ class ActionEngine:
         draft_id: uuid.UUID,
     ) -> Tuple[Ticket, ActionDraftResponse]:
         """
-        Confirms an ActionDraft:
+        Confirms an ActionDraft with row-level locking and two-phase commit:
+          - Locks draft row via SELECT ... FOR UPDATE to serialize concurrent confirms
+          - Rejects double-confirm while status == CONFIRMING; returns existing Ticket if committed
           - Enforces strict 15-minute TTL (throws DraftExpiredError if expired)
-          - Enforces idempotency (if already committed, returns existing ticket)
-          - Creates ticket in live Jira Cloud
-          - Persists Ticket in PostgreSQL and updates ActionDraft status to CONFIRMED
+          - Persists Ticket (OUTBOX_PENDING) and CONFIRMING draft before calling Jira so a crash
+            never creates an orphaned external Jira issue without a local DB record
+          - Updates Ticket and Draft atomically once Jira responds
         """
-        stmt = select(ActionDraft).where(ActionDraft.id == draft_id)
+        stmt = sa_select(ActionDraft).where(ActionDraft.id == draft_id).with_for_update()
         result = await session.execute(stmt)
         draft = result.scalar_one_or_none()
 
@@ -296,6 +326,10 @@ class ActionEngine:
 
         if draft.user_id != user.id and user.role != Role.ADMIN:
             raise DraftAccessDeniedError("Access denied: You cannot confirm an action draft belonging to another user.")
+
+        payload_check = draft.parsed_payload
+        if payload_check.status == ActionDraftStatus.CONFIRMING:
+            raise ActionError("Action draft is already being confirmed by a concurrent request. Please wait.")
 
         # 1. Idempotency Check: if already committed, return the existing ticket
         if draft.is_committed:
@@ -323,9 +357,46 @@ class ActionEngine:
                 f"Action draft {draft_id} has expired (TTL 15 minutes exceeded). Please create a new draft."
             )
 
-        # 3. Create Ticket in Jira Cloud (with graceful fallback to internal unique allocation)
+        # 3. Two-Phase Phase 1: Transition draft to CONFIRMING + persist Ticket shell (OUTBOX_PENDING)
+        #    Committed BEFORE Jira I/O so concurrent requests fail fast and crashes never orphan Jira issues.
         payload = draft.parsed_payload
-        jira_url = None
+        payload.status = ActionDraftStatus.CONFIRMING
+        draft.set_payload(payload)
+        session.add(draft)
+
+        ticket = Ticket(
+            user_id=user.id,
+            draft_id=draft.id,
+            title=payload.title,
+            description=payload.description,
+            department=payload.department,
+            status=TicketStatus.OUTBOX_PENDING,
+            jira_key=None,
+            created_at=now,
+        )
+        session.add(ticket)
+
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            # Concurrent transaction already created the Ticket for this draft_id
+            existing_res = await session.execute(select(Ticket).where(Ticket.draft_id == draft_id))
+            existing_ticket = existing_res.scalar_one_or_none()
+            draft_res = await session.execute(select(ActionDraft).where(ActionDraft.id == draft_id))
+            refreshed_draft = draft_res.scalar_one_or_none()
+            if existing_ticket and refreshed_draft:
+                if refreshed_draft.parsed_payload.status == ActionDraftStatus.CONFIRMING:
+                    raise ActionError("Action draft is already being confirmed by a concurrent request. Please wait.")
+                return existing_ticket, self._to_response(refreshed_draft)
+            raise ActionError("Action draft confirmation conflicted with a concurrent request.")
+
+        await session.refresh(ticket)
+        await session.refresh(draft)
+
+        # 4. Two-Phase Phase 2: Dispatch to Jira Cloud
+        jira_url: Optional[str] = None
+        jira_key: Optional[str] = None
         ticket_status = TicketStatus.CREATED
         try:
             jira_res = await jira_service.create_issue(
@@ -343,77 +414,53 @@ class ActionEngine:
             jira_url = jira_res.get("url")
             jira_key = f"Jira-{raw_key}" if raw_key and not raw_key.startswith("Jira-") else raw_key
         except Exception as e:
-            logger.warning("Live Jira API dispatch unavailable or failed (%s). Falling back to internal unique allocation.", e)
+            logger.warning(
+                "Live Jira API dispatch unavailable or failed (%s). Ticket %s queued as OUTBOX_PENDING.",
+                e,
+                ticket.id,
+            )
             jira_key = None
+            jira_url = None
             ticket_status = TicketStatus.OUTBOX_PENDING
 
-        if not jira_key:
-            jira_key = await allocate_unique_ticket_key(session, payload.project_key, payload.department)
+        # 5. Finalize Ticket & Draft state in PostgreSQL
+        ticket.status = ticket_status
+        ticket.jira_key = jira_key
+        session.add(ticket)
 
-        # 4. Commit Ticket in PostgreSQL with Atomic Concurrency Collision Retry Loop
-        max_retries = 5
-        ticket = None
-        for attempt in range(max_retries):
-            try:
-                ticket = Ticket(
-                    user_id=user.id,
-                    draft_id=draft.id,
-                    title=payload.title,
-                    description=payload.description,
-                    department=payload.department,
-                    status=ticket_status,
-                    jira_key=jira_key,
-                    created_at=now,
-                )
-                session.add(ticket)
+        draft.is_committed = True
+        payload.status = ActionDraftStatus.CONFIRMED
+        payload.jira_key = jira_key
+        payload.jira_url = jira_url
+        draft.set_payload(payload)
+        session.add(draft)
 
-                # 5. Mark Draft Committed
-                draft.is_committed = True
-                payload.status = ActionDraftStatus.CONFIRMED
-                payload.jira_key = jira_key
-                payload.jira_url = jira_url or f"https://weareinterns.atlassian.net/browse/{jira_key}"
-                draft.set_payload(payload)
-                session.add(draft)
+        audit_log = AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CONFIRMED",
+            category=AuditCategory.WORKFLOW,
+            status_code=201,
+            details=json.dumps({
+                "draft_id": str(draft.id),
+                "ticket_id": str(ticket.id),
+                "jira_key": jira_key,
+                "status": ticket_status.value,
+                "project_key": payload.project_key,
+                "department": payload.department,
+            }),
+            created_at=now,
+        )
+        session.add(audit_log)
 
-                # 6. Audit Trail Logging
-                audit_log = AuditLog(
-                    user_id=user.id,
-                    event_tag="ACTION_DRAFT_CONFIRMED",
-                    category=AuditCategory.WORKFLOW,
-                    status_code=201,
-                    details=json.dumps({
-                        "draft_id": str(draft.id),
-                        "ticket_id": str(ticket.id),
-                        "jira_key": jira_key,
-                        "project_key": payload.project_key,
-                        "department": payload.department,
-                    }),
-                    created_at=now,
-                )
-                session.add(audit_log)
-
-                await session.commit()
-                await session.refresh(ticket)
-                await session.refresh(draft)
-                break
-            except IntegrityError:
-                await session.rollback()
-                logger.warning(
-                    "Concurrency collision on jira_key '%s' (attempt %d/%d). Auto-resolving next sequential key.",
-                    jira_key, attempt + 1, max_retries,
-                )
-                # Re-fetch draft in fresh transaction
-                draft_res = await session.execute(select(ActionDraft).where(ActionDraft.id == draft_id))
-                draft = draft_res.scalar_one()
-                payload = draft.parsed_payload
-                jira_key = await allocate_unique_ticket_key(session, payload.project_key, payload.department)
-        else:
-            raise RuntimeError("Failed to resolve unique ticket number after multiple concurrency attempts.")
+        await session.commit()
+        await session.refresh(ticket)
+        await session.refresh(draft)
 
         logger.info(
-            "Confirmed ActionDraft %s -> Ticket %s (Jira: %s)",
+            "Confirmed ActionDraft %s -> Ticket %s (status=%s, Jira=%s)",
             draft.id,
             ticket.id,
+            ticket_status.value,
             jira_key,
         )
 
@@ -426,7 +473,7 @@ class ActionEngine:
         draft_id: uuid.UUID,
     ) -> ActionDraftResponse:
         """Discards a pending ActionDraft."""
-        stmt = select(ActionDraft).where(ActionDraft.id == draft_id)
+        stmt = sa_select(ActionDraft).where(ActionDraft.id == draft_id).with_for_update()
         result = await session.execute(stmt)
         draft = result.scalar_one_or_none()
 
@@ -436,10 +483,10 @@ class ActionEngine:
         if draft.user_id != user.id and user.role != Role.ADMIN:
             raise DraftAccessDeniedError("Access denied: You cannot discard an action draft belonging to another user.")
 
-        if draft.is_committed:
+        payload = draft.parsed_payload
+        if draft.is_committed or payload.status == ActionDraftStatus.CONFIRMING:
             raise ActionError("Cannot discard an action draft that has already been confirmed and committed.")
 
-        payload = draft.parsed_payload
         payload.status = ActionDraftStatus.DISCARDED
         draft.set_payload(payload)
         session.add(draft)
