@@ -156,8 +156,16 @@ export async function streamChat(
           if (terminal.has(event.type)) finished = true
         }
       }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (reconnects >= 2) throw error
+      shouldReconnect = true
     } finally {
-      reader.releaseLock()
+      try {
+        reader.releaseLock()
+      } catch {
+        // Reader lock may already be released after stream abort
+      }
     }
 
     if (shouldReconnect) {

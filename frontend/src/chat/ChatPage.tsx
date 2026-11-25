@@ -716,20 +716,21 @@ export function ChatPage() {
   }, [])
 
   useEffect(() => {
-    // Prevent flicker: if messages already exist for this active conversation (e.g. freshly streamed first turn),
-    // retain them smoothly in memory while loadMessages syncs in the background.
-    if (conversationId && messages.length > 0 && messages.some((m) => m.conversation_id === conversationId || !m.conversation_id)) {
-      setMessages((current) => current.map((m) => (m.conversation_id ? m : { ...m, conversation_id: conversationId })))
-      void loadMessages(conversationId, 1)
-      return
-    }
-
-    // Only abort ongoing stream if user intentionally switched to a DIFFERENT conversation
-    if (isStreaming && activeConvIdRef.current && activeConvIdRef.current !== conversationId) {
-      abortRef.current?.abort()
+    const targetConvKey = conversationId || '__NEW__'
+    // Abort ongoing stream whenever user switches away from the conversation that owns it
+    // (including switching out of an unsaved new chat '__NEW__' into an existing conversation).
+    if (abortRef.current && activeConvIdRef.current !== targetConvKey) {
+      abortRef.current.abort()
+      abortRef.current = null
       setIsStreaming(false)
       activeConvIdRef.current = null
       activeAssistantIdRef.current = null
+    }
+
+    // Prevent flicker: retain in-memory messages only when they already belong to this conversationId.
+    if (conversationId && messages.length > 0 && messages.some((m) => m.conversation_id === conversationId)) {
+      void loadMessages(conversationId, 1)
+      return
     }
 
     setInput('')
@@ -790,6 +791,7 @@ export function ChatPage() {
       const doneId = event.data?.message_id || assistantId
       const newConvId = event.data?.conversation_id
       if (newConvId) {
+        activeConvIdRef.current = newConvId
         setMessages((current) => current.map((m) => (m.conversation_id ? m : { ...m, conversation_id: newConvId })))
       }
       patchMessage(assistantId, { id: doneId, streaming: false })
@@ -803,7 +805,7 @@ export function ChatPage() {
     const controller = new AbortController()
     abortRef.current = controller
     activeAssistantIdRef.current = assistantId
-    activeConvIdRef.current = conversationId || null
+    activeConvIdRef.current = conversationId || '__NEW__'
     setIsStreaming(true)
     try {
       await streamChat(path, body, (event) => handleStreamEvent(assistantId, event), () => { void signOut().finally(() => navigate('/login', { replace: true })) }, controller.signal)
@@ -813,8 +815,11 @@ export function ChatPage() {
         setIsStreaming(false)
       }
     } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      activeAssistantIdRef.current = null
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        activeConvIdRef.current = null
+        activeAssistantIdRef.current = null
+      }
     }
   }
 
