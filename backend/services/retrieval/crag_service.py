@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -97,10 +98,13 @@ async def execute_crag_recovery(
 
     top_score_val: Optional[float] = None
     scores_val: list[float] = []
+    rerank_latency_ms: float = 0.0
 
     if candidates:
         # 3. Cross-encoder re-evaluation
+        rerank_t0 = time.perf_counter()
         reranked = rerank_chunks(crag_query, candidates, top_k=top_k)
+        rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
         scores_val = [float(c.score) for c in reranked]
         top_score = scores_val[0] if scores_val else 0.0
         top_score_val = top_score if scores_val else None
@@ -115,6 +119,7 @@ async def execute_crag_recovery(
                 fallback_message=None,
                 top_score=top_score_val,
                 reranker_scores=scores_val,
+                rerank_latency_ms=rerank_latency_ms,
             )
 
     # 4. If CRAG pass fails to reach HIGH confidence, run Decision D9 Updating Policy Probe
@@ -132,6 +137,7 @@ async def execute_crag_recovery(
             fallback_message=updating_notice,
             top_score=top_score_val,
             reranker_scores=scores_val,
+            rerank_latency_ms=rerank_latency_ms,
         )
 
     # 5. Safe uniform fallback
@@ -142,4 +148,5 @@ async def execute_crag_recovery(
         fallback_message=FALLBACK_STRING,
         top_score=top_score_val,
         reranker_scores=scores_val,
+        rerank_latency_ms=rerank_latency_ms,
     )
