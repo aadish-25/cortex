@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import QdrantClient, models
@@ -31,6 +32,8 @@ class SearchResult:
     fallback_message: Optional[str] = None
     top_score: Optional[float] = None
     reranker_scores: List[float] = field(default_factory=list)
+    rerank_latency_ms: float = 0.0
+    crag_latency_ms: float = 0.0
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:
@@ -196,7 +199,9 @@ async def internal_knowledge_search(
         )
 
     # 4. Neural Cross-Encoder Re-ranking
+    rerank_t0 = time.perf_counter()
     reranked = rerank_chunks(query, candidates, top_k=top_k)
+    rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
     scores = [float(c.score) for c in reranked]
     top_score = scores[0] if scores else 0.0
     confidence = classify_confidence(top_score)
@@ -210,6 +215,7 @@ async def internal_knowledge_search(
             fallback_message=FALLBACK_STRING,
             top_score=top_score if scores else None,
             reranker_scores=scores,
+            rerank_latency_ms=rerank_latency_ms,
         )
 
     return SearchResult(
@@ -219,4 +225,5 @@ async def internal_knowledge_search(
         fallback_message=None,
         top_score=top_score if scores else None,
         reranker_scores=scores,
+        rerank_latency_ms=rerank_latency_ms,
     )

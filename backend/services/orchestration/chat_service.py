@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
+import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 import uuid
 from pydantic import BaseModel, Field
@@ -273,6 +274,7 @@ class ChatService:
         assistant_msg_id = message_id or uuid.uuid4()
         stream_key = f"chat_stream:{assistant_msg_id}"
         request_token_version = user.token_version
+        turn_t0 = time.perf_counter()
 
         # 1. Handle Reconnection Replay if client provided last_event_id
         # F9 Fix: Use the client-supplied message_id as the stream key on reconnect.
@@ -463,6 +465,7 @@ class ChatService:
         yield format_sse_frame("step", planning_step_payload, event_id=eid)
 
         # 6. Fetch Two-Tier Long-Term Memory
+        mem_t0 = time.perf_counter()
         # Tier 1 (Hot Profile): Authoritative User Profile Context Block
         user_profile_context = memory_service.build_user_context_block(user)
 
@@ -473,6 +476,8 @@ class ChatService:
             user=user,
             query=effective_query,
         )
+        memory_latency_ms = round((time.perf_counter() - mem_t0) * 1000.0, 2)
+        input_latency_ms = round(max(0.0, ((time.perf_counter() - turn_t0) * 1000.0) - memory_latency_ms), 2)
 
         # 7. Execute Multi-Node DAG Orchestration
         try:
@@ -483,6 +488,8 @@ class ChatService:
                 query=effective_query,
                 history=chat_history,
                 retrieval_top_k=7 if parent_message_id else 5,
+                input_latency_ms=input_latency_ms,
+                memory_latency_ms=memory_latency_ms,
             )
         except Exception as e:
             logger.error("DAG Orchestration failed: %s", e, exc_info=True)
@@ -658,6 +665,7 @@ class ChatService:
         yield format_sse_frame("step", synth_step_payload, event_id=eid)
 
         # 8. Grounded Streaming Synthesis
+        synth_t0 = time.perf_counter()
         full_assistant_text = ""
         generation_complete = False  # F6: track clean vs interrupted generation
 
@@ -791,7 +799,30 @@ class ChatService:
                     )
                     yield format_sse_frame("interrupted", interrupted_payload, event_id=eid)
 
-        # 9. Dynamic Follow-Up Suggestions (Exactly 2 prompt pills) — only on complete generation
+        # 9. Update DAG trace synthesis node with actual measured streaming span and re-emit
+        stream_synth_ms = round((time.perf_counter() - synth_t0) * 1000.0, 2)
+        if orch_res.dag_trace and "node_details" in orch_res.dag_trace:
+            synth_node = orch_res.dag_trace["node_details"].get("synthesis")
+            if isinstance(synth_node, dict):
+                join_ms = float(synth_node.get("latency_ms", 0.0))
+                synth_node["latency_ms"] = round(join_ms + stream_synth_ms, 2)
+                executed_ids = set(orch_res.dag_trace.get("executed_node_ids") or [])
+                orch_res.dag_trace["total_latency_ms"] = round(
+                    sum(
+                        float(info.get("latency_ms", 0.0))
+                        for nid, info in orch_res.dag_trace["node_details"].items()
+                        if nid in executed_ids
+                    ),
+                    2,
+                )
+                eid = await redis_manager.append_stream_event(
+                    stream_key,
+                    "dag_trace",
+                    json.dumps(orch_res.dag_trace, default=str),
+                )
+                yield format_sse_frame("dag_trace", orch_res.dag_trace, event_id=eid)
+
+        # Dynamic Follow-Up Suggestions (Exactly 2 prompt pills) — only on complete generation
         if generation_complete:
             suggestions = await generate_followup_suggestions(
                 user_query=user_message,
