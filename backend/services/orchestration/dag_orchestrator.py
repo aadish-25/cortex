@@ -9,7 +9,7 @@ from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.database import async_session
 
-from backend.models.chat import ChatMessage, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
+from backend.models.chat import ChatMessage, ExecutionPlan, PlanTask, PlanTaskType, ToolAction, UpstreamContext
 from backend.models.user import User
 from backend.services.orchestration.query_planner import plan_and_decompose_query
 from backend.services.orchestration.sql_lookup_service import execute_sql_lookup
@@ -36,6 +36,110 @@ class OrchestratorResponse:
     dag_trace: Optional[Dict[str, Any]] = None
 
 
+def extract_upstream_context(scoped_upstream_context: Dict[int, Any]) -> UpstreamContext:
+    """
+    Extracts structured typed entities (issue numbers, PR numbers, repo file paths,
+    Drive file IDs/names, and text summaries) from declared upstream DAG dependencies.
+    """
+    ctx = UpstreamContext(raw_tasks=dict(scoped_upstream_context or {}))
+    if not scoped_upstream_context:
+        return ctx
+
+    for dep_id in sorted(scoped_upstream_context.keys()):
+        output = scoped_upstream_context[dep_id]
+        if not output:
+            continue
+
+        if isinstance(output, SearchResult):
+            if output.chunks:
+                for chunk in output.chunks[:5]:
+                    ctx.summaries.append(f"{chunk.citation}: {chunk.text}")
+            elif output.fallback_message:
+                ctx.summaries.append(output.fallback_message)
+
+        elif isinstance(output, list):
+            for item in output:
+                if isinstance(item, WebSearchResult):
+                    ctx.summaries.append(f"{item.title} ({item.url}): {item.snippet}")
+                else:
+                    ctx.summaries.append(str(item))
+
+        elif isinstance(output, str):
+            clean = output.strip()
+            if clean:
+                ctx.summaries.append(clean)
+
+        elif isinstance(output, dict):
+            # GitHub Issues
+            for iss in output.get("issues") or []:
+                if isinstance(iss, dict):
+                    num = iss.get("number")
+                    if isinstance(num, int) and num not in ctx.issue_numbers:
+                        ctx.issue_numbers.append(num)
+                    title = iss.get("title") or ""
+                    body = iss.get("body") or ""
+                    summary = f"GitHub Issue #{num}: {title}" if num else title
+                    if body:
+                        summary += f" — {body[:400]}"
+                    if summary.strip():
+                        ctx.summaries.append(summary)
+
+            # GitHub Pull Requests
+            for pr in output.get("pull_requests") or []:
+                if isinstance(pr, dict):
+                    num = pr.get("number")
+                    if isinstance(num, int) and num not in ctx.pr_numbers:
+                        ctx.pr_numbers.append(num)
+                    title = pr.get("title") or ""
+                    ctx.summaries.append(f"GitHub PR #{num}: {title}" if num else title)
+
+            # GitHub Issue Comments / PR Diff metadata
+            if isinstance(output.get("issue_number"), int) and output["issue_number"] not in ctx.issue_numbers:
+                ctx.issue_numbers.append(output["issue_number"])
+            if isinstance(output.get("pr_number"), int) and output["pr_number"] not in ctx.pr_numbers:
+                ctx.pr_numbers.append(output["pr_number"])
+
+            # GitHub Code Search / Repo Files / Single File Read
+            for item in output.get("items") or []:
+                if isinstance(item, dict) and item.get("path") and item["path"] not in ctx.file_paths:
+                    ctx.file_paths.append(str(item["path"]))
+            for repo_path in output.get("repo_files") or []:
+                if repo_path and str(repo_path) not in ctx.file_paths:
+                    ctx.file_paths.append(str(repo_path))
+            if output.get("path") and output.get("content"):
+                path_str = str(output["path"])
+                if path_str not in ctx.file_paths:
+                    ctx.file_paths.append(path_str)
+                ctx.summaries.append(f"File `{path_str}`:\n{str(output['content'])[:1200]}")
+
+            # Google Drive Files & Opened File
+            for f in output.get("files") or []:
+                if isinstance(f, dict):
+                    if f.get("id") and str(f["id"]) not in ctx.drive_file_ids:
+                        ctx.drive_file_ids.append(str(f["id"]))
+                    if f.get("name") and str(f["name"]) not in ctx.drive_file_names:
+                        ctx.drive_file_names.append(str(f["name"]))
+                        ctx.summaries.append(f"Drive file `{f['name']}` (id={f.get('id', '')})")
+            opened = output.get("opened_file")
+            if isinstance(opened, dict):
+                if opened.get("id") and str(opened["id"]) not in ctx.drive_file_ids:
+                    ctx.drive_file_ids.append(str(opened["id"]))
+                if opened.get("name") and str(opened["name"]) not in ctx.drive_file_names:
+                    ctx.drive_file_names.append(str(opened["name"]))
+                if opened.get("content"):
+                    ctx.summaries.append(
+                        f"Drive Document `{opened.get('name') or opened.get('id')}`:\n{str(opened['content'])[:1500]}"
+                    )
+
+            # Generic structured message / lookup payload fallback
+            if output.get("message") and not (output.get("issues") or output.get("pull_requests") or output.get("files")):
+                ctx.summaries.append(str(output["message"]))
+            if output.get("data") is not None:
+                ctx.summaries.append(f"Lookup Data: {output['data']}")
+
+    return ctx
+
+
 async def execute_task(
     task: PlanTask,
     client: QdrantClient,
@@ -51,6 +155,7 @@ async def execute_task(
     Returns (output, citations).
     """
     logger.info("Executing Sub-Task %d [%s] (depends_on=%s)", task.id, task.type.value, task.depends_on)
+    upstream_ctx = extract_upstream_context(scoped_upstream_context)
 
     # 1. Internal RAG Search
     if task.type == PlanTaskType.INTERNAL_RAG:
@@ -160,21 +265,37 @@ async def execute_task(
 
     # 5. Action Workflow (Phase 4.2 HITL ActionDraft Engine)
     elif task.type == PlanTaskType.ACTION_WORKFLOW:
-        # Strictly consumes ONLY its declared upstream dependencies
-        context_summary = " ".join(str(v) for v in scoped_upstream_context.values() if v)
-        derived_ctx = context_summary[:200]
+        # Strictly consumes ONLY its declared upstream dependencies via typed UpstreamContext
+        derived_ctx = " | ".join(upstream_ctx.summaries) if upstream_ctx.summaries else ""
+        upstream_entities = upstream_ctx.model_dump(exclude={"raw_tasks"})
+        domain_fields: Optional[Dict[str, Any]] = None
+        if derived_ctx or any(
+            [
+                upstream_ctx.issue_numbers,
+                upstream_ctx.pr_numbers,
+                upstream_ctx.file_paths,
+                upstream_ctx.drive_file_ids,
+                upstream_ctx.drive_file_names,
+            ]
+        ):
+            domain_fields = {
+                "derived_context": derived_ctx,
+                "upstream_entities": upstream_entities,
+            }
         try:
             from backend.services.orchestration.action_engine import action_engine
             from backend.models.action_draft import ActionDraftCreateRequest
             req = ActionDraftCreateRequest(
                 query=task.query,
-                domain_fields={"derived_context": derived_ctx} if derived_ctx else None,
+                context=derived_ctx or None,
+                domain_fields=domain_fields,
             )
             draft_resp = await action_engine.create_draft(session, user, req)
             return {
                 "status": "ACTION_DRAFT_PENDING",
                 "action": task.query,
                 "derived_context": derived_ctx,
+                "upstream_entities": upstream_entities,
                 "draft": draft_resp.model_dump(mode="json"),
                 "draft_id": str(draft_resp.draft_id),
                 "ttl_seconds_remaining": draft_resp.ttl_seconds_remaining,
@@ -188,6 +309,7 @@ async def execute_task(
                 "status": "ACTION_REFUSED",
                 "action": task.query,
                 "derived_context": derived_ctx,
+                "upstream_entities": upstream_entities,
                 "message": f"Ticketing service is temporarily unavailable ({str(exc)}). Please retry in a few moments.",
             }, []
 
@@ -223,7 +345,6 @@ async def execute_task(
         elif action == ToolAction.GITHUB_READ_FILE:
             raw_path = task.query.strip()
             # Extract clean file path if query contains surrounding natural language
-            # e.g., "security vulnerabilities in backend/auth_service.py" -> "backend/auth_service.py"
             path_match = re.search(
                 r"((?:[\w\-.]+/)*[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
                 raw_path,
@@ -231,8 +352,10 @@ async def execute_task(
             )
             clean_path = path_match.group(1) if path_match else raw_path
 
-            # If no clean path was found or path lacks file extension/slash, search conversation history for recently inspected repo files
-            if ("." not in clean_path or "/" not in clean_path) and history:
+            # Prefer structured upstream file_paths before scanning chat history
+            if ("." not in clean_path or "/" not in clean_path) and upstream_ctx.file_paths:
+                clean_path = upstream_ctx.file_paths[0]
+            elif ("." not in clean_path or "/" not in clean_path) and history:
                 recent_history_text = " ".join(m.content for m in history[-4:])
                 hist_matches = re.findall(
                     r"((?:[\w\-.]+/)+[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
@@ -249,19 +372,34 @@ async def execute_task(
             citations = [f"https://github.com/{gh_result.get('repository')}/commit/{c.get('sha')}" for c in gh_result.get("commits", []) if c.get("sha")]
         elif action == ToolAction.GITHUB_ISSUE_COMMENTS:
             issue_match = re.search(r"#?(\d+)", task.query)
-            issue_num = int(issue_match.group(1)) if issue_match else 88
+            if issue_match:
+                issue_num = int(issue_match.group(1))
+            elif upstream_ctx.issue_numbers:
+                issue_num = upstream_ctx.issue_numbers[0]
+            else:
+                issue_num = 88
             gh_result = await github_service.get_issue_comments(issue_number=issue_num)
             citations = [f"https://github.com/{gh_result.get('repository')}/issues/{issue_num}"]
         elif action == ToolAction.GITHUB_PR_DIFF:
             pr_match = re.search(r"#?(\d+)", task.query)
-            pr_num = int(pr_match.group(1)) if pr_match else 104
+            if pr_match:
+                pr_num = int(pr_match.group(1))
+            elif upstream_ctx.pr_numbers:
+                pr_num = upstream_ctx.pr_numbers[0]
+            else:
+                pr_num = 104
             gh_result = await github_service.get_pr_diff(pr_number=pr_num)
             citations = [f"https://github.com/{gh_result.get('repository')}/pull/{pr_num}"]
         elif action == ToolAction.GITHUB_WORKFLOW_STATUS:
             gh_result = await github_service.get_workflow_status()
             citations = [f"https://github.com/{gh_result.get('repository')}/actions"]
         else:
-            gh_result = await github_service.search_code(query=task.query)
+            search_query = task.query
+            if not search_query.strip() and upstream_ctx.summaries:
+                search_query = upstream_ctx.summaries[0][:120]
+            elif upstream_ctx.issue_numbers and f"#{upstream_ctx.issue_numbers[0]}" not in search_query and len(search_query.split()) <= 4:
+                search_query = f"{search_query} #{upstream_ctx.issue_numbers[0]}"
+            gh_result = await github_service.search_code(query=search_query)
             citations = [item.get("html_url") for item in gh_result.get("items", []) if item.get("html_url")]
         return gh_result, citations
 
@@ -300,9 +438,36 @@ async def execute_task(
             citations = [f.get("webViewLink") for f in files if f.get("webViewLink")]
             return drive_result, citations
 
-        # For drive_search / drive_read_file, extract exact filename token if present in query
+        # If upstream task already discovered Drive file IDs and this is a read step, read directly
+        if (action == ToolAction.DRIVE_READ_FILE or action is None) and upstream_ctx.drive_file_ids:
+            upstream_id = upstream_ctx.drive_file_ids[0]
+            upstream_name = upstream_ctx.drive_file_names[0] if upstream_ctx.drive_file_names else upstream_id
+            read_res = await google_drive_service.read_file_text(upstream_id)
+            drive_result = {
+                "status": "SUCCESS",
+                "query": q_raw or upstream_name,
+                "files": [
+                    {
+                        "id": upstream_id,
+                        "name": upstream_name,
+                        "webViewLink": read_res.get("webViewLink", ""),
+                    }
+                ],
+                "opened_file": read_res,
+            }
+            citations = [read_res["webViewLink"]] if read_res.get("webViewLink") else []
+            return drive_result, citations
+
+        # For drive_search / drive_read_file, extract exact filename token if present in query or upstream
         file_match = re.search(r"([A-Za-z0-9_\-\. ]+\.(?:docx|pdf|md|txt|gdoc|png|jpg|jpeg|webp|csv))", q_raw, re.IGNORECASE)
-        search_term = file_match.group(1).strip() if file_match else q_raw
+        if file_match:
+            search_term = file_match.group(1).strip()
+        elif upstream_ctx.drive_file_names:
+            search_term = upstream_ctx.drive_file_names[0]
+        elif not q_raw and upstream_ctx.summaries:
+            search_term = upstream_ctx.summaries[0][:100]
+        else:
+            search_term = q_raw
 
         drive_result = await google_drive_service.search_files(query=search_term)
         files = drive_result.get("files") or []
