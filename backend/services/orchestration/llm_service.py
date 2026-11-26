@@ -54,27 +54,33 @@ class KeyPool:
     def has_keys(self) -> bool:
         return len(self.valid_keys) > 0
 
-    def get_current_key(self) -> Optional[str]:
-        if not self.valid_keys:
-            return None
-        return self.valid_keys[self._current_idx % len(self.valid_keys)]
+    async def get_current_key(self) -> Optional[str]:
+        async with self._lock:
+            if not self.valid_keys:
+                return None
+            return self.valid_keys[self._current_idx % len(self.valid_keys)]
 
-    def rotate_key(self, failed_key: Optional[str] = None, is_permanent: bool = False) -> Optional[str]:
-        """Rotates to the next available key in the pool."""
-        if failed_key and is_permanent:
-            logger.warning("[%s] Marking key %s... as NOTWORKING", self.provider_name, failed_key[:8])
-            self.dead_keys.add(failed_key)
-            if failed_key in self.valid_keys:
-                self.valid_keys.remove(failed_key)
+    async def rotate_key(self, failed_key: Optional[str] = None, is_permanent: bool = False) -> Optional[str]:
+        """Atomically rotates to the next available key in the pool under async mutex."""
+        async with self._lock:
+            if failed_key and is_permanent:
+                logger.warning("[%s] Marking key %s... as NOTWORKING", self.provider_name, failed_key[:8])
+                self.dead_keys.add(failed_key)
+                if failed_key in self.valid_keys:
+                    self.valid_keys.remove(failed_key)
 
-        if not self.valid_keys:
-            logger.error("[%s] All API keys in pool exhausted or dead!", self.provider_name)
-            return None
+            if not self.valid_keys:
+                logger.error("[%s] All API keys in pool exhausted or dead!", self.provider_name)
+                return None
 
-        self._current_idx = (self._current_idx + 1) % len(self.valid_keys)
-        new_key = self.valid_keys[self._current_idx]
-        logger.info("[%s] Rotated to next key (active pool size=%d)", self.provider_name, len(self.valid_keys))
-        return new_key
+            self._current_idx = (self._current_idx + 1) % len(self.valid_keys)
+            new_key = self.valid_keys[self._current_idx]
+            logger.info("[%s] Rotated to next key (active pool size=%d)", self.provider_name, len(self.valid_keys))
+            return new_key
+
+    async def pool_size(self) -> int:
+        async with self._lock:
+            return len(self.valid_keys)
 
 
 class LLMService:
@@ -151,10 +157,10 @@ class LLMService:
 
             provider_succeeded = False
             for target_model in models_to_try:
-                max_attempts = len(pool.valid_keys)
+                max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
-                    active_key = pool.get_current_key()
+                    active_key = await pool.get_current_key()
                     if not active_key:
                         break
 
@@ -240,7 +246,7 @@ class LLMService:
                         if "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str:
                             headers = getattr(exc, "headers", None)
                             await rate_limiter.handle_upstream_rate_limit(provider_name, headers=headers)
-                        pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
+                        await pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
 
                 logger.warning("[%s] Model %s failed across all keys. Trying next provider model.", provider_name, target_model)
 
@@ -285,10 +291,10 @@ class LLMService:
                 models_to_try = list(provider_models)
 
             for target_model in models_to_try:
-                max_attempts = len(pool.valid_keys)
+                max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
-                    active_key = pool.get_current_key()
+                    active_key = await pool.get_current_key()
                     if not active_key:
                         break
 
@@ -379,7 +385,7 @@ class LLMService:
                         if "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str:
                             headers = getattr(exc, "headers", None)
                             await rate_limiter.handle_upstream_rate_limit(provider_name, headers=headers)
-                        pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
+                        await pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
 
                 logger.warning("[%s] Model %s stream failed across all keys. Trying next candidate model.", provider_name, target_model)
 
@@ -423,10 +429,10 @@ class LLMService:
                 models_to_try = list(provider_models)
 
             for target_model in models_to_try:
-                max_attempts = len(pool.valid_keys)
+                max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
-                    active_key = pool.get_current_key()
+                    active_key = await pool.get_current_key()
                     if not active_key:
                         break
 
@@ -526,7 +532,7 @@ class LLMService:
                         if "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str:
                             headers = getattr(exc, "headers", None)
                             await rate_limiter.handle_upstream_rate_limit(provider_name, headers=headers)
-                        pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
+                        await pool.rotate_key(failed_key=active_key, is_permanent=is_perm)
 
                 logger.warning("[%s] Structured model %s exhausted across all keys. Trying next candidate model.", provider_name, target_model)
 
