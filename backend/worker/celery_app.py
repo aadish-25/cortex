@@ -40,6 +40,11 @@ celery_app.conf.update(
             "task": "backend.worker.tasks.reconcile_vector_store_task",
             "schedule": 600.0,  # seconds
         },
+        # Drain OUTBOX_PENDING Jira tickets every 60 seconds
+        "drain_jira_outbox_every_60_sec": {
+            "task": "backend.worker.tasks.drain_jira_outbox_task",
+            "schedule": 60.0,
+        },
     },
 )
 

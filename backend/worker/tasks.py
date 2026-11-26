@@ -157,3 +157,24 @@ def heartbeat_task() -> str:
     except Exception:
         return "ERROR"
 
+
+@celery_app.task(
+    name="backend.worker.tasks.drain_jira_outbox_task",
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def drain_jira_outbox_task() -> Dict[str, Any]:
+    """Drain OUTBOX_PENDING tickets into Jira Cloud."""
+    from backend.db.database import async_session
+    from backend.worker.jira_outbox_worker import drain_jira_outbox
+
+    async def _run() -> Dict[str, Any]:
+        async with async_session() as session:
+            return await drain_jira_outbox(session)
+
+    try:
+        return asyncio.run(_run())
+    except Exception as exc:
+        logger.error("Jira outbox drain failed: %s", exc, exc_info=True)
+        return {"status": "FAILED", "error": str(exc)}
+
