@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio
+    from backend.core.logging_config import is_test_environment
     # Initialize enterprise rotating file logging into cortex/logs/general/
     setup_logging(mode="general")
     # Initialize database tables on startup
@@ -23,7 +25,19 @@ async def lifespan(app: FastAPI):
         init_user_memories_collection(qdrant_client)
     except Exception as exc:
         logger.warning("Qdrant user memories collection init skipped at startup: %s", exc)
-    yield
+    outbox_task = None
+    if not is_test_environment():
+        from backend.worker.jira_outbox_worker import run_jira_outbox_loop
+        outbox_task = asyncio.create_task(run_jira_outbox_loop(interval_seconds=60.0))
+    try:
+        yield
+    finally:
+        if outbox_task is not None:
+            outbox_task.cancel()
+            try:
+                await outbox_task
+            except asyncio.CancelledError:
+                pass
 
 
 docs_url = "/docs" if settings.ENVIRONMENT == "development" else None

@@ -8,7 +8,7 @@ import uuid
 from sqlalchemy import select as sa_select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, or_, select
+from sqlmodel import select
 
 from backend.models.action_draft import (
     ActionDraft,
@@ -59,38 +59,6 @@ class DraftNotFoundError(ActionError):
 class DraftAccessDeniedError(ActionError):
     """Raised when user attempts to access or modify another tenant's draft."""
     pass
-
-
-async def allocate_unique_ticket_key(session: AsyncSession, project_key: str, department: str) -> str:
-    """
-    Allocates the next unique sequential Jira ticket key (e.g. Jira-ENG-17, Jira-HRSD-12).
-    Inspects existing tickets matching the project prefix and calculates max(numeric_suffix) + 1.
-    """
-    clean_prefix = (project_key or "ENG").strip().upper()
-    stmt = select(Ticket.jira_key).where(
-        Ticket.jira_key.isnot(None),
-        or_(
-            col(Ticket.jira_key).ilike(f"Jira-{clean_prefix}-%"),
-            col(Ticket.jira_key).ilike(f"{clean_prefix}-%"),
-        ),
-    )
-    result = await session.execute(stmt)
-    keys = result.scalars().all()
-
-    max_num = 15  # Baseline sequence counter
-    for k in keys:
-        if not k:
-            continue
-        m = re.search(r"(\d+)$", str(k).strip())
-        if m:
-            try:
-                num = int(m.group(1))
-                if num > max_num:
-                    max_num = num
-            except ValueError:
-                pass
-    next_num = max_num + 1
-    return f"Jira-{clean_prefix}-{next_num}"
 
 
 class ActionEngine:
