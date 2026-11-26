@@ -109,6 +109,17 @@ class ToolAction(str, Enum):
     ADMIN_REINDEX = "admin_reindex"
 
 
+class UpstreamContext(BaseModel):
+    """Typed structured payload extracted from upstream DAG task outputs for downstream tasks."""
+    issue_numbers: List[int] = Field(default_factory=list)
+    pr_numbers: List[int] = Field(default_factory=list)
+    file_paths: List[str] = Field(default_factory=list)
+    drive_file_ids: List[str] = Field(default_factory=list)
+    drive_file_names: List[str] = Field(default_factory=list)
+    summaries: List[str] = Field(default_factory=list)
+    raw_tasks: Dict[int, Any] = Field(default_factory=dict)
+
+
 class PlanTask(BaseModel):
     id: int
     type: PlanTaskType
