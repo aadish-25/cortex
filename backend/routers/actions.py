@@ -142,12 +142,17 @@ async def confirm_action_draft(
             user=current_user,
             draft_id=draft_id,
         )
+        confirm_msg = (
+            f"Your ticket has been successfully raised. Please note that your ticket ID is {ticket.jira_key}."
+            if ticket.jira_key
+            else "Your ticket request has been queued in the outbox and will be dispatched to Jira automatically."
+        )
         return ActionConfirmResponse(
             ticket_id=ticket.id,
             jira_key=ticket.jira_key,
             jira_url=draft_resp.jira_url,
             status=ticket.status.value if hasattr(ticket.status, "value") else str(ticket.status),
-            message=f"Your ticket has been successfully raised. Please note that your ticket ID is {ticket.jira_key}.",
+            message=confirm_msg,
             draft=draft_resp,
         )
     except DraftNotFoundError as exc:
@@ -156,6 +161,8 @@ async def confirm_action_draft(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except DraftExpiredError as exc:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail=str(exc))
+    except ActionError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except RuntimeError as exc:
         logger.error("Upstream Jira dispatch failed: %s", exc)
         raise HTTPException(
