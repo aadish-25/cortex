@@ -377,7 +377,10 @@ async def execute_task(
             elif upstream_ctx.issue_numbers:
                 issue_num = upstream_ctx.issue_numbers[0]
             else:
-                issue_num = 88
+                return {
+                    "status": "INVALID_QUERY",
+                    "message": "Please specify an issue number (for example, #12) to inspect its comments.",
+                }, []
             gh_result = await github_service.get_issue_comments(issue_number=issue_num)
             citations = [f"https://github.com/{gh_result.get('repository')}/issues/{issue_num}"]
         elif action == ToolAction.GITHUB_PR_DIFF:
@@ -387,7 +390,10 @@ async def execute_task(
             elif upstream_ctx.pr_numbers:
                 pr_num = upstream_ctx.pr_numbers[0]
             else:
-                pr_num = 104
+                return {
+                    "status": "INVALID_QUERY",
+                    "message": "Please specify a pull request number (for example, #12) to inspect its diff.",
+                }, []
             gh_result = await github_service.get_pr_diff(pr_number=pr_num)
             citations = [f"https://github.com/{gh_result.get('repository')}/pull/{pr_num}"]
         elif action == ToolAction.GITHUB_WORKFLOW_STATUS:
