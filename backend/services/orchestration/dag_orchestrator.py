@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from qdrant_client import QdrantClient
@@ -61,7 +62,9 @@ async def execute_task(
         )
 
         # Trigger Single-Pass CRAG if score is in fuzzy zone
+        initial_rerank_ms = getattr(result, "rerank_latency_ms", 0.0)
         if result.confidence == ConfidenceLevel.FUZZY:
+            crag_t0 = time.perf_counter()
             result = await execute_crag_recovery(
                 client=client,
                 session=session,
@@ -69,11 +72,14 @@ async def execute_task(
                 original_query=task.query,
                 top_k=5,
             )
+            result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
+            result.rerank_latency_ms = round(initial_rerank_ms + getattr(result, "rerank_latency_ms", 0.0), 2)
         # If low confidence, try LLM-first CRAG recovery (which also runs updating policy probe on miss)
         elif result.confidence == ConfidenceLevel.LOW:
             from backend.services.orchestration.llm_service import llm_service
             from backend.services.retrieval.crag_service import reformulate_query_for_crag
             if llm_service.is_configured() or reformulate_query_for_crag(task.query).lower() != task.query.strip().lower():
+                crag_t0 = time.perf_counter()
                 result = await execute_crag_recovery(
                     client=client,
                     session=session,
@@ -81,13 +87,17 @@ async def execute_task(
                     original_query=task.query,
                     top_k=5,
                 )
+                result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
+                result.rerank_latency_ms = round(initial_rerank_ms + getattr(result, "rerank_latency_ms", 0.0), 2)
             else:
+                probe_t0 = time.perf_counter()
                 updating_notice = await probe_updating_policies(
                     client=client,
                     session=session,
                     user=user,
                     query=task.query,
                 )
+                result.crag_latency_ms = round((time.perf_counter() - probe_t0) * 1000.0, 2)
                 if updating_notice:
                     result.fallback_message = updating_notice
 
@@ -540,42 +550,62 @@ def build_dag_trace(
     task_outputs: Dict[int, Any],
     task_latencies: Dict[int, float],
     overall_confidence: ConfidenceLevel,
+    stage_latencies: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
+    spans = stage_latencies or {}
     executed_nodes: set[str] = {"user_query", "memory_context", "planner", "synthesis"}
     node_details: Dict[str, Dict[str, Any]] = {
         "user_query": {
             "status": "completed",
-            "latency_ms": 2.0,
+            "latency_ms": round(float(spans.get("user_query", 0.0)), 2),
             "input_summary": query[:120],
             "output_summary": "Query tokenized and normalized",
         },
         "memory_context": {
             "status": "completed",
-            "latency_ms": 15.0,
+            "latency_ms": round(float(spans.get("memory_context", 0.0)), 2),
             "input_summary": "User clearance & active profile preferences",
             "output_summary": "Profile attributes & archival memories evaluated",
         },
         "planner": {
             "status": "completed",
-            "latency_ms": 48.0,
+            "latency_ms": round(float(spans.get("planner", 0.0)), 2),
             "input_summary": query[:120],
             "output_summary": f"Decomposed into {len(plan.tasks)} task(s)",
         },
         "synthesis": {
             "status": "completed",
-            "latency_ms": 185.0,
+            "latency_ms": round(float(spans.get("synthesis", 0.0)), 2),
             "input_summary": f"{len(task_outputs)} task output(s)",
             "output_summary": f"Final response synthesized (Confidence: {overall_confidence.value})",
         },
     }
 
     for task in plan.tasks:
-        latency = round(task_latencies.get(task.id, 25.0), 1)
+        latency = round(float(task_latencies.get(task.id, 0.0)), 2)
         output = task_outputs.get(task.id)
         if task.type == PlanTaskType.INTERNAL_RAG:
             executed_nodes.add("internal_rag")
             executed_nodes.add("reranker")
             chunks_cnt = len(output.chunks) if isinstance(output, SearchResult) else 0
+            rerank_ms = round(
+                float(
+                    spans.get(
+                        "reranker",
+                        getattr(output, "rerank_latency_ms", 0.0) if isinstance(output, SearchResult) else 0.0,
+                    )
+                ),
+                2,
+            )
+            crag_ms = round(
+                float(
+                    spans.get(
+                        "crag_recovery",
+                        getattr(output, "crag_latency_ms", 0.0) if isinstance(output, SearchResult) else 0.0,
+                    )
+                ),
+                2,
+            )
             node_details["internal_rag"] = {
                 "status": "completed",
                 "latency_ms": latency,
@@ -584,7 +614,7 @@ def build_dag_trace(
             }
             node_details["reranker"] = {
                 "status": "completed",
-                "latency_ms": 32.0,
+                "latency_ms": rerank_ms,
                 "input_summary": f"Reranking candidate chunks for: {task.query[:60]}",
                 "output_summary": f"Top score: {output.top_score if isinstance(output, SearchResult) else 'N/A'}",
             }
@@ -592,7 +622,7 @@ def build_dag_trace(
                 executed_nodes.add("crag_recovery")
                 node_details["crag_recovery"] = {
                     "status": "completed",
-                    "latency_ms": 50.0,
+                    "latency_ms": crag_ms,
                     "input_summary": "Confidence low/fuzzy — CRAG single-pass recovery triggered",
                     "output_summary": "Query reformulations and probe executed",
                 }
@@ -692,27 +722,31 @@ async def orchestrate_dag_execution(
     query: str,
     history: Optional[List[ChatMessage]] = None,
     retrieval_top_k: int = 5,
+    input_latency_ms: float = 0.0,
+    memory_latency_ms: float = 0.0,
 ) -> OrchestratorResponse:
     """Plan and execute a validated DAG in concurrent topological layers.
 
     Each task in a concurrent layer receives its own AsyncSession because
     SQLAlchemy AsyncSession instances are not safe for concurrent use.
     """
+    t_plan0 = time.perf_counter()
     plan = await plan_and_decompose_query(query=query, history=history, user_role=user.role.value)
+    planner_ms = (time.perf_counter() - t_plan0) * 1000.0
     layers = _topological_layers(plan.tasks)
     task_outputs: Dict[int, Any] = {}
     task_latencies: Dict[int, float] = {}
     all_citations: List[str] = []
 
     async def run_task(task: PlanTask, layer_size: int) -> tuple[int, Any, List[str], float]:
-        t0 = asyncio.get_running_loop().time()
+        t0 = time.perf_counter()
         upstream = {dep_id: task_outputs[dep_id] for dep_id in task.depends_on}
         if layer_size > 1:
             async with async_session() as isolated_session:
                 out, cites = await execute_task(task, client, isolated_session, user, upstream, retrieval_top_k=retrieval_top_k, history=history)
         else:
             out, cites = await execute_task(task, client, session, user, upstream, retrieval_top_k=retrieval_top_k, history=history)
-        elapsed_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return task.id, out, cites, elapsed_ms
 
     for layer in layers:
@@ -727,7 +761,9 @@ async def orchestrate_dag_execution(
             task.citations = citations
             all_citations.extend(citations)
 
+    t_join0 = time.perf_counter()
     final_text, citation_map, evidence_chunks = synthesis_join_node(plan, task_outputs, all_citations)
+    synthesis_join_ms = (time.perf_counter() - t_join0) * 1000.0
 
     overall_confidence = ConfidenceLevel.HIGH
     action_draft_payload = None
@@ -752,12 +788,33 @@ async def orchestrate_dag_execution(
             elif output.top_score is not None:
                 reranker_scores.append(float(output.top_score))
 
+    rerank_ms = sum(
+        float(getattr(out, "rerank_latency_ms", 0.0))
+        for out in task_outputs.values()
+        if isinstance(out, SearchResult)
+    )
+    crag_ms = sum(
+        float(getattr(out, "crag_latency_ms", 0.0))
+        for out in task_outputs.values()
+        if isinstance(out, SearchResult)
+    )
+
+    stage_latencies: Dict[str, float] = {
+        "user_query": input_latency_ms,
+        "memory_context": memory_latency_ms,
+        "planner": planner_ms,
+        "synthesis": synthesis_join_ms,
+        "reranker": rerank_ms,
+        "crag_recovery": crag_ms,
+    }
+
     dag_trace = build_dag_trace(
         query=query,
         plan=plan,
         task_outputs=task_outputs,
         task_latencies=task_latencies,
         overall_confidence=overall_confidence,
+        stage_latencies=stage_latencies,
     )
 
     return OrchestratorResponse(
