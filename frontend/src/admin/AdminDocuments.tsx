@@ -337,7 +337,7 @@ export function AdminDocuments() {
                 gap: 6,
                 fontSize: 13,
                 cursor: 'pointer',
-                color: 'var(--text-secondary, #4b5563)',
+                color: 'var(--muted)',
                 paddingLeft: 4,
               }}
             >
@@ -412,8 +412,8 @@ export function AdminDocuments() {
                         onClick={() => void openVersions(doc)}
                         title="View revision history"
                         style={{
-                          background: doc.is_latest ? 'rgba(79, 70, 229, 0.1)' : 'var(--bg-secondary, #f3f4f6)',
-                          color: doc.is_latest ? 'var(--primary-color, #4f46e5)' : 'var(--text-secondary, #6b7280)',
+                          background: doc.is_latest ? 'var(--primary-soft)' : 'var(--surface-soft)',
+                          color: doc.is_latest ? 'var(--primary)' : 'var(--muted)',
                           border: 'none',
                           borderRadius: 6,
                           padding: '2px 8px',
@@ -662,7 +662,7 @@ export function AdminDocuments() {
           wide
         >
           <div style={{ padding: '8px 0' }}>
-            <p style={{ fontSize: 13, color: 'var(--text-secondary, #6b7280)', marginBottom: 16 }}>
+            <p style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16 }}>
               Historical versions and staged revisions for <strong>{versionsTarget.filename}</strong> ({versionsTarget.department}).
             </p>
 
@@ -671,14 +671,14 @@ export function AdminDocuments() {
                 Loading revisions…
               </div>
             ) : versionsList.length === 0 ? (
-              <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-secondary, #6b7280)' }}>
+              <div style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>
                 No revision history found.
               </div>
             ) : (
               <div className="table-wrapper">
                 <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border-color, #e5e7eb)', textAlign: 'left', color: 'var(--text-secondary, #6b7280)' }}>
+                    <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)' }}>
                       <th style={{ padding: '8px 12px' }}>Version</th>
                       <th style={{ padding: '8px 12px' }}>Clearance</th>
                       <th style={{ padding: '8px 12px' }}>Status</th>
@@ -688,7 +688,7 @@ export function AdminDocuments() {
                   </thead>
                   <tbody>
                     {versionsList.map((ver) => (
-                      <tr key={ver.id} style={{ borderBottom: '1px solid var(--border-color, #f3f4f6)' }}>
+                      <tr key={ver.id} style={{ borderBottom: '1px solid var(--border)' }}>
                         <td style={{ padding: '10px 12px', fontWeight: 600 }}>
                           v{ver.version} {ver.is_latest && <span style={{ fontSize: 10, background: 'rgba(16, 185, 129, 0.1)', color: '#10b981', padding: '2px 6px', borderRadius: 4, marginLeft: 6 }}>LATEST</span>}
                         </td>
