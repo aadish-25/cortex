@@ -234,10 +234,13 @@ class CostTracker:
 
         if session is not None:
             try:
-                session.add(log_entry)
-                await session.commit()
+                from backend.db.database import async_session
+
+                async with async_session() as telemetry_session:
+                    telemetry_session.add(log_entry)
+                    await telemetry_session.commit()
             except Exception as e:
-                logger.error("Failed to commit TokenUsageLog to DB: %s", e)
+                logger.error("Failed to commit TokenUsageLog to isolated telemetry session: %s", e)
 
         return log_entry
 
