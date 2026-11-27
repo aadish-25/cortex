@@ -67,6 +67,6 @@ class TestSemanticChunkingAndReranking:
         try:
             with patch("backend.services.retrieval.reranker_service.TextCrossEncoder", return_value=MagicMock()) as mock_enc:
                 reranker_service.get_reranker()
-            mock_enc.assert_called_once_with(model_name=settings.RERANKER_MODEL)
+            mock_enc.assert_called_once_with(model_name=settings.RERANKER_MODEL, local_files_only=True)
         finally:
             reranker_service._reranker_instance = None

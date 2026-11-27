@@ -81,27 +81,50 @@ async def test_in_memory_cost_tracker_with_model_breakdown():
 
 @pytest.mark.asyncio
 async def test_db_persistence_token_usage_with_badges():
+    from sqlmodel import delete
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.token_usage import TokenUsageLog
+    from backend.models.user import User
+
     await init_db()
 
     tracker = CostTracker()
-    test_user = uuid.uuid4()
+    test_uid = uuid.uuid4()
+    test_user = User(
+        id=test_uid,
+        name="Cost Test User",
+        username=f"cost_test_{test_uid.hex[:8]}",
+        email=f"cost_test_{test_uid.hex[:8]}@cortex.test",
+        job_title="QA Engineer",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+        hashed_password="x",
+    )
 
     async with async_session() as session:
-        log = await tracker.record_usage(
-            provider="gemini",
-            model="gemini/gemini-2.5-flash",
-            prompt_tokens=5000,
-            completion_tokens=1000,
-            user_id=test_user,
-            is_free_tier=True,
-            session=session,
-        )
-        assert log.cost_badge == "EXACT_PUBLISHED"
+        session.add(test_user)
+        await session.commit()
+        try:
+            log = await tracker.record_usage(
+                provider="gemini",
+                model="gemini/gemini-2.5-flash",
+                prompt_tokens=5000,
+                completion_tokens=1000,
+                user_id=test_uid,
+                is_free_tier=True,
+                session=session,
+            )
+            assert log.cost_badge == "EXACT_PUBLISHED"
 
-        # Query summary using DB aggregation
-        summary = await tracker.get_summary(session=session)
-        assert summary["total_tokens"] >= 6000
-        assert "gemini" in summary["provider_breakdown"]
-        gem_models = summary["provider_breakdown"]["gemini"]["models"]
-        assert "gemini/gemini-2.5-flash" in gem_models
-        assert gem_models["gemini/gemini-2.5-flash"]["cost_badge"] == "EXACT_PUBLISHED"
+            # Query summary using DB aggregation
+            summary = await tracker.get_summary(session=session)
+            assert summary["total_tokens"] >= 6000
+            assert "gemini" in summary["provider_breakdown"]
+            gem_models = summary["provider_breakdown"]["gemini"]["models"]
+            assert "gemini/gemini-2.5-flash" in gem_models
+            assert gem_models["gemini/gemini-2.5-flash"]["cost_badge"] == "EXACT_PUBLISHED"
+        finally:
+            await session.execute(delete(TokenUsageLog).where(TokenUsageLog.user_id == test_uid))
+            await session.execute(delete(User).where(User.id == test_uid))
+            await session.commit()

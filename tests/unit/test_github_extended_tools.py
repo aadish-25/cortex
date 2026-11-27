@@ -23,7 +23,7 @@ def mock_user():
 @pytest.mark.asyncio
 async def test_get_commit_history_unconfigured():
     """Verifies that get_commit_history returns structured simulated history when PAT is unconfigured."""
-    with patch.object(github_service, "is_configured", False):
+    with patch.object(github_service, "token", ""):
         res = await github_service.get_commit_history(limit=5)
         assert res["status"] == "SUCCESS"
         assert len(res["commits"]) >= 1
@@ -35,7 +35,7 @@ async def test_get_commit_history_unconfigured():
 @pytest.mark.asyncio
 async def test_get_issue_comments_unconfigured():
     """Verifies that get_issue_comments returns structured comments when unconfigured."""
-    with patch.object(github_service, "is_configured", False):
+    with patch.object(github_service, "token", ""):
         res = await github_service.get_issue_comments(issue_number=101)
         assert res["status"] == "SUCCESS"
         assert res["issue_number"] == 101
@@ -46,7 +46,7 @@ async def test_get_issue_comments_unconfigured():
 @pytest.mark.asyncio
 async def test_get_pr_diff_unconfigured():
     """Verifies that get_pr_diff returns diff representation."""
-    with patch.object(github_service, "is_configured", False):
+    with patch.object(github_service, "token", ""):
         res = await github_service.get_pr_diff(pr_number=55)
         assert res["status"] == "SUCCESS"
         assert res["pr_number"] == 55
@@ -57,7 +57,7 @@ async def test_get_pr_diff_unconfigured():
 @pytest.mark.asyncio
 async def test_get_workflow_status_unconfigured():
     """Verifies that get_workflow_status returns CI/CD workflow runs."""
-    with patch.object(github_service, "is_configured", False):
+    with patch.object(github_service, "token", ""):
         res = await github_service.get_workflow_status()
         assert res["status"] == "SUCCESS"
         assert len(res["workflows"]) >= 1
@@ -76,7 +76,7 @@ async def test_dag_orchestrator_github_dispatching(mock_user):
     mock_session = AsyncMock()
     mock_client = AsyncMock()
 
-    with patch.object(github_service, "is_configured", False):
+    with patch.object(github_service, "token", ""):
         out, cites = await execute_task(
             task=task,
             client=mock_client,
@@ -93,10 +93,11 @@ async def test_dag_orchestrator_github_dispatching(mock_user):
 def test_synthesis_join_node_formatting():
     """Verifies synthesis_join_node renders markdown sections for commit history, PR diff, and workflows."""
     plan = ExecutionPlan(
+        original_query="Show commit history and workflow status",
         tasks=[
             PlanTask(id=1, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_COMMIT_HISTORY, query=""),
             PlanTask(id=2, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_WORKFLOW_STATUS, query=""),
-        ]
+        ],
     )
     task_outputs = {
         1: {

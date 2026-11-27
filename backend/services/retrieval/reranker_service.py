@@ -58,21 +58,45 @@ def get_reranker() -> TextCrossEncoder:
     """
     Lazy-loaded singleton instance of FastEmbed Cross-Encoder.
     Uses configured multilingual cross-encoder (Hinglish + multi-script support)
-    and gracefully falls back to local MiniLM if unavailable offline.
+    when locally cached, falling back immediately to already-cached local MiniLM
+    to avoid blocking live request paths on 1GB+ downloads.
     """
     global _reranker_instance
 
     if _reranker_instance is None:
         primary_model = settings.RERANKER_MODEL
+        fallback_model = "Xenova/ms-marco-MiniLM-L-6-v2"
+        # 1. Prefer already-cached primary multilingual model (non-blocking)
+        try:
+            _reranker_instance = TextCrossEncoder(model_name=primary_model, local_files_only=True)
+            return _reranker_instance
+        except Exception:
+            pass
+
+        # 2. Use already-cached MiniLM immediately instead of blocking live HTTP turns on 1.1GB download
+        if primary_model != fallback_model:
+            try:
+                _reranker_instance = TextCrossEncoder(model_name=fallback_model, local_files_only=True)
+                logger.warning(
+                    "Primary reranker '%s' is not cached locally yet; using cached '%s' to avoid blocking live requests.",
+                    primary_model,
+                    fallback_model,
+                )
+                return _reranker_instance
+            except Exception:
+                pass
+
+        # 3. Cold machine with neither model cached: download primary, then fallback
         try:
             _reranker_instance = TextCrossEncoder(model_name=primary_model)
         except Exception as exc:
             logger.warning(
-                "Could not load primary reranker '%s' (%s); falling back to Xenova/ms-marco-MiniLM-L-6-v2",
+                "Could not load primary reranker '%s' (%s); falling back to %s",
                 primary_model,
                 exc,
+                fallback_model,
             )
-            _reranker_instance = TextCrossEncoder(model_name="Xenova/ms-marco-MiniLM-L-6-v2")
+            _reranker_instance = TextCrossEncoder(model_name=fallback_model)
     return _reranker_instance
 
 
