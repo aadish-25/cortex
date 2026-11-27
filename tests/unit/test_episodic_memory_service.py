@@ -1,10 +1,18 @@
+"""
+Integration unit tests verifying long-term memory extraction, semantic search,
+listing, and soft-deletion via canonical `memory_manager` and `memory_store`
+(migrated from deprecated `episodic_memory_service` shim).
+"""
 import uuid
 import pytest
+
 from backend.db.database import async_session, init_db
 from backend.db.qdrant import get_qdrant_client, init_user_memories_collection
 from backend.models.enums import ClearanceLevel, Role
+from backend.models.memory import MemoryStatus
 from backend.models.user import User
-from backend.services.orchestration.episodic_memory_service import episodic_memory_service
+from backend.services.memory.memory_manager import memory_manager
+from backend.services.memory.memory_store import memory_store
 
 
 @pytest.fixture(autouse=True)
@@ -37,75 +45,86 @@ async def sample_user():
 
 
 @pytest.mark.asyncio
-async def test_extract_and_store_memories_deduplication(sample_user):
+async def test_memory_manager_extraction_dedup_list_and_delete(sample_user):
     """
-    Verifies that personal user facts are autonomously extracted from dialogue,
-    vectorized into Qdrant, and deduplicated against repeated facts.
+    Verifies personal user facts are extracted via `memory_manager`, searched,
+    deduplicated against repeat facts, listed, and soft-deleted via `memory_store`.
     """
     client = get_qdrant_client()
 
-    # 1. First fact extraction turn
-    msg1 = "Hi, my name is Ananya and I work primarily out of the Bangalore tech campus."
-    facts1 = await episodic_memory_service.extract_and_store_memories(
-        client=client,
-        user_id=sample_user.id,
-        user_message=msg1,
-    )
-    assert len(facts1) >= 1
-    assert any("Bangalore" in f or "campus" in f or "office" in f or "work" in f for f in facts1)
+    async with async_session() as session:
+        msg1 = "Hi, my name is Ananya and I work primarily out of the Bangalore tech campus."
+        mutated1 = await memory_manager.extract_and_reconcile(
+            session=session,
+            client=client,
+            user_id=sample_user.id,
+            user_message=msg1,
+        )
+        facts1 = [m.content for m in mutated1]
+        assert len(facts1) >= 1
+        assert any("Bangalore" in f or "campus" in f or "office" in f or "work" in f for f in facts1)
 
-    # 2. Semantic Search on-demand
-    memories = await episodic_memory_service.search_memories(
-        client=client,
-        user_id=sample_user.id,
-        query="Which office does the user work from?",
-    )
-    assert len(memories) >= 1
-    assert any("Bangalore" in m for m in memories)
+        hits = await memory_store.semantic_search(
+            session=session,
+            client=client,
+            user_id=sample_user.id,
+            query="Which office does the user work from?",
+        )
+        assert len(hits) >= 1
+        assert any("Bangalore" in m.content for m, _score in hits)
 
-    # 3. Deduplication: user says the same fact again
-    msg2 = "As I mentioned, I am based out of the Bangalore office."
-    facts2 = await episodic_memory_service.extract_and_store_memories(
-        client=client,
-        user_id=sample_user.id,
-        user_message=msg2,
-    )
-    # Deduplication threshold (0.85) should prevent re-inserting the same fact
-    assert len(facts2) == 0
+        msg2 = "As I mentioned, I am based out of the Bangalore office."
+        mutated2 = await memory_manager.extract_and_reconcile(
+            session=session,
+            client=client,
+            user_id=sample_user.id,
+            user_message=msg2,
+        )
+        assert len(mutated2) == 0
 
-    # 4. List memories
-    all_memories = await episodic_memory_service.list_memories(client=client, user_id=sample_user.id)
-    assert len(all_memories) == len(facts1)
+        all_memories, _total = await memory_store.list_memories(
+            session=session,
+            user_id=sample_user.id,
+            status=MemoryStatus.ACTIVE.value,
+        )
+        assert len(all_memories) == len(facts1)
 
-    # 5. Delete memory for privacy compliance
-    mem_id = all_memories[0]["id"]
-    deleted = await episodic_memory_service.delete_memory(client=client, user_id=sample_user.id, memory_id=mem_id)
-    assert deleted is True
+        deleted = await memory_store.soft_delete_memory(
+            session=session,
+            client=client,
+            user_id=sample_user.id,
+            memory_id=all_memories[0].id,
+        )
+        assert deleted is True
 
-    # Confirm deletion
-    post_delete = await episodic_memory_service.list_memories(client=client, user_id=sample_user.id)
-    assert len(post_delete) == len(all_memories) - 1
-    assert not any(p["id"] == mem_id for p in post_delete)
+        post_delete, _ = await memory_store.list_memories(
+            session=session,
+            user_id=sample_user.id,
+            status=MemoryStatus.ACTIVE.value,
+        )
+        assert len(post_delete) == len(all_memories) - 1
+        assert not any(p.id == all_memories[0].id for p in post_delete)
 
 
 @pytest.mark.asyncio
-async def test_extract_general_category_memory(sample_user):
-    """
-    Verifies that a durable fact that does not fit into preference, location,
-    tech stack, or project context is saved under the 'general' category.
-    """
+async def test_memory_manager_general_category(sample_user):
+    """Verifies durable uncategorized facts persist under a valid memory category."""
     client = get_qdrant_client()
     msg = "Just an FYI, my official company mentor is Rajesh from the architecture guild."
-    facts = await episodic_memory_service.extract_and_store_memories(
-        client=client,
-        user_id=sample_user.id,
-        user_message=msg,
-    )
-    assert len(facts) >= 1
+    async with async_session() as session:
+        mutated = await memory_manager.extract_and_reconcile(
+            session=session,
+            client=client,
+            user_id=sample_user.id,
+            user_message=msg,
+        )
+        assert len(mutated) >= 1
 
-    stored = await episodic_memory_service.list_memories(client=client, user_id=sample_user.id)
-    # The fact should be stored and categorized as 'general' (or valid category)
-    mentor_facts = [m for m in stored if "Rajesh" in m.get("fact", "") or "mentor" in m.get("fact", "").lower()]
-    assert len(mentor_facts) >= 1
-    assert mentor_facts[0]["category"] in ["general", "project_context", "preference"]
-
+        stored, _ = await memory_store.list_memories(
+            session=session,
+            user_id=sample_user.id,
+            status=MemoryStatus.ACTIVE.value,
+        )
+        mentor_facts = [m for m in stored if "Rajesh" in m.content or "mentor" in m.content.lower()]
+        assert len(mentor_facts) >= 1
+        assert mentor_facts[0].category in ["general", "project_context", "preference"]
