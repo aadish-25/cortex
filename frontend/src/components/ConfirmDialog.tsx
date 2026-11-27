@@ -115,11 +115,11 @@ export function ConfirmDialog({
           </button>
         </div>
 
-        <div style={{ margin: '0 0 18px', fontSize: 13, lineHeight: 1.5, color: 'var(--muted)' }}>
+        <div style={{ margin: '0 0 14px', fontSize: 13, lineHeight: 1.5, color: 'var(--muted)' }}>
           {typeof message === 'string' ? <p style={{ margin: 0 }}>{message}</p> : message}
         </div>
 
-        <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+        <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, paddingTop: 0 }}>
           <button
             ref={cancelBtnRef}
             type="button"

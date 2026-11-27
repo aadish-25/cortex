@@ -234,8 +234,8 @@ export function AdminUsers() {
     setSaving(true)
     setError('')
     try {
-      await api(`/api/v1/users/${target.id}`, { method: 'DELETE' })
-      setToast('Application rejected and removed.')
+      await api(`/api/v1/users/${target.id}/reject`, { method: 'POST' })
+      setToast('Application marked as Rejected.')
       setModal(null)
       setRejectUserTarget(null)
       await load(page)
@@ -353,6 +353,7 @@ export function AdminUsers() {
               <option value="">All accounts</option>
               <option value="active">Active</option>
               <option value="pending">Pending approval</option>
+              <option value="rejected">Rejected</option>
               <option value="email_pending">Email revision requested</option>
               <option value="inactive">Inactive</option>
             </select>
@@ -379,8 +380,9 @@ export function AdminUsers() {
               {loading && <tr><td colSpan={7} className="table-loading">Loading people…</td></tr>}
               {!loading && result?.items.length === 0 && <tr><td colSpan={7} className="table-empty">No accounts found.</td></tr>}
               {!loading && result?.items.map((person) => {
-                const isApplicant = !person.is_active && (person.department === 'Unassigned' || person.job_title === 'Pending Assignment')
-                const emailReq = emailRequests[person.id]
+                const isRejected = Boolean(person.is_rejected)
+                const isApplicant = !isRejected && !person.is_active && (person.department === 'Unassigned' || person.job_title === 'Pending Assignment')
+                const emailReq = isRejected ? undefined : emailRequests[person.id]
                 const hasPendingReview = Boolean(isApplicant || emailReq)
                 return (
                   <tr key={person.id} className={hasPendingReview ? 'pending-review-row' : ''}>
@@ -405,8 +407,8 @@ export function AdminUsers() {
                     <td><span className={`clearance-tag ${person.clearance_level.toLowerCase()}`}>{person.clearance_level}</span></td>
                     <td>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <span className={`status-pill ${isApplicant ? 'pending' : person.is_active ? 'active' : 'inactive'}`}>
-                          {isApplicant ? 'Awaiting approval' : person.is_active ? 'Active' : 'Inactive'}
+                        <span className={`status-pill ${isRejected ? 'rejected' : isApplicant ? 'pending' : person.is_active ? 'active' : 'inactive'}`}>
+                          {isRejected ? 'Rejected' : isApplicant ? 'Awaiting approval' : person.is_active ? 'Active' : 'Inactive'}
                         </span>
                         {emailReq && (
                           <span className="status-pill warning" style={{ fontSize: 10 }} title={`Requested: ${emailReq.requested_email}`}>
@@ -449,7 +451,7 @@ export function AdminUsers() {
       </section>
 
       {modal === 'review' && selected && (() => {
-        const isApplicant = !selected.is_active && (selected.department === 'Unassigned' || selected.job_title === 'Pending Assignment')
+        const isApplicant = !selected.is_rejected && !selected.is_active && (selected.department === 'Unassigned' || selected.job_title === 'Pending Assignment')
         const emailReq = emailRequests[selected.id]
 
         if (isApplicant) {
@@ -702,7 +704,7 @@ export function AdminUsers() {
           title="Reject access request?"
           message={
             <span>
-              Reject access request for <strong>{rejectUserTarget.name}</strong> ({rejectUserTarget.email})? This will delete the pending request.
+              Reject access request for <strong>{rejectUserTarget.name}</strong> ({rejectUserTarget.email})? This will mark the application as Rejected and decline workspace access.
             </span>
           }
           confirmText="Reject request"

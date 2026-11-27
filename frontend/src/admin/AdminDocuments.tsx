@@ -453,7 +453,7 @@ export function AdminDocuments() {
                           className="icon-button small"
                           disabled={busyId === doc.id || doc.status === 'UPDATING' || !doc.is_latest || !doc.has_source_file}
                           onClick={() => void documentAction(doc, 'reindex')}
-                          title="Reindex"
+                          title={doc.has_source_file ? 'Reindex' : 'Reindex unavailable (source file missing)'}
                         >
                           <RefreshCw size={15} />
                         </button>
@@ -470,9 +470,9 @@ export function AdminDocuments() {
                         </button>
                         <button
                           className="icon-button small"
-                          disabled={busyId === doc.id || !doc.is_latest}
+                          disabled={busyId === doc.id || !doc.is_latest || doc.version <= 1}
                           onClick={() => void documentAction(doc, 'rollback')}
-                          title="Restore previous version"
+                          title={doc.version <= 1 ? 'No previous version available' : 'Restore previous version'}
                         >
                           <RotateCcw size={15} />
                         </button>

@@ -47,21 +47,27 @@ export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNav
 
   async function confirmDelete() {
     if (!deleteTarget) return
-    setIsDeleting(true)
+    const target = deleteTarget
+    const targetId = target.id
+    const prevConversations = conversations
+
+    // Optimistic instant delete: dismiss modal and update sidebar immediately
+    setDeleteTarget(null)
     setDeleteError(null)
-    const targetId = deleteTarget.id
+    setIsDeleting(false)
+    setConversations((prev) => prev.filter((c) => c.id !== targetId))
+    if (location.pathname === `/chat/${targetId}` || location.pathname === `/chat/${targetId}/`) {
+      navigate('/chat')
+    }
+
     try {
       await api(`/api/v1/chat/conversations/${targetId}`, { method: 'DELETE' })
-      setConversations((prev) => prev.filter((c) => c.id !== targetId))
-      setDeleteTarget(null)
-      if (location.pathname === `/chat/${targetId}` || location.pathname === `/chat/${targetId}/`) {
-        navigate('/chat')
-      }
     } catch (err) {
+      // Revert optimistic removal only if the background request failed
+      setConversations(prevConversations)
       const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Could not delete conversation.'
       setDeleteError(msg)
-    } finally {
-      setIsDeleting(false)
+      setDeleteTarget(target)
     }
   }
 
@@ -184,7 +190,7 @@ export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNav
         title="Delete conversation?"
         message={
           <div>
-            <p style={{ margin: '0 0 8px' }}>
+            <p style={{ margin: 0 }}>
               This will permanently delete &ldquo;<strong>{deleteTarget.title || 'New conversation'}</strong>&rdquo; and its message history. This action cannot be undone.
             </p>
             {deleteError && (
