@@ -107,6 +107,9 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
     RERANKER_CONFIDENCE_THRESHOLD: float = 0.35
+    RERANKER_FUZZY_THRESHOLD: float = 0.15
+    RETRIEVAL_ALPHA: float = 0.5
+    RRF_K: int = 60
     DENSE_TOP_K: int = 25
     SPARSE_TOP_K: int = 25
     RRF_TOP_K: int = 25
