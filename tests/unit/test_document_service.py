@@ -118,3 +118,15 @@ async def test_document_audit_log_created(db_session: AsyncSession):
     audit_entry = res.scalars().first()
     assert audit_entry is not None
     assert audit_entry.status_code == 200
+
+
+def test_has_stored_source_file_supports_local_and_https(tmp_path):
+    from backend.services.ingestion.document_service import has_stored_source_file
+
+    assert has_stored_source_file(None) is False
+    assert has_stored_source_file("https://res.cloudinary.com/demo/raw/upload/doc.md") is True
+    missing = tmp_path / "missing.md"
+    assert has_stored_source_file(str(missing)) is False
+    existing = tmp_path / "existing.md"
+    existing.write_bytes(b"hello")
+    assert has_stored_source_file(str(existing)) is True

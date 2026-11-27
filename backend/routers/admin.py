@@ -398,7 +398,7 @@ async def get_admin_notifications(
     # 1. Pending account self-registrations
     pending_users_stmt = (
         select(User)
-        .where(User.is_active == False, User.department == "Unassigned")
+        .where(User.is_active == False, User.is_rejected == False, User.department == "Unassigned")
         .order_by(col(User.created_at).desc())
     )
     res_users = await session.execute(pending_users_stmt)
