@@ -89,16 +89,16 @@ async def execute_hybrid_search(
     client: QdrantClient,
     query: str,
     rbac_filter: models.Filter,
-    dense_limit: int = 25,
-    sparse_limit: int = 25,
+    dense_limit: int = settings.DENSE_TOP_K,
+    sparse_limit: int = settings.SPARSE_TOP_K,
 ) -> Tuple[List[Any], List[Any]]:
     """
     Generates query vectors and executes Dense + Sparse BM25 searches in parallel via asyncio.gather.
     Uses modern Qdrant client.query_points with named vector targets ('dense' and 'bm25').
     """
-    # 1. Embed query into Dense 384d float vector and Sparse BM25 token vector
-    query_dense = generate_dense_embeddings([query])[0]
-    query_sparse = generate_sparse_embeddings([query])[0]
+    # 1. Embed query into Dense 384d float vector and Sparse BM25 token vector off the event loop
+    query_dense = (await asyncio.to_thread(generate_dense_embeddings, [query]))[0]
+    query_sparse = (await asyncio.to_thread(generate_sparse_embeddings, [query]))[0]
 
     loop = asyncio.get_running_loop()
 
@@ -133,35 +133,43 @@ async def execute_hybrid_search(
 def reciprocal_rank_fusion(
     dense_hits: List[Any],
     sparse_hits: List[Any],
-    k: int = 60,
+    k: int = settings.RRF_K,
     top_k: int = 25,
+    alpha: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Fuses dense and sparse result lists using Reciprocal Rank Fusion (RRF).
-    Formula: RRF(d) = sum(1 / (k + rank_m(d))) for m in {dense, sparse}.
+    Fuses dense and sparse result lists using Weighted Reciprocal Rank Fusion (RRF).
+    Formula: score(d) = alpha * (1 / (k + rank_dense(d) + 1))
+                      + (1 - alpha) * (1 / (k + rank_sparse(d) + 1)).
     Deduplicates chunks and returns top_k candidate payloads.
     """
+    weight = settings.RETRIEVAL_ALPHA if alpha is None else max(0.0, min(1.0, float(alpha)))
+    dense_weight = weight
+    sparse_weight = 1.0 - weight
+
     rrf_scores: Dict[str, float] = {}
     hit_data: Dict[str, Dict[str, Any]] = {}
 
-    # Accumulate reciprocal rank scores from dense search
-    for rank, hit in enumerate(dense_hits):
-        doc_id = str(hit.id)
-        payload = dict(hit.payload or {})
-        payload["id"] = doc_id
-        hit_data[doc_id] = payload
-        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
-
-    # Accumulate reciprocal rank scores from sparse BM25 search
-    for rank, hit in enumerate(sparse_hits):
-        doc_id = str(hit.id)
-        if doc_id not in hit_data:
+    # Accumulate weighted reciprocal rank scores from dense search
+    if dense_weight > 0.0:
+        for rank, hit in enumerate(dense_hits):
+            doc_id = str(hit.id)
             payload = dict(hit.payload or {})
             payload["id"] = doc_id
             hit_data[doc_id] = payload
-        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
+            rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + dense_weight * (1.0 / (k + rank + 1))
 
-    # Sort candidates descending by fused RRF score
+    # Accumulate weighted reciprocal rank scores from sparse BM25 search
+    if sparse_weight > 0.0:
+        for rank, hit in enumerate(sparse_hits):
+            doc_id = str(hit.id)
+            if doc_id not in hit_data:
+                payload = dict(hit.payload or {})
+                payload["id"] = doc_id
+                hit_data[doc_id] = payload
+            rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + sparse_weight * (1.0 / (k + rank + 1))
+
+    # Sort candidates descending by fused weighted RRF score
     sorted_ids = sorted(
         rrf_scores.keys(), key=lambda doc_id: rrf_scores[doc_id], reverse=True
     )
@@ -173,12 +181,14 @@ async def internal_knowledge_search(
     user: User,
     query: str,
     top_k: int = 5,
+    alpha: Optional[float] = None,
+    rrf_top_k: int = settings.RRF_TOP_K,
 ) -> SearchResult:
     """
     End-to-End Enterprise Retrieval Pipeline (Phase 2.5):
     1. Zero-Knowledge 3D RBAC Pre-Filter (Decision D3).
     2. Parallel Dense + BM25 Qdrant Search (asyncio.gather).
-    3. Reciprocal Rank Fusion (RRF) -> Top 25 candidates.
+    3. Weighted Reciprocal Rank Fusion (RRF) -> Top candidates.
     4. FastEmbed Cross-Encoder Re-Ranking -> Top 5 passages (Decision D7).
     5. Calibrated Confidence Cutoff (Decisions D10 & D11).
     """
@@ -188,8 +198,13 @@ async def internal_knowledge_search(
     # 2. Execute parallel hybrid retrieval
     dense_hits, sparse_hits = await execute_hybrid_search(client, query, rbac_filter)
 
-    # 3. Fuse candidates via Reciprocal Rank Fusion (RRF)
-    candidates = reciprocal_rank_fusion(dense_hits, sparse_hits, top_k=25)
+    # 3. Fuse candidates via Weighted Reciprocal Rank Fusion (RRF)
+    candidates = reciprocal_rank_fusion(
+        dense_hits,
+        sparse_hits,
+        top_k=rrf_top_k,
+        alpha=alpha,
+    )
     if not candidates:
         return SearchResult(
             query=query,
