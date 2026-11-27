@@ -19,6 +19,16 @@ function loadSavedDocsCache(): Page<DocumentRecord> | null {
 
 let _docsCache: Page<DocumentRecord> | null = loadSavedDocsCache()
 
+function getValidDocsCache(): Page<DocumentRecord> | null {
+  const sessionEntry = loadSavedDocsCache()
+  if (!sessionEntry) {
+    _docsCache = null
+    return null
+  }
+  _docsCache = sessionEntry
+  return _docsCache
+}
+
 function saveDocsCache(data: Page<DocumentRecord>) {
   try {
     _docsCache = data
@@ -27,14 +37,15 @@ function saveDocsCache(data: Page<DocumentRecord>) {
 }
 
 export function AdminDocuments() {
-  const [result, setResult] = useState<Page<DocumentRecord> | null>(_docsCache)
+  const initialDocs = getValidDocsCache()
+  const [result, setResult] = useState<Page<DocumentRecord> | null>(initialDocs)
   const [page, setPage] = useState(1)
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
   const [department, setDepartment] = useState('')
   const [clearance, setClearance] = useState('')
   const [onlyLatest, setOnlyLatest] = useState(true)
-  const [loading, setLoading] = useState(!_docsCache)
+  const [loading, setLoading] = useState(!initialDocs)
   const [uploadError, setUploadError] = useState('')
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null)
 

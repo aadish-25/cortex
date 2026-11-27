@@ -37,9 +37,8 @@ class TestSemanticChunkingAndReranking:
         joined = " ".join(c.text for c in chunks)
         for intact_word in ["reimbursement", "metropolitan", "Supercalifragilistic", "verification", "expenditure", "beforehand"]:
             assert intact_word in joined
-        # No chunk may start or end on a fragment caused by raw mid-word slicing
-        for c in chunks:
-            assert all(len(c.text) <= 125 for c in chunks)
+        # Every chunk respects bounded length without mid-word slicing
+        assert all(len(c.text) <= 125 for c in chunks)
 
     def test_chunk_overlap_ge_chunk_size_does_not_loop_infinitely(self):
         text = "Sentence one explains leave accruals. Sentence two explains carry-forward caps. Sentence three covers encashment."

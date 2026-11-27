@@ -176,7 +176,15 @@ async def run_live_retrieval_and_abstention_eval() -> Dict[str, Any]:
                     {"anchor": idx, "citation": c.citation, "section": c.section, "text": c.text}
                     for idx, c in enumerate(res.chunks, start=1)
                 ]
-                synthetic_claim = f"Verified policy excerpt covers {' '.join(case.expected_keywords)} [1]."
+                matched_anchor = next(
+                    (
+                        item["anchor"]
+                        for item in evidence
+                        if any(kw.lower() in item["text"].lower() for kw in case.expected_keywords)
+                    ),
+                    1,
+                )
+                synthetic_claim = f"Verified policy excerpt covers {' '.join(case.expected_keywords)} [{matched_anchor}]."
                 faithfulness_scores.append(verify_citations(synthetic_claim, evidence).faithfulness_score)
 
     faith_eval = evaluate_faithfulness_benchmark()

@@ -291,7 +291,6 @@ async def execute_task(
             from backend.models.action_draft import ActionDraftCreateRequest
             req = ActionDraftCreateRequest(
                 query=task.query,
-                context=derived_ctx or None,
                 domain_fields=domain_fields,
             )
             draft_resp = await action_engine.create_draft(session, user, req)
@@ -582,8 +581,17 @@ def synthesis_join_node(
             external_index = []
             for source in output:
                 anchor_counter += 1
-                citation_map[anchor_counter] = f"{source.title} — {source.url}"
-                external_index.append(f"[{anchor_counter}] {source.title} — {source.url}")
+                citation_label = f"{source.title} — {source.url}"
+                citation_map[anchor_counter] = citation_label
+                evidence_chunks.append({
+                    "anchor": anchor_counter,
+                    "chunk_id": "",  # Opaque web source omitted from Qdrant evidence drawer, verified server-side
+                    "citation": citation_label,
+                    "section": "External Web Source",
+                    "department": "External",
+                    "text": source.snippet,
+                })
+                external_index.append(f"[{anchor_counter}] {citation_label}")
             response_sections.append(
                 f"<external_web_sources>\n{xml_blocks}\n</external_web_sources>\n"
                 + "External citation map:\n" + "\n".join(external_index)
@@ -819,9 +827,12 @@ def build_dag_trace(
                 ),
                 2,
             )
+            has_crag = isinstance(output, SearchResult) and output.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW)
+            # task_latencies includes reranking + CRAG recovery spans; subtract so total_latency_ms is not double-counted
+            retrieval_only_ms = round(max(0.0, latency - rerank_ms - (crag_ms if has_crag else 0.0)), 2)
             node_details["internal_rag"] = {
                 "status": "completed",
-                "latency_ms": latency,
+                "latency_ms": retrieval_only_ms,
                 "input_summary": f"Query: {task.query}",
                 "output_summary": f"Hybrid retrieved {chunks_cnt} chunk(s) (Confidence: {output.confidence.value if isinstance(output, SearchResult) else 'N/A'})",
             }
@@ -831,7 +842,7 @@ def build_dag_trace(
                 "input_summary": f"Reranking candidate chunks for: {task.query[:60]}",
                 "output_summary": f"Top score: {output.top_score if isinstance(output, SearchResult) else 'N/A'}",
             }
-            if isinstance(output, SearchResult) and output.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW):
+            if has_crag:
                 executed_nodes.add("crag_recovery")
                 node_details["crag_recovery"] = {
                     "status": "completed",
@@ -923,7 +934,7 @@ def build_dag_trace(
         "edges": edges_with_state,
         "executed_node_ids": sorted(list(executed_nodes)),
         "node_details": node_details,
-        "total_latency_ms": round(total_latency, 1),
+        "total_latency_ms": round(total_latency, 2),
         "confidence": overall_confidence.value,
     }
 
