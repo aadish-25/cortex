@@ -505,11 +505,11 @@ async def test_delete_conversation_cascades_safely(auth_headers, test_user):
             id=mem_id,
             user_id=test_user.id,
             category="preference",
-            fact="Prefers concise code",
+            content="Prefers concise code",
             source_conversation_id=conv_id,
             source_message_id=msg2_id,
             status="active",
-            confidence_score=0.95,
+            confidence=0.95,
         )
         quality = QueryQualityLog(
             id=qual_id,
@@ -571,6 +571,7 @@ async def test_delete_conversation_cross_user_forbidden(auth_headers, test_user)
             name="Alice Peer",
             username=f"alice_{uuid.uuid4().hex[:6]}",
             email=f"alice_{uuid.uuid4().hex[:6]}@cortex.local",
+            job_title="Engineer",
             hashed_password="hash",
             role=Role.EMPLOYEE,
             department="Engineering",

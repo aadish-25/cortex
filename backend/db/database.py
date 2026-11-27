@@ -50,6 +50,7 @@ async def init_db() -> None:
             await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summarized_until_at TIMESTAMPTZ;"))
             await conn.execute(sa.text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_path TEXT;"))
             await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_complete BOOLEAN NOT NULL DEFAULT TRUE;"))
+            await conn.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_rejected BOOLEAN NOT NULL DEFAULT FALSE;"))
             await conn.execute(sa.text("""
                 DELETE FROM message_feedback a USING message_feedback b
                 WHERE a.message_id = b.message_id AND a.user_id = b.user_id
@@ -74,6 +75,11 @@ async def init_db() -> None:
             )
             if "is_complete" not in message_columns:
                 await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN is_complete BOOLEAN NOT NULL DEFAULT 1"))
+            user_columns = await conn.run_sync(
+                lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()]
+            )
+            if "is_rejected" not in user_columns:
+                await conn.execute(sa.text("ALTER TABLE users ADD COLUMN is_rejected BOOLEAN NOT NULL DEFAULT 0"))
             await conn.execute(sa.text("""
                 DELETE FROM message_feedback
                 WHERE rowid NOT IN (

@@ -52,6 +52,27 @@ def persist_document_file(document_id: uuid.UUID, filename: str, content: bytes)
         return str(destination)
 
 
+def has_stored_source_file(storage_path: Optional[str]) -> bool:
+    """Check whether a retained source file exists locally or on remote cloud storage."""
+    if not storage_path:
+        return False
+    if storage_path.startswith(("http://", "https://")):
+        return True
+    return Path(storage_path).is_file()
+
+
+def read_stored_source_file(storage_path: str) -> bytes:
+    """Read source document bytes from local storage or remote HTTP(S) URL."""
+    if storage_path.startswith(("http://", "https://")):
+        import httpx
+
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            resp = client.get(storage_path)
+            resp.raise_for_status()
+            return resp.content
+    return Path(storage_path).read_bytes()
+
+
 async def record_document_processing_log(
     session: AsyncSession,
     document_id: uuid.UUID,

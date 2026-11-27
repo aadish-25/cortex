@@ -41,7 +41,21 @@ async def authenticate_user(
             detail="Invalid username or password",
         )
 
-    # 3. Verify account state (active & not revoked)
+    # 3. Verify account state (active, not rejected, & not revoked)
+    if getattr(user, "is_rejected", False):
+        await log_audit_event(
+            session=session,
+            event_tag="AUTH_LOGIN_BLOCKED",
+            category=AuditCategory.AUTH,
+            user_id=user.id,
+            status_code=403,
+            details="Login blocked: application rejected",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account application was rejected",
+        )
+
     if not user.is_active or user.token_version == -1:
         await log_audit_event(
             session=session,

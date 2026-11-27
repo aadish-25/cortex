@@ -15,6 +15,7 @@ class UserBase(SQLModel):
     department: str = Field(index=True, description="User department e.g. Engineering, HR")
     clearance_level: ClearanceLevel = Field(default=ClearanceLevel.INTERNAL, description="Public, Internal, Confidential")
     is_active: bool = Field(default=True)
+    is_rejected: bool = Field(default=False)
 
 
 class User(UserBase, table=True):

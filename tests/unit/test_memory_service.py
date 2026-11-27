@@ -190,3 +190,24 @@ async def test_lazy_cached_summary_compaction(sample_user, monkeypatch):
         db_history = await memory_service.get_conversation_history(session, conv.id)
         assert len(db_history) == 6
 
+
+@pytest.mark.asyncio
+async def test_branch_ancestry_isolation(sample_user):
+    """Verifies that branch traversal excludes turns from sibling assistant/user branches."""
+    async with async_session() as session:
+        conv = await memory_service.get_or_create_conversation(session, sample_user.id)
+        u1 = await memory_service.append_message(session, conv.id, "user", "Prompt A")
+        a1 = await memory_service.append_message(session, conv.id, "assistant", "Answer A1", parent_message_id=u1.id, variant_index=1)
+        a2 = await memory_service.append_message(session, conv.id, "assistant", "Answer A2", parent_message_id=u1.id, variant_index=2)
+        u2 = await memory_service.append_message(session, conv.id, "user", "Prompt B on A1", parent_message_id=a1.id)
+        b1 = await memory_service.append_message(session, conv.id, "assistant", "Answer B1", parent_message_id=u2.id, variant_index=1)
+
+        branch_a2 = await memory_service.get_conversation_history(session, conv.id, leaf_message_id=a2.id)
+        assert [m.content for m in branch_a2] == ["Prompt A", "Answer A2"]
+
+        branch_b1 = await memory_service.get_conversation_history(session, conv.id, leaf_message_id=b1.id)
+        assert [m.content for m in branch_b1] == ["Prompt A", "Answer A1", "Prompt B on A1", "Answer B1"]
+
+        root_edit = await memory_service.get_conversation_history(session, conv.id, empty_branch=True)
+        assert root_edit == []
+

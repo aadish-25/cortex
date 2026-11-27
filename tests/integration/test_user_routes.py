@@ -195,3 +195,77 @@ async def test_admin_revoke_user_sessions():
                 u.token_version = 1
                 session.add(u)
                 await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_admin_reject_application_and_login_blocked():
+    """Verifies rejecting a pending applicant marks them Rejected, excludes pending/notifications, and blocks login."""
+    from backend.core.security import hash_password
+    from backend.db.database import async_session
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+
+    uid = uuid.uuid4().hex[:6]
+    applicant_id = uuid.uuid4()
+    username = f"applicant_{uid}"
+    password = "ApplicantPass123!"
+
+    async with async_session() as session:
+        applicant = User(
+            id=applicant_id,
+            name=f"Pending Applicant {uid}",
+            username=username,
+            email=f"{username}@gmail.com",
+            job_title="Pending Assignment",
+            hashed_password=hash_password(password),
+            role=Role.EMPLOYEE,
+            department="Unassigned",
+            clearance_level=ClearanceLevel.PUBLIC,
+            token_version=1,
+            is_active=False,
+            is_rejected=False,
+        )
+        session.add(applicant)
+        await session.commit()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            admin_token = await get_auth_token(client, "admin", "admin123")
+            headers = {"Authorization": f"Bearer {admin_token}"}
+
+            reject_res = await client.post(f"/api/v1/users/{applicant_id}/reject", headers=headers)
+            assert reject_res.status_code == 200
+            body = reject_res.json()
+            assert body["is_rejected"] is True
+            assert body["is_active"] is False
+
+            rejected_list = await client.get(f"/api/v1/users/?account_status=rejected&search={username}", headers=headers)
+            assert rejected_list.status_code == 200
+            assert any(u["id"] == str(applicant_id) for u in rejected_list.json()["items"])
+
+            pending_list = await client.get(f"/api/v1/users/?account_status=pending&search={username}", headers=headers)
+            assert pending_list.status_code == 200
+            assert all(u["id"] != str(applicant_id) for u in pending_list.json()["items"])
+
+            inactive_list = await client.get(f"/api/v1/users/?account_status=inactive&search={username}", headers=headers)
+            assert inactive_list.status_code == 200
+            assert all(u["id"] != str(applicant_id) for u in inactive_list.json()["items"])
+
+            notif_res = await client.get("/api/v1/admin/notifications", headers=headers)
+            assert notif_res.status_code == 200
+            assert all(n["user_id"] != str(applicant_id) for n in notif_res.json().get("notifications", []))
+
+            login_res = await client.post("/api/v1/auth/login", json={"identifier": username, "password": password})
+            assert login_res.status_code == 403
+            assert "rejected" in login_res.json()["detail"].lower()
+    finally:
+        from sqlmodel import select
+        from backend.models.audit import AuditLog
+        async with async_session() as session:
+            audit_rows = (await session.execute(select(AuditLog).where(AuditLog.user_id == applicant_id))).scalars().all()
+            for a in audit_rows:
+                await session.delete(a)
+            row = await session.get(User, applicant_id)
+            if row:
+                await session.delete(row)
+            await session.commit()
