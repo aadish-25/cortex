@@ -33,7 +33,9 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
     from backend.services.ingestion.chunking_service import chunk_sections
     from backend.services.ingestion.document_service import (
         finalize_document_activation,
+        has_stored_source_file,
         mark_document_failed,
+        read_stored_source_file,
         record_document_processing_log,
     )
     from backend.services.ingestion.ingestion_service import parse_file
@@ -48,13 +50,13 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
             doc = result.scalar_one_or_none()
             if doc is None:
                 return {"status": "ERROR", "error": "Document not found"}
-            if not doc.storage_path or not Path(doc.storage_path).is_file():
+            if not has_stored_source_file(doc.storage_path):
                 await mark_document_failed(session, doc.id, "Original source file is unavailable")
                 return {"status": "FAILED", "error": "Original source file is unavailable"}
 
             try:
                 await record_document_processing_log(session, doc.id, "source_read", "STARTED", "Reading retained original file.")
-                source = Path(doc.storage_path).read_bytes()
+                source = read_stored_source_file(doc.storage_path)  # type: ignore[arg-type]
                 sections = parse_file(doc.filename, source)
                 await record_document_processing_log(session, doc.id, "parse", "COMPLETED", f"Parsed {len(sections)} source sections.")
                 chunks = chunk_sections(

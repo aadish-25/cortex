@@ -150,11 +150,58 @@ class MemoryService:
         session: AsyncSession,
         conversation_id: uuid.UUID,
         limit: int = 50,
+        leaf_message_id: Optional[uuid.UUID] = None,
+        empty_branch: bool = False,
     ) -> List[ChatMessage]:
         """
-        Retrieves the most recent chronological dialogue turns formatted as ChatMessage models.
-        Queries descending to capture the latest messages, then reverses to chronological order.
+        Retrieves the active branch of dialogue turns formatted as ChatMessage models.
+        When `leaf_message_id` is supplied, walks `parent_message_id` ancestors backwards
+        so regenerated or edited sibling branches never leak into LLM context.
         """
+        if empty_branch:
+            return []
+
+        if leaf_message_id is not None:
+            all_stmt = (
+                select(Message)
+                .where(Message.conversation_id == conversation_id)
+                .order_by(col(Message.created_at).asc(), col(Message.id).asc())
+            )
+            all_rows = list((await session.execute(all_stmt)).scalars().all())
+            by_id = {m.id: m for m in all_rows}
+            chain: List[Message] = []
+            seen: set[uuid.UUID] = set()
+            curr_id: Optional[uuid.UUID] = leaf_message_id
+            while curr_id is not None and curr_id in by_id and curr_id not in seen:
+                seen.add(curr_id)
+                node = by_id[curr_id]
+                chain.append(node)
+                if node.parent_message_id is not None:
+                    curr_id = node.parent_message_id
+                else:
+                    # Legacy unlinked Turn 2+ message (variant_index == 1 created after an earlier assistant)
+                    prev_candidates = [
+                        m for m in all_rows
+                        if m.created_at < node.created_at
+                        and m.sender != node.sender
+                        and m.id not in seen
+                    ]
+                    if node.sender == "user" and node.variant_index == 1 and prev_candidates:
+                        curr_id = prev_candidates[-1].id
+                    else:
+                        curr_id = None
+            chain.reverse()
+            if len(chain) > limit:
+                chain = chain[-limit:]
+            return [
+                ChatMessage(
+                    role=ChatRole.USER if m.sender == "user" else ChatRole.ASSISTANT,
+                    content=m.content,
+                    timestamp=m.created_at,
+                )
+                for m in chain
+            ]
+
         stmt = (
             select(Message)
             .where(Message.conversation_id == conversation_id)
@@ -194,6 +241,8 @@ class MemoryService:
         self,
         session: AsyncSession,
         conversation_id: uuid.UUID,
+        leaf_message_id: Optional[uuid.UUID] = None,
+        empty_branch: bool = False,
     ) -> Tuple[Optional[Conversation], Optional[str], List[ChatMessage], int, bool]:
         """
         Loads conversation watermark state and splits messages into:
@@ -209,7 +258,13 @@ class MemoryService:
         cached_summary = conversation.summary.strip() if (conversation and conversation.summary) else None
         watermark = conversation.summarized_until_at if conversation else None
 
-        history = await self.get_conversation_history(session, conversation_id, limit=200)
+        history = await self.get_conversation_history(
+            session,
+            conversation_id,
+            limit=200,
+            leaf_message_id=leaf_message_id,
+            empty_branch=empty_branch,
+        )
         if not history:
             return conversation, cached_summary, [], 0, False
 
@@ -237,9 +292,13 @@ class MemoryService:
         self,
         session: AsyncSession,
         conversation_id: uuid.UUID,
+        leaf_message_id: Optional[uuid.UUID] = None,
+        empty_branch: bool = False,
     ) -> bool:
         """Fast DB-only pre-check so ChatService can emit a live 'Compacting' SSE event before LLM compaction starts."""
-        _, _, _, _, requires_compaction = await self._load_active_window_state(session, conversation_id)
+        _, _, _, _, requires_compaction = await self._load_active_window_state(
+            session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
+        )
         return requires_compaction
 
     async def prepare_context_window(
@@ -247,6 +306,8 @@ class MemoryService:
         session: AsyncSession,
         conversation_id: uuid.UUID,
         user: User,
+        leaf_message_id: Optional[uuid.UUID] = None,
+        empty_branch: bool = False,
     ) -> Tuple[List[ChatMessage], bool]:
         """
         Constructs a ChatGPT-style watermarked context window (Decisions D28 & D37).
@@ -261,7 +322,9 @@ class MemoryService:
           - PostgreSQL `messages` table remains 100% append-only and immutable.
         """
         conversation, cached_summary, unsummarized, active_tokens, requires_compaction = (
-            await self._load_active_window_state(session, conversation_id)
+            await self._load_active_window_state(
+                session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
+            )
         )
         if not unsummarized:
             return [], False

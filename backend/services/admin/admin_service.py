@@ -295,15 +295,17 @@ async def trigger_document_reindex(
             "status": "ALREADY_UPDATING",
             "message": "This document is already being processed.",
         }
-    from pathlib import Path
-    if not doc.storage_path or not Path(doc.storage_path).is_file():
+    from backend.services.ingestion.document_service import (
+        has_stored_source_file,
+        record_document_processing_log,
+    )
+    if not has_stored_source_file(doc.storage_path):
         raise ValueError("Original file is unavailable; this document must be uploaded again before it can be reindexed.")
 
     doc.status = DocumentStatus.UPDATING
     doc.is_live = False
     session.add(doc)
     await session.commit()
-    from backend.services.ingestion.document_service import record_document_processing_log
     await record_document_processing_log(session, doc.id, "reindex", "QUEUED", "Administrator requested document reindexing.")
 
     # Quarantine existing vectors before rebuilding; never leave stale content searchable.
@@ -470,7 +472,7 @@ async def list_document_processing_logs(
 
 
 async def rollback_document_version(session: AsyncSession, doc_id: uuid.UUID) -> Dict[str, Any]:
-    """Restore the latest prior version for the document family, even if a newer replacement failed."""
+    """Restore a prior revision for the document family, even if a newer replacement failed or vectors were purged."""
     requested_result = await session.execute(select(Document).where(Document.id == doc_id))
     requested = requested_result.scalar_one_or_none()
     if requested is None:
@@ -485,13 +487,38 @@ async def rollback_document_version(session: AsyncSession, doc_id: uuid.UUID) ->
     if len(versions) < 2:
         raise ValueError("No previous document version is available to restore")
 
-    latest = versions[0]
-    previous = next((item for item in versions[1:] if item.status == DocumentStatus.ACTIVE), None)
-    if previous is None:
-        raise ValueError("No previously indexed document version is available to restore")
     from backend.db.qdrant import get_qdrant_client
     from qdrant_client import models
+    from backend.services.ingestion.document_service import (
+        has_stored_source_file,
+        read_stored_source_file,
+    )
     client = get_qdrant_client()
+
+    latest = versions[0]
+
+    def _has_source(doc_obj: Document) -> bool:
+        return has_stored_source_file(doc_obj.storage_path)
+
+    def _has_qdrant_points(doc_obj: Document) -> bool:
+        flt = models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc_obj.id)))])
+        return getattr(client.count(collection_name=settings.QDRANT_COLLECTION, count_filter=flt, exact=False), "count", 0) > 0
+
+    if requested.id != latest.id:
+        if requested.status != DocumentStatus.ACTIVE and not _has_source(requested) and not _has_qdrant_points(requested):
+            raise ValueError("Selected document version has no stored source or vectors to restore")
+        previous = requested
+    else:
+        previous = next(
+            (
+                item
+                for item in versions[1:]
+                if item.status == DocumentStatus.ACTIVE or _has_source(item) or _has_qdrant_points(item)
+            ),
+            None,
+        )
+    if previous is None:
+        raise ValueError("No previously indexed document version is available to restore")
 
     # Fail closed: make all versions inactive, then activate (or re-index if purged) prior version.
     for version in versions:
@@ -502,30 +529,27 @@ async def rollback_document_version(session: AsyncSession, doc_id: uuid.UUID) ->
         )
     prev_filter = models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(previous.id))) ])
     count_res = client.count(collection_name=settings.QDRANT_COLLECTION, count_filter=prev_filter, exact=False)
-    if getattr(count_res, "count", 0) == 0 and previous.storage_path:
-        from pathlib import Path
-        source_path = Path(previous.storage_path)
-        if source_path.is_file():
-            from backend.services.ingestion.ingestion_service import parse_file
-            from backend.services.ingestion.chunking_service import chunk_sections
-            from backend.services.vector.vector_service import index_document_chunks
-            sections = parse_file(previous.filename, source_path.read_bytes())
-            chunks = chunk_sections(
-                sections=sections,
-                title=previous.title,
+    if getattr(count_res, "count", 0) == 0 and _has_source(previous):
+        from backend.services.ingestion.ingestion_service import parse_file
+        from backend.services.ingestion.chunking_service import chunk_sections
+        from backend.services.vector.vector_service import index_document_chunks
+        sections = parse_file(previous.filename, read_stored_source_file(previous.storage_path))  # type: ignore[arg-type]
+        chunks = chunk_sections(
+            sections=sections,
+            title=previous.title,
+            version=previous.version,
+            department=previous.department,
+        )
+        if chunks:
+            index_document_chunks(
+                client=client,
+                document_id=previous.id,
                 version=previous.version,
                 department=previous.department,
+                clearance_level=previous.clearance_level,
+                chunks=chunks,
+                is_live=True,
             )
-            if chunks:
-                index_document_chunks(
-                    client=client,
-                    document_id=previous.id,
-                    version=previous.version,
-                    department=previous.department,
-                    clearance_level=previous.clearance_level,
-                    chunks=chunks,
-                    is_live=True,
-                )
     else:
         client.set_payload(
             collection_name=settings.QDRANT_COLLECTION,

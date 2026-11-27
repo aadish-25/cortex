@@ -102,12 +102,16 @@ async def list_users(
         conditions.append(User.is_active == True)
     elif account_status == "pending":
         conditions.append(User.is_active == False)
+        conditions.append(User.is_rejected == False)
         conditions.append(or_(User.department == "Unassigned", User.job_title == "Pending Assignment"))
+    elif account_status == "rejected":
+        conditions.append(User.is_rejected == True)
     elif account_status == "email_pending":
         email_sub = select(EmailChangeRequest.user_id).where(EmailChangeRequest.status == "pending")
         conditions.append(User.id.in_(email_sub))
     elif account_status == "inactive":
         conditions.append(User.is_active == False)
+        conditions.append(User.is_rejected == False)
         conditions.append(User.department != "Unassigned")
         conditions.append(User.job_title != "Pending Assignment")
     elif is_active is not None:
@@ -131,6 +135,7 @@ async def list_users(
     )
     is_pending_applicant = and_(
         User.is_active == False,
+        User.is_rejected == False,
         or_(User.department == "Unassigned", User.job_title == "Pending Assignment"),
     )
     has_pending_review = case(
@@ -287,12 +292,12 @@ async def update_user(
             user.hashed_password = hash_password(cleaned)
             user.token_version = max(1, user.token_version) + 1
 
-    # If deactivating user, invalidate active sessions immediately (FRONTEND_SPECS)
+    # If deactivating or activating user, monotonically advance token_version and clear rejection on activation.
     if payload.is_active is not None and payload.is_active != user.is_active:
-        # Monotonically advance the version on both deactivate and reactivate.
-        # Reusing version 1 after a -1 sentinel would revive old JWTs.
         user.token_version = max(1, user.token_version) + 1
         user.is_active = payload.is_active
+        if payload.is_active:
+            user.is_rejected = False
 
     user.updated_at = datetime.now(timezone.utc)
     session.add(user)
@@ -329,6 +334,40 @@ async def revoke_sessions(
         "message": f"All sessions revoked for user {updated_user.username}",
         "token_version": updated_user.token_version,
     }
+
+
+@router.post("/{user_id}/reject", response_model=UserRead)
+async def reject_user_application(
+    user_id: uuid.UUID,
+    admin_user: User = Depends(require_user_manager),
+    session: AsyncSession = Depends(get_db),
+):
+    """
+    Mark a pending user access application as Rejected rather than deleting it.
+    """
+    stmt = select(User).where(User.id == user_id)
+    res = await session.execute(stmt)
+    user = res.scalars().first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    user.is_active = False
+    user.is_rejected = True
+    user.token_version = max(1, user.token_version) + 1
+    user.updated_at = datetime.now(timezone.utc)
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+
+    await log_audit_event(
+        session=session,
+        event_tag="USER_APPLICATION_REJECTED",
+        category=AuditCategory.ADMIN,
+        user_id=admin_user.id,
+        status_code=200,
+        details=f"target_user_id={user_id}; status=rejected",
+    )
+    return UserRead.model_validate(user)
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)

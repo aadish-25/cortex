@@ -19,6 +19,7 @@ from backend.services.ingestion.document_service import (
     compute_file_hash,
     finalize_document_activation,
     mark_document_failed,
+    persist_document_file,
     register_document_upload,
 )
 from backend.services.ingestion.ingestion_service import parse_file
@@ -174,8 +175,12 @@ async def seed_documents():
                     print(f"             [ERROR] DB registration error: {exc.detail}")
                     continue
 
-            # Ingestion pipeline: Parse -> Chunk -> Vector Index -> Flip
+            # Ingestion pipeline: Store -> Parse -> Chunk -> Vector Index -> Flip
             try:
+                doc.storage_path = persist_document_file(doc.id, filename, content)
+                session.add(doc)
+                await session.commit()
+
                 sections = parse_file(filename, content)
                 chunks = chunk_sections(
                     sections=sections,

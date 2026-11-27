@@ -1,6 +1,5 @@
 import asyncio
 from typing import List, Optional
-from pathlib import Path
 import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel
@@ -19,6 +18,7 @@ from backend.services.ingestion.chunking_service import chunk_sections
 from backend.services.ingestion.document_service import (
     delete_document,
     finalize_document_activation,
+    has_stored_source_file,
     persist_document_file,
     record_document_processing_log,
     get_document_by_id,
@@ -148,7 +148,7 @@ async def upload_document(
         activated_doc = await finalize_document_activation(session, new_doc.id, qdrant_client=qdrant_client)
 
         return DocumentUploadResponse(
-            document=DocumentRead.model_validate(activated_doc).model_copy(update={"is_latest": True, "has_source_file": bool(activated_doc.storage_path and Path(activated_doc.storage_path).is_file())}),
+            document=DocumentRead.model_validate(activated_doc).model_copy(update={"is_latest": True, "has_source_file": has_stored_source_file(activated_doc.storage_path)}),
             chunks_indexed=points_indexed,
             is_new_version=is_new_version,
         )
@@ -193,7 +193,7 @@ async def list_documents(
     return PaginatedResponse[DocumentRead](
         items=[DocumentRead.model_validate(d).model_copy(update={
             "is_latest": latest_versions.get((d.filename, d.department)) == d.version,
-            "has_source_file": bool(d.storage_path and Path(d.storage_path).is_file()),
+            "has_source_file": has_stored_source_file(d.storage_path),
         }) for d in docs],
         page=page,
         page_size=page_size,
@@ -221,7 +221,7 @@ async def list_document_versions(
     return [
         DocumentRead.model_validate(v).model_copy(update={
             "is_latest": v.version == max_ver,
-            "has_source_file": bool(v.storage_path and Path(v.storage_path).is_file()),
+            "has_source_file": has_stored_source_file(v.storage_path),
         })
         for v in versions
     ]
@@ -241,7 +241,7 @@ async def get_document(
     )
     return DocumentRead.model_validate(doc).model_copy(update={
         "is_latest": latest_result.scalar_one() == doc.version,
-        "has_source_file": bool(doc.storage_path and Path(doc.storage_path).is_file()),
+        "has_source_file": has_stored_source_file(doc.storage_path),
     })
 
 

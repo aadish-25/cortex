@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import uuid
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -281,6 +282,9 @@ class ChatService:
         append_user_message: bool = True,
         parent_message_id: Optional[uuid.UUID] = None,
         variant_index: int = 1,
+        edit_message_id: Optional[uuid.UUID] = None,
+        client_user_message_id: Optional[uuid.UUID] = None,
+        branch_leaf_id: Optional[uuid.UUID] = None,
     ) -> AsyncIterator[str]:
         """
         Executes a complete streaming chat turn, yielding SSE-formatted frames.
@@ -315,17 +319,86 @@ class ChatService:
             conversation_id=conversation_id,
         )
 
-        # 3. Append the user turn only for a new request. Regeneration reuses
+        # 3. Append the user turn only for a new or edited request. Regeneration reuses
         # the original user message and stores a linked assistant variant.
+        history_leaf_id: Optional[uuid.UUID] = branch_leaf_id
+        empty_history = False
+
         if append_user_message:
+            branch_parent_id: Optional[uuid.UUID] = parent_message_id
+            user_variant_index = 1
+
+            if edit_message_id is not None:
+                orig_res = await session.execute(
+                    select(Message).where(
+                        Message.id == edit_message_id,
+                        Message.conversation_id == conversation.id,
+                        Message.sender == "user",
+                    )
+                )
+                orig_msg = orig_res.scalar_one_or_none()
+                if orig_msg is not None and orig_msg.parent_message_id is not None:
+                    branch_parent_id = orig_msg.parent_message_id
+                elif branch_parent_id is not None:
+                    parent_check = await session.execute(
+                        select(Message.id).where(
+                            Message.id == branch_parent_id,
+                            Message.conversation_id == conversation.id,
+                        )
+                    )
+                    if parent_check.scalar_one_or_none() is None:
+                        branch_parent_id = None
+                sib_cond = [
+                    Message.conversation_id == conversation.id,
+                    Message.sender == "user",
+                ]
+                if branch_parent_id is not None:
+                    sib_cond.append(Message.parent_message_id == branch_parent_id)
+                else:
+                    sib_cond.append(Message.parent_message_id.is_(None))
+                max_var_res = await session.execute(
+                    select(func.max(Message.variant_index)).where(*sib_cond)
+                )
+                user_variant_index = int(max_var_res.scalar_one() or 1) + 1
+                history_leaf_id = branch_parent_id
+                empty_history = branch_parent_id is None
+            elif branch_parent_id is not None:
+                # Validate branch parent belongs to this conversation
+                parent_res = await session.execute(
+                    select(Message.id).where(
+                        Message.id == branch_parent_id,
+                        Message.conversation_id == conversation.id,
+                    )
+                )
+                if parent_res.scalar_one_or_none() is None:
+                    branch_parent_id = None
+                else:
+                    history_leaf_id = branch_parent_id
+
             user_message_record = await memory_service.append_message(
                 session=session,
                 conversation_id=conversation.id,
                 sender="user",
                 content=user_message,
+                message_id=client_user_message_id,
+                parent_message_id=branch_parent_id,
+                variant_index=user_variant_index,
             )
             parent_message_id = user_message_record.id
             variant_index = 1
+
+            user_msg_payload = {
+                "message_id": str(user_message_record.id),
+                "conversation_id": str(conversation.id),
+                "parent_message_id": str(branch_parent_id) if branch_parent_id else None,
+                "variant_index": user_variant_index,
+            }
+            eid = await redis_manager.append_stream_event(
+                stream_key,
+                "user_message",
+                json.dumps(user_msg_payload),
+            )
+            yield format_sse_frame("user_message", user_msg_payload, event_id=eid)
 
             # 4. Turn 1 Auto-Titling (Truly non-blocking background task so Turn-1 TTFT is never delayed)
             if not conversation.title or conversation.title == "New Conversation":
@@ -338,11 +411,18 @@ class ChatService:
                     )
                 except Exception as title_err:
                     logger.warning("Background auto-titling scheduling failed: %s", title_err)
+        else:
+            history_leaf_id = branch_leaf_id or parent_message_id
 
         # 5. Retrieve Watermarked Sliding Window Context (Compact if active tokens > 8,000)
         # Emit a live 'Compacting' SSE status right BEFORE starting LLM compaction so the user
         # immediately sees that heavy memory compaction is running (like Antigravity / Claude).
-        if await memory_service.needs_compaction(session=session, conversation_id=conversation.id):
+        if await memory_service.needs_compaction(
+            session=session,
+            conversation_id=conversation.id,
+            leaf_message_id=history_leaf_id,
+            empty_branch=empty_history,
+        ):
             compacting_payload = {
                 "step": 0,
                 "total_steps": 4,
@@ -360,6 +440,8 @@ class ChatService:
             session=session,
             conversation_id=conversation.id,
             user=user,
+            leaf_message_id=history_leaf_id,
+            empty_branch=empty_history,
         )
 
         # Resolve immediately preceding user message (excluding the current appended user turn)

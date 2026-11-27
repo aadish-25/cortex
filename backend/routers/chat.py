@@ -44,6 +44,18 @@ class ChatMessageRequest(BaseModel):
         default=None,
         description="F9: Client-supplied message_id for SSE reconnection. Must match the original stream's message_id to replay from the correct Redis buffer."
     )
+    user_message_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Optional client-supplied UUID for the newly created user message."
+    )
+    parent_message_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Active parent assistant message ID this turn replies to for tree branching."
+    )
+    edit_message_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Existing user message ID being edited to start an alternate branch."
+    )
 
 
 class RegenerateRequest(BaseModel):
@@ -138,6 +150,9 @@ async def send_chat_message(
         selected_model=payload.selected_model,
         message_id=payload.message_id,
         last_event_id=last_event_id,
+        parent_message_id=payload.parent_message_id,
+        edit_message_id=payload.edit_message_id,
+        client_user_message_id=payload.user_message_id,
     )
 
     return StreamingResponse(
@@ -395,6 +410,7 @@ async def regenerate_assistant_message(
         append_user_message=False,
         parent_message_id=parent.id,
         variant_index=next_variant,
+        branch_leaf_id=parent.id,
     )
     return StreamingResponse(
         stream_generator,
@@ -550,6 +566,10 @@ class EvidenceChunk(BaseModel):
     text: str
     citation: str
     section: str
+    filename: Optional[str] = None
+    title: Optional[str] = None
+    department: Optional[str] = None
+    version: Optional[int] = None
 
 
 class EvidenceContext(BaseModel):
@@ -583,12 +603,14 @@ def _user_can_read_evidence(payload: Dict[str, Any], user: User) -> bool:
 async def get_evidence_context(
     evidence_id: str,
     current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_db),
 ):
-    """Resolve a signed, user-bound evidence reference into a 3-chunk context sandwich."""
+    """Resolve a signed, user-bound evidence reference into structured passage + context."""
     from qdrant_client import models as qdrant_models
     from backend.core.config import settings as cfg
     from backend.core.evidence_tokens import read_evidence_token
     from backend.db.qdrant import get_qdrant_client
+    from backend.models.document import Document
 
     try:
         point_id = read_evidence_token(evidence_id, current_user.id)
@@ -615,14 +637,37 @@ async def get_evidence_context(
         # Same response for missing and unauthorized evidence prevents existence probing.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found")
 
+    document_id = payload.get("document_id") or payload.get("doc_id")
+    doc_filename = payload.get("filename")
+    doc_title = payload.get("title")
+    doc_dept = payload.get("department")
+    doc_version = payload.get("version")
+    if document_id and not doc_filename:
+        try:
+            doc_uuid = uuid.UUID(str(document_id))
+            doc_res = await db_session.execute(
+                select(Document.filename, Document.title, Document.department, Document.version).where(Document.id == doc_uuid)
+            )
+            doc_row = doc_res.first()
+            if doc_row:
+                doc_filename = doc_row[0]
+                doc_title = doc_title or doc_row[1]
+                doc_dept = doc_dept or doc_row[2]
+                doc_version = doc_version if doc_version is not None else doc_row[3]
+        except (ValueError, Exception):
+            pass
+
     target = EvidenceChunk(
         text=payload.get("text", ""),
         citation=payload.get("citation", ""),
         section=payload.get("section", ""),
+        filename=doc_filename,
+        title=doc_title,
+        department=doc_dept,
+        version=doc_version,
     )
     preceding = None
     succeeding = None
-    document_id = payload.get("document_id") or payload.get("doc_id")
     chunk_index = payload.get("chunk_index")
 
     if document_id is not None and isinstance(chunk_index, int):
