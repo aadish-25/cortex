@@ -63,27 +63,132 @@ function resolveMessageCitations(target: UIMessage, allMessages: UIMessage[]): C
   return direct
 }
 
-function groupMessages(messages: UIMessage[]) {
-  const assistantByParent = new Map<string, UIMessage[]>()
-  for (const message of messages) {
-    if (message.sender === 'assistant' && message.parent_message_id) {
-      const group = assistantByParent.get(message.parent_message_id) || []
-      group.push(message)
-      assistantByParent.set(message.parent_message_id, group)
+interface BranchNode {
+  user: UIMessage
+  userParentKey: string
+  userEffectiveParentId: string | null
+  userVariants: UIMessage[]
+  userVariantPos: number
+  assistants: UIMessage[]
+  activeAssistant?: UIMessage
+}
+
+function buildActiveBranch(
+  messages: UIMessage[],
+  branchChoices: Record<string, string>,
+): { nodes: BranchNode[]; standalone: UIMessage[]; leafMessageId: string | null } {
+  const ordered = messages
+    .map((msg, idx) => ({ msg, idx }))
+    .sort((a, b) => {
+      const ta = new Date(a.msg.created_at).getTime()
+      const tb = new Date(b.msg.created_at).getTime()
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb
+      return a.idx - b.idx
+    })
+
+  const effectiveParentByMsgId = new Map<string, string | null>()
+  let rootFirstUserSeen = false
+  let lastMainlineAssistantId: string | null = null
+
+  for (const { msg } of ordered) {
+    if (msg.sender === 'user') {
+      let effParent: string | null = msg.parent_message_id ?? null
+      if (!msg.parent_message_id) {
+        if (!rootFirstUserSeen || (msg.variant_index || 1) > 1) {
+          rootFirstUserSeen = true
+          effParent = null
+        } else {
+          effParent = lastMainlineAssistantId
+        }
+      }
+      effectiveParentByMsgId.set(msg.id, effParent)
+    } else {
+      effectiveParentByMsgId.set(msg.id, msg.parent_message_id ?? null)
+      if ((msg.variant_index || 1) === 1 || lastMainlineAssistantId === null) {
+        lastMainlineAssistantId = msg.id
+      }
     }
   }
-  const consumed = new Set<string>()
-  const output: Array<{ user?: UIMessage; assistants: UIMessage[]; standalone?: UIMessage }> = []
-  for (const message of messages) {
-    if (message.sender === 'user') {
-      const variants = (assistantByParent.get(message.id) || []).sort((a, b) => a.variant_index - b.variant_index)
-      variants.forEach((item) => consumed.add(item.id))
-      output.push({ user: message, assistants: variants })
-    } else if (!consumed.has(message.id)) {
-      output.push({ assistants: [], standalone: message })
+
+  const userChildren = new Map<string, UIMessage[]>()
+  const assistantChildren = new Map<string, UIMessage[]>()
+  const standaloneAssistants: UIMessage[] = []
+
+  for (const { msg } of ordered) {
+    if (msg.sender === 'user') {
+      const pKey = effectiveParentByMsgId.get(msg.id) ?? '__ROOT__'
+      const list = userChildren.get(pKey) || []
+      list.push(msg)
+      userChildren.set(pKey, list)
+    } else if (msg.parent_message_id) {
+      const list = assistantChildren.get(msg.parent_message_id) || []
+      list.push(msg)
+      assistantChildren.set(msg.parent_message_id, list)
+    } else {
+      standaloneAssistants.push(msg)
     }
   }
-  return output
+
+  const sortByVariant = (list: UIMessage[]) => {
+    list.sort((a, b) => {
+      const va = a.variant_index || 1
+      const vb = b.variant_index || 1
+      if (va !== vb) return va - vb
+      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    })
+  }
+  userChildren.forEach(sortByVariant)
+  assistantChildren.forEach(sortByVariant)
+
+  const nodes: BranchNode[] = []
+  const visited = new Set<string>()
+  let cursorKey = '__ROOT__'
+  let leafMessageId: string | null = null
+
+  while (true) {
+    const userVars = userChildren.get(cursorKey)
+    if (!userVars || userVars.length === 0) break
+
+    const chosenUserId = branchChoices[cursorKey]
+    let userPos = chosenUserId ? userVars.findIndex((u) => u.id === chosenUserId) : -1
+    if (userPos < 0) userPos = userVars.length - 1
+    const activeUser = userVars[userPos]
+    if (!activeUser || visited.has(activeUser.id)) break
+    visited.add(activeUser.id)
+
+    const asstVars = assistantChildren.get(activeUser.id) || []
+    let activeAsst: UIMessage | undefined
+    if (asstVars.length > 0) {
+      const chosenAsstId = branchChoices[activeUser.id]
+      let asstPos = chosenAsstId ? asstVars.findIndex((a) => a.id === chosenAsstId) : -1
+      if (asstPos < 0) asstPos = asstVars.length - 1
+      activeAsst = asstVars[asstPos]
+    }
+
+    nodes.push({
+      user: activeUser,
+      userParentKey: cursorKey,
+      userEffectiveParentId: effectiveParentByMsgId.get(activeUser.id) ?? null,
+      userVariants: userVars,
+      userVariantPos: userPos,
+      assistants: asstVars,
+      activeAssistant: activeAsst,
+    })
+
+    if (!activeAsst || visited.has(activeAsst.id)) {
+      leafMessageId = activeUser.id
+      break
+    }
+    visited.add(activeAsst.id)
+    leafMessageId = activeAsst.id
+    cursorKey = activeAsst.id
+  }
+
+  return {
+    nodes,
+    standalone: nodes.length === 0 ? standaloneAssistants : [],
+    leafMessageId,
+  }
 }
 
 function formatElapsed(seconds: number) {
@@ -129,7 +234,7 @@ function formatMessageTime(createdAt?: string | Date): string {
   return isToday ? `Today, ${timeStr}` : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
 }
 
-const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSuggestion, onInspectDag, feedbackState, busy }: {
+const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSuggestion, onInspectDag: _onInspectDag, onSelectVariant, feedbackState, busy }: {
   message: UIMessage
   variants: UIMessage[]
   allMessages: UIMessage[]
@@ -138,6 +243,7 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
   onFeedback: (message: UIMessage, positive: boolean) => void
   onSuggestion: (suggestion: string) => void
   onInspectDag?: (dagTrace: DagTraceData) => void
+  onSelectVariant?: (variantId: string) => void
   feedbackState?: Record<string, { positive: boolean; category?: string; comment?: string }>
   busy: boolean
 }) {
@@ -145,10 +251,9 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
   const [menuOpen, setMenuOpen] = useState(false)
   const [submenuOpen, setSubmenuOpen] = useState(false)
   const [customInstruction, setCustomInstruction] = useState('')
-  const [variantIndex, setVariantIndex] = useState(Math.max(0, variants.findIndex((item) => item.id === message.id)))
-  useEffect(() => setVariantIndex(Math.max(0, variants.findIndex((item) => item.id === message.id))), [variants.length, message.id])
   const allVariants = variants.length ? variants : [message]
-  const active = allVariants[Math.min(variantIndex, allVariants.length - 1)] || message
+  const resolvedVariantIndex = Math.max(0, allVariants.findIndex((item) => item.id === message.id))
+  const active = allVariants[resolvedVariantIndex] || message
   const sources = resolveMessageCitations(active, allMessages)
   const currentFeedback = feedbackState?.[active.id]
   const hasSources = Boolean(sources?.citations?.length || sources?.evidence_chunks?.length || Object.keys(sources?.citation_map || {}).length)
@@ -178,11 +283,13 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
           <button className="message-action" onClick={() => void navigator.clipboard?.writeText(active.content)} title="Copy answer"><Copy size={14} /></button>
           {user?.role === 'Admin' && active.dagTrace && (
             <button
+              type="button"
               className="message-action"
-              onClick={() => onInspectDag?.(active.dagTrace!)}
-              title="Inspect Execution DAG"
-              aria-label="Inspect Execution DAG"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--primary)', fontWeight: 600 }}
+              disabled
+              aria-disabled="true"
+              title="Execution DAG (Temporarily disabled)"
+              aria-label="Inspect Execution DAG (Temporarily disabled)"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--muted)', opacity: 0.45, cursor: 'not-allowed' }}
             >
               <GitBranch size={13} />
               <span style={{ fontSize: 11 }}>DAG</span>
@@ -270,7 +377,35 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
               </button>
             </div></>}
           </div>
-          {allVariants.length > 1 && <div className="variant-switcher"><button className="message-action" disabled={variantIndex === 0} onClick={() => setVariantIndex((value) => value - 1)}><ChevronLeft size={14} /></button><span>{active.variant_index || variantIndex + 1} / {allVariants.length}</span><button className="message-action" disabled={variantIndex >= allVariants.length - 1} onClick={() => setVariantIndex((value) => value + 1)}><ChevronRight size={14} /></button></div>}
+          {allVariants.length > 1 && (
+            <div className="variant-switcher">
+              <button
+                type="button"
+                className="message-action"
+                disabled={resolvedVariantIndex <= 0 || busy}
+                onClick={() => {
+                  const prevVariant = allVariants[resolvedVariantIndex - 1]
+                  if (prevVariant) onSelectVariant?.(prevVariant.id)
+                }}
+                aria-label="Previous response version"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span>{resolvedVariantIndex + 1} / {allVariants.length}</span>
+              <button
+                type="button"
+                className="message-action"
+                disabled={resolvedVariantIndex >= allVariants.length - 1 || busy}
+                onClick={() => {
+                  const nextVariant = allVariants[resolvedVariantIndex + 1]
+                  if (nextVariant) onSelectVariant?.(nextVariant.id)
+                }}
+                aria-label="Next response version"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          )}
         </div>
       </div>}
     </div>
@@ -321,7 +456,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
   const isConfirmed = status === 'CONFIRMED' || status === 'COMMITTED' || status === 'CREATED' || Boolean(confirmedData?.jira_key)
 
   useEffect(() => {
-    if (isConfirmed || status === 'DISCARDED' || secondsLeft <= 0) return
+    if (isConfirmed || status === 'DISCARDED' || status === 'SUBMITTING' || secondsLeft <= 0) return
     const interval = setInterval(() => {
       setSecondsLeft((prev) => {
         if (prev <= 1) {
@@ -350,29 +485,54 @@ function ActionDraftCard({ draft }: { draft: any }) {
   const [editDescription, setEditDescription] = useState(currentDraft.description || '')
   const [editPriority, setEditPriority] = useState(currentDraft.priority || 'MEDIUM')
   const [editNotes, setEditNotes] = useState(currentDraft.domain_fields?.notes || '')
-  const [savingEdit, setSavingEdit] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [reviewError, setReviewError] = useState('')
 
+  function openReviewModal() {
+    setEditTitle(currentDraft.title || '')
+    setEditDescription(currentDraft.description || '')
+    setEditPriority(currentDraft.priority || 'MEDIUM')
+    setEditNotes(currentDraft.domain_fields?.notes || '')
+    setReviewError('')
+    setIsReviewOpen(true)
+  }
+
+  function closeReviewModal() {
+    setIsReviewOpen(false)
+    setEditTitle(currentDraft.title || '')
+    setEditDescription(currentDraft.description || '')
+    setEditPriority(currentDraft.priority || 'MEDIUM')
+    setEditNotes(currentDraft.domain_fields?.notes || '')
+    setReviewError('')
+  }
+
   async function handleConfirmSubmit(e?: FormEvent) {
     if (e) e.preventDefault()
+    const nextTitle = editTitle.trim()
+    const nextDescription = editDescription.trim()
+    const nextPriority = editPriority
+    const nextNotes = editNotes.trim()
+    if (!nextTitle || !nextDescription) return
+
+    setIsReviewOpen(false)
+    setStatus('SUBMITTING')
     setSubmitting(true)
     setReviewError('')
     try {
       // 1. If fields were edited, update draft first
       if (
-        editTitle.trim() !== (currentDraft.title || '') ||
-        editDescription.trim() !== (currentDraft.description || '') ||
-        editPriority !== (currentDraft.priority || 'MEDIUM') ||
-        editNotes.trim() !== (currentDraft.domain_fields?.notes || '')
+        nextTitle !== (currentDraft.title || '') ||
+        nextDescription !== (currentDraft.description || '') ||
+        nextPriority !== (currentDraft.priority || 'MEDIUM') ||
+        nextNotes !== (currentDraft.domain_fields?.notes || '')
       ) {
         const updated = await api<any>(`/api/v1/actions/${currentDraft.draft_id}`, {
           method: 'PATCH',
           body: JSON.stringify({
-            title: editTitle.trim(),
-            description: editDescription.trim(),
-            priority: editPriority,
-            domain_fields: editNotes.trim() ? { notes: editNotes.trim() } : {},
+            title: nextTitle,
+            description: nextDescription,
+            priority: nextPriority,
+            domain_fields: nextNotes ? { notes: nextNotes } : {},
           }),
         })
         setCurrentDraft((prev: any) => ({ ...prev, ...updated }))
@@ -387,8 +547,8 @@ function ActionDraftCard({ draft }: { draft: any }) {
         jira_key: result.jira_key || null,
         jira_url: result.jira_url || null,
       })
-      setIsReviewOpen(false)
     } catch (err) {
+      setStatus('PENDING')
       setReviewError(err instanceof Error ? err.message : 'Could not submit Jira ticket.')
     } finally {
       setSubmitting(false)
@@ -425,29 +585,30 @@ function ActionDraftCard({ draft }: { draft: any }) {
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span className={`priority-tag ${String(editPriority || currentDraft.priority || 'MEDIUM').toLowerCase()}`}>
-            {editPriority || currentDraft.priority || 'MEDIUM'}
+          <span className={`priority-tag ${String(currentDraft.priority || 'MEDIUM').toLowerCase()}`}>
+            {currentDraft.priority || 'MEDIUM'}
           </span>
-          <span className={`status-pill ${isConfirmed ? 'active' : status === 'DISCARDED' ? 'inactive' : status === 'EXPIRED' ? 'inactive' : 'pending'}`}>
-            {isConfirmed ? 'CONFIRMED' : status}
+          <span className={`status-pill ${isConfirmed ? 'active' : status === 'SUBMITTING' ? 'submitting' : status === 'DISCARDED' ? 'inactive' : status === 'EXPIRED' ? 'inactive' : 'pending'}`}>
+            {isConfirmed ? 'CONFIRMED' : status === 'SUBMITTING' ? 'SUBMITTING' : status}
           </span>
         </div>
       </div>
 
       <div className="action-draft-content">
-        <h4 className="ticket-title">{editTitle || currentDraft.title || 'Official Ticket Request'}</h4>
+        <h4 className="ticket-title">{currentDraft.title || 'Official Ticket Request'}</h4>
         <div className="ticket-meta-pills">
           <span><strong>Department:</strong> {currentDraft.department || 'Engineering'}</span>
           <span><strong>Category:</strong> {currentDraft.taxonomy_tier || 'Service Request'}</span>
           <span><strong>Requester:</strong> {user?.name || 'Employee'}</span>
         </div>
-        <p className="ticket-description">{editDescription || currentDraft.description || 'No description provided.'}</p>
-        {Boolean(editNotes || currentDraft.domain_fields?.notes) && (
+        <p className="ticket-description">{currentDraft.description || 'No description provided.'}</p>
+        {Boolean(currentDraft.domain_fields?.notes) && (
           <div className="ticket-notes-box">
             <small>ATTACHED NOTES / DETAILS:</small>
-            <p>{editNotes || currentDraft.domain_fields.notes}</p>
+            <p>{currentDraft.domain_fields.notes}</p>
           </div>
         )}
+        {reviewError && !isReviewOpen && <div className="inline-error" style={{ marginTop: 8 }}>{reviewError}</div>}
       </div>
 
       {isConfirmed ? (
@@ -476,6 +637,29 @@ function ActionDraftCard({ draft }: { draft: any }) {
             View ticket
           </button>
         </div>
+      ) : status === 'SUBMITTING' ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: '12px 14px',
+            background: 'var(--primary-soft)',
+            border: '1px solid var(--primary-line)',
+            borderRadius: 8,
+            marginTop: 10,
+          }}
+          role="status"
+          aria-live="polite"
+        >
+          <LoaderCircle size={18} className="spin" style={{ color: 'var(--primary)', flexShrink: 0 }} />
+          <div>
+            <strong style={{ fontSize: 13, color: 'var(--text)' }}>Raising Jira ticket…</strong>
+            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+              Submitting your ticket request. This will update automatically once complete.
+            </div>
+          </div>
+        </div>
       ) : status === 'DISCARDED' ? (
         <div className="ticket-discarded-box">
           <small>This draft was discarded and not submitted to Jira.</small>
@@ -493,15 +677,8 @@ function ActionDraftCard({ draft }: { draft: any }) {
           <button
             type="button"
             className="primary-button compact-button"
-            disabled={secondsLeft <= 0}
-            onClick={() => {
-              setEditTitle(currentDraft.title || '')
-              setEditDescription(currentDraft.description || '')
-              setEditPriority(currentDraft.priority || 'MEDIUM')
-              setEditNotes(currentDraft.domain_fields?.notes || '')
-              setReviewError('')
-              setIsReviewOpen(true)
-            }}
+            disabled={secondsLeft <= 0 || submitting}
+            onClick={openReviewModal}
           >
             <FileText size={12} /> Review draft
           </button>
@@ -510,7 +687,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
 
       {/* 1. Review & Submit Modal */}
       {isReviewOpen && (
-        <Modal title="Review & Submit Jira Ticket" onClose={() => setIsReviewOpen(false)} wide>
+        <Modal title="Review & Submit Jira Ticket" onClose={closeReviewModal} wide>
           <form className="stack-form" onSubmit={handleConfirmSubmit}>
             <div style={{ padding: '10px 14px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, fontSize: 11 }}>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>TARGET KEY</small><strong>Jira-[{currentDraft.project_key || 'ENG'}]-PENDING</strong></div>
@@ -572,7 +749,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
                 Discard Draft
               </button>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="secondary-button" onClick={() => setIsReviewOpen(false)} disabled={submitting}>
+                <button type="button" className="secondary-button" onClick={closeReviewModal} disabled={submitting}>
                   Cancel
                 </button>
                 <button type="submit" className="primary-button" disabled={submitting || !editTitle.trim() || !editDescription.trim()}>
@@ -591,29 +768,29 @@ function ActionDraftCard({ draft }: { draft: any }) {
             <div style={{ padding: '12px 14px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, fontSize: 11 }}>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>TICKET ID</small><strong className="jira-key-badge">{assignedKey || 'Pending Jira'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>STATUS</small><strong style={{ color: assignedKey ? 'var(--success)' : 'var(--warning)' }}>{assignedKey ? 'CREATED (Active)' : 'OUTBOX_PENDING'}</strong></div>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PRIORITY</small><strong>{editPriority || currentDraft.priority || 'MEDIUM'}</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PRIORITY</small><strong>{currentDraft.priority || 'MEDIUM'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>DEPARTMENT</small><strong>{currentDraft.department || 'Engineering'}</strong></div>
             </div>
 
             <div style={{ marginTop: 10 }}>
               <small style={{ color: 'var(--muted)', display: 'block', marginBottom: 4, fontSize: 11, fontWeight: 700 }}>SUMMARY</small>
               <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)', padding: '8px 12px', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6 }}>
-                {editTitle || currentDraft.title}
+                {currentDraft.title}
               </div>
             </div>
 
             <div>
               <small style={{ color: 'var(--muted)', display: 'block', marginBottom: 4, fontSize: 11, fontWeight: 700 }}>DESCRIPTION</small>
               <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--text)', padding: '10px 12px', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, whiteSpace: 'pre-wrap' }}>
-                {editDescription || currentDraft.description}
+                {currentDraft.description}
               </div>
             </div>
 
-            {Boolean(editNotes || currentDraft.domain_fields?.notes) && (
+            {Boolean(currentDraft.domain_fields?.notes) && (
               <div>
                 <small style={{ color: 'var(--muted)', display: 'block', marginBottom: 4, fontSize: 11, fontWeight: 700 }}>ATTACHED NOTES & ASSETS</small>
                 <div style={{ fontSize: 12, color: 'var(--text)', padding: '8px 12px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 6 }}>
-                  {editNotes || currentDraft.domain_fields?.notes}
+                  {currentDraft.domain_fields?.notes}
                 </div>
               </div>
             )}
@@ -652,6 +829,9 @@ export function ChatPage() {
   const { user, signOut } = useAuth()
   const { theme, toggleTheme } = useTheme()
   const [messages, setMessages] = useState<UIMessage[]>([])
+  const [branchChoices, setBranchChoices] = useState<Record<string, string>>({})
+  const [editingUserId, setEditingUserId] = useState<string | null>(null)
+  const [editDraftText, setEditDraftText] = useState('')
   const [input, setInput] = useState('')
   const [inspectingDag, setInspectingDag] = useState<DagTraceData | null>(null)
   const [loadingHistory, setLoadingHistory] = useState(false)
@@ -682,6 +862,10 @@ export function ChatPage() {
   const activeConvIdRef = useRef<string | null>(null)
   const tokenBufferRef = useRef<{ assistantId: string; text: string } | null>(null)
   const rafIdRef = useRef<number | null>(null)
+
+  const selectBranchVariant = useCallback((parentKey: string, variantId: string) => {
+    setBranchChoices((current) => ({ ...current, [parentKey]: variantId }))
+  }, [])
 
   const flushBufferedTokens = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -781,6 +965,9 @@ export function ChatPage() {
     }
 
     setInput('')
+    setBranchChoices({})
+    setEditingUserId(null)
+    setEditDraftText('')
     if (conversationId) {
       setMessages([]); setHistoryPage(1); setHistoryPages(1)
       void loadMessages(conversationId, 1)
@@ -796,12 +983,18 @@ export function ChatPage() {
     }).catch(() => undefined)
   }, [])
 
-  const lastMessageContent = messages[messages.length - 1]?.content || ''
+  const activeBranch = useMemo(() => buildActiveBranch(messages, branchChoices), [messages, branchChoices])
+  const lastBranchNode = activeBranch.nodes[activeBranch.nodes.length - 1]
+  const lastMessageContent =
+    lastBranchNode?.activeAssistant?.content ||
+    lastBranchNode?.user?.content ||
+    activeBranch.standalone[activeBranch.standalone.length - 1]?.content ||
+    ''
   useEffect(() => {
     if (scrollRef.current && !loadingHistory && historyPage === 1) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight
     }
-  }, [messages.length, lastMessageContent, isStreaming, loadingHistory, historyPage])
+  }, [activeBranch.nodes.length, activeBranch.standalone.length, lastMessageContent, isStreaming, loadingHistory, historyPage])
 
   function patchMessage(id: string, update: Partial<UIMessage>) {
     setMessages((current) => current.map((item) => item.id === id ? { ...item, ...update } : item))
@@ -819,6 +1012,16 @@ export function ChatPage() {
       if (rafIdRef.current === null) {
         rafIdRef.current = window.requestAnimationFrame(() => {
           flushBufferedTokens()
+        })
+      }
+    } else if (event.type === 'user_message') {
+      const uId = event.data?.message_id
+      const convId = event.data?.conversation_id
+      if (uId) {
+        patchMessage(uId, {
+          conversation_id: convId || undefined,
+          parent_message_id: event.data?.parent_message_id ?? null,
+          variant_index: event.data?.variant_index || 1,
         })
       }
     } else if (event.type === 'step') {
@@ -856,6 +1059,15 @@ export function ChatPage() {
         activeConvIdRef.current = newConvId
         setMessages((current) => current.map((m) => (m.conversation_id ? m : { ...m, conversation_id: newConvId })))
       }
+      if (doneId !== assistantId) {
+        setBranchChoices((prev) => {
+          const updated: Record<string, string> = { ...prev }
+          for (const [k, v] of Object.entries(updated)) {
+            if (v === assistantId) updated[k] = doneId
+          }
+          return updated
+        })
+      }
       patchMessage(assistantId, { id: doneId, streaming: false })
       setIsStreaming(false)
       if (newConvId && !conversationId) navigate(`/chat/${newConvId}`, { replace: true })
@@ -889,19 +1101,122 @@ export function ChatPage() {
     const clean = text.trim()
     if (!clean || isStreaming) return
     const now = new Date().toISOString()
+    const parentMsgId = activeBranch.leafMessageId
+    const parentKey = parentMsgId || '__ROOT__'
+    const userId = safeRandomUUID()
     const assistantId = safeRandomUUID()
-    const userMessage: UIMessage = { id: safeRandomUUID(), conversation_id: conversationId || '', sender: 'user', content: clean, variant_index: 1, created_at: now }
-    const assistantMessage: UIMessage = { id: assistantId, conversation_id: conversationId || '', sender: 'assistant', content: '', variant_index: 1, created_at: now, streaming: true, steps: [] }
+    const userMessage: UIMessage = {
+      id: userId,
+      conversation_id: conversationId || '',
+      sender: 'user',
+      content: clean,
+      variant_index: 1,
+      parent_message_id: parentMsgId,
+      created_at: now,
+    }
+    const assistantMessage: UIMessage = {
+      id: assistantId,
+      conversation_id: conversationId || '',
+      sender: 'assistant',
+      content: '',
+      variant_index: 1,
+      parent_message_id: userId,
+      created_at: now,
+      streaming: true,
+      steps: [],
+    }
     setMessages((current) => [...current, userMessage, assistantMessage])
+    setBranchChoices((prev) => ({ ...prev, [parentKey]: userId, [userId]: assistantId }))
+    setEditingUserId(null)
     setInput('')
-    await startStream('/api/v1/chat/message', { message: clean, conversation_id: conversationId || null, message_id: assistantId, selected_model: selectedModel || null }, assistantId)
+    await startStream(
+      '/api/v1/chat/message',
+      {
+        message: clean,
+        conversation_id: conversationId || null,
+        message_id: assistantId,
+        user_message_id: userId,
+        parent_message_id: parentMsgId,
+        selected_model: selectedModel || null,
+      },
+      assistantId,
+    )
+  }
+
+  async function submitUserEdit(targetUser: UIMessage, effectiveParentId: string | null, siblings: UIMessage[]) {
+    const clean = editDraftText.trim()
+    if (!clean || isStreaming) return
+    const now = new Date().toISOString()
+    const parentKey = effectiveParentId || '__ROOT__'
+    const nextUserVar = Math.max(...siblings.map((m) => m.variant_index || 1), 1) + 1
+    const userId = safeRandomUUID()
+    const assistantId = safeRandomUUID()
+    const userMessage: UIMessage = {
+      id: userId,
+      conversation_id: conversationId || '',
+      sender: 'user',
+      content: clean,
+      variant_index: nextUserVar,
+      parent_message_id: effectiveParentId,
+      created_at: now,
+    }
+    const assistantMessage: UIMessage = {
+      id: assistantId,
+      conversation_id: conversationId || '',
+      sender: 'assistant',
+      content: '',
+      variant_index: 1,
+      parent_message_id: userId,
+      created_at: now,
+      streaming: true,
+      steps: [],
+    }
+    setMessages((current) => [...current, userMessage, assistantMessage])
+    setBranchChoices((prev) => ({ ...prev, [parentKey]: userId, [userId]: assistantId }))
+    setEditingUserId(null)
+    setEditDraftText('')
+    await startStream(
+      '/api/v1/chat/message',
+      {
+        message: clean,
+        conversation_id: conversationId || null,
+        message_id: assistantId,
+        user_message_id: userId,
+        parent_message_id: effectiveParentId,
+        edit_message_id: targetUser.id,
+        selected_model: selectedModel || null,
+      },
+      assistantId,
+    )
   }
 
   async function regenerate(message: UIMessage, customInstruction?: string) {
     if (isStreaming) return
     const assistantId = safeRandomUUID()
-    const placeholder: UIMessage = { ...message, id: assistantId, content: '', streaming: true, error: undefined, interrupted: false, variant_index: message.variant_index + 1, steps: [], suggestions: undefined }
+    const siblings = message.parent_message_id
+      ? messages.filter((m) => m.sender === 'assistant' && m.parent_message_id === message.parent_message_id)
+      : [message]
+    const nextVariant = Math.max(...siblings.map((m) => m.variant_index || 1), message.variant_index || 1) + 1
+    const placeholder: UIMessage = {
+      ...message,
+      id: assistantId,
+      content: '',
+      streaming: true,
+      error: undefined,
+      interrupted: false,
+      variant_index: nextVariant,
+      steps: [],
+      suggestions: undefined,
+      citations: undefined,
+      actionDraft: undefined,
+      corpusGap: undefined,
+      memoryEvent: undefined,
+      dagTrace: undefined,
+    }
     setMessages((current) => [...current, placeholder])
+    if (message.parent_message_id) {
+      setBranchChoices((prev) => ({ ...prev, [message.parent_message_id!]: assistantId }))
+    }
     await startStream(`/api/v1/chat/messages/${message.id}/regenerate`, {
       message_id: assistantId,
       selected_model: selectedModel || null,
@@ -999,7 +1314,6 @@ export function ChatPage() {
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!isStreaming) void sendMessage() }
   }
 
-  const grouped = useMemo(() => groupMessages(messages), [messages])
   const isEmpty = !conversationId && messages.length === 0 && !isStreaming
   const firstName = user?.name.split(' ')[0] || 'there'
 
@@ -1013,11 +1327,138 @@ export function ChatPage() {
         <button onClick={() => void sendMessage('What information do you have access to?')}><span className="prompt-icon"><Search size={17} /></span><strong>Explore knowledge</strong><small>Search across the information available to you.</small></button>
       </div></div> : <div className="message-thread">
         {historyPages > historyPage && <div className="older-messages"><button className="secondary-button" disabled={loadingHistory} onClick={() => conversationId && void loadMessages(conversationId, historyPage + 1, true)}>{loadingHistory ? 'Loading…' : 'Load earlier messages'}</button></div>}
-        {grouped.map((group, index) => <div className="message-group" key={group.user?.id || group.standalone?.id || index}>
-          {group.user && <div className="user-message"><div className="user-message-bubble">{group.user.content}</div></div>}
-          {group.assistants.length > 0 && <AssistantMessage key={group.user?.id || group.assistants[0].id} message={group.assistants[group.assistants.length - 1]} variants={group.assistants} allMessages={messages} onOpenSources={(message, number, customData) => { setSourceMessage(message); setSourceNumber(number ?? null); setSourceData(customData || resolveMessageCitations(message, messages)) }} onRegenerate={regenerate} onFeedback={feedback} onSuggestion={(suggestion) => void sendMessage(suggestion)} onInspectDag={setInspectingDag} feedbackState={feedbackState} busy={isStreaming} />}
-          {group.standalone && <AssistantMessage message={group.standalone} variants={[group.standalone]} allMessages={messages} onOpenSources={(message, number, customData) => { setSourceMessage(message); setSourceNumber(number ?? null); setSourceData(customData || resolveMessageCitations(message, messages)) }} onRegenerate={regenerate} onFeedback={feedback} onSuggestion={(suggestion) => void sendMessage(suggestion)} onInspectDag={setInspectingDag} feedbackState={feedbackState} busy={isStreaming} />}
-        </div>)}
+        {activeBranch.nodes.map((node) => (
+          <div className="message-group" key={node.user.id}>
+            <div className="user-message">
+              {editingUserId === node.user.id ? (
+                <div className="user-edit-card">
+                  <textarea
+                    className="user-edit-textarea"
+                    value={editDraftText}
+                    onChange={(event) => setEditDraftText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && !event.shiftKey) {
+                        event.preventDefault()
+                        if (editDraftText.trim() && !isStreaming) {
+                          void submitUserEdit(node.user, node.userEffectiveParentId, node.userVariants)
+                        }
+                      } else if (event.key === 'Escape') {
+                        setEditingUserId(null)
+                      }
+                    }}
+                    rows={3}
+                    autoFocus
+                  />
+                  <div className="user-edit-actions">
+                    <button
+                      type="button"
+                      className="secondary-button compact-button"
+                      onClick={() => setEditingUserId(null)}
+                      disabled={isStreaming}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button compact-button"
+                      disabled={isStreaming || !editDraftText.trim()}
+                      onClick={() => void submitUserEdit(node.user, node.userEffectiveParentId, node.userVariants)}
+                    >
+                      Save &amp; Send
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="user-message-row">
+                    {!isStreaming && (
+                      <div className="user-message-hover-actions">
+                        <button
+                          type="button"
+                          className="message-action"
+                          title="Edit message"
+                          aria-label="Edit message"
+                          onClick={() => {
+                            setEditingUserId(node.user.id)
+                            setEditDraftText(node.user.content)
+                          }}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      </div>
+                    )}
+                    <div className="user-message-bubble">{node.user.content}</div>
+                  </div>
+                  {node.userVariants.length > 1 && (
+                    <div className="user-variant-bar">
+                      <div className="variant-switcher">
+                        <button
+                          type="button"
+                          className="message-action"
+                          disabled={node.userVariantPos <= 0 || isStreaming}
+                          onClick={() => selectBranchVariant(node.userParentKey, node.userVariants[node.userVariantPos - 1].id)}
+                          aria-label="Previous prompt version"
+                        >
+                          <ChevronLeft size={14} />
+                        </button>
+                        <span>{node.userVariantPos + 1} / {node.userVariants.length}</span>
+                        <button
+                          type="button"
+                          className="message-action"
+                          disabled={node.userVariantPos >= node.userVariants.length - 1 || isStreaming}
+                          onClick={() => selectBranchVariant(node.userParentKey, node.userVariants[node.userVariantPos + 1].id)}
+                          aria-label="Next prompt version"
+                        >
+                          <ChevronRight size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            {node.activeAssistant && (
+              <AssistantMessage
+                key={node.activeAssistant.id}
+                message={node.activeAssistant}
+                variants={node.assistants}
+                allMessages={messages}
+                onOpenSources={(message, number, customData) => {
+                  setSourceMessage(message)
+                  setSourceNumber(number ?? null)
+                  setSourceData(customData || resolveMessageCitations(message, messages))
+                }}
+                onRegenerate={regenerate}
+                onFeedback={feedback}
+                onSuggestion={(suggestion) => void sendMessage(suggestion)}
+                onInspectDag={setInspectingDag}
+                onSelectVariant={(variantId) => selectBranchVariant(node.user.id, variantId)}
+                feedbackState={feedbackState}
+                busy={isStreaming}
+              />
+            )}
+          </div>
+        ))}
+        {activeBranch.standalone.map((msg) => (
+          <div className="message-group" key={msg.id}>
+            <AssistantMessage
+              message={msg}
+              variants={[msg]}
+              allMessages={messages}
+              onOpenSources={(message, number, customData) => {
+                setSourceMessage(message)
+                setSourceNumber(number ?? null)
+                setSourceData(customData || resolveMessageCitations(message, messages))
+              }}
+              onRegenerate={regenerate}
+              onFeedback={feedback}
+              onSuggestion={(suggestion) => void sendMessage(suggestion)}
+              onInspectDag={setInspectingDag}
+              feedbackState={feedbackState}
+              busy={isStreaming}
+            />
+          </div>
+        ))}
       </div>}
     </div>
 

@@ -121,35 +121,31 @@ export function AdminBilling() {
   const avgCostPer1k = totalTokens > 0 ? (totalCostUsd / totalTokens) * 1000 : 0
 
   return (
-    <div className="admin-page-container">
-      {/* Header Row */}
-      <div className="admin-page-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24, flexWrap: 'wrap', gap: 16 }}>
+    <div className="admin-page">
+      <header className="page-header">
         <div>
-          <h1 className="admin-page-title" style={{ fontSize: 24, fontWeight: 700, margin: 0, color: 'var(--text-strong)' }}>
-            Billing & Token Consumption
-          </h1>
-          <p className="admin-page-subtitle" style={{ color: 'var(--muted)', marginTop: 4, fontSize: 14 }}>
-            Monitor multi-provider token expenditure, model efficiency metrics, and department cost allocations.
-          </p>
+          <p className="eyebrow">COST &amp; USAGE OBSERVABILITY</p>
+          <h1>Billing &amp; Token Consumption</h1>
+          <p className="page-subtitle">Monitor multi-provider token expenditure, model efficiency metrics, and department cost allocations.</p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {/* Days Filter */}
-          <div style={{ display: 'flex', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, padding: 3 }}>
+        <div className="toolbar-filters">
+          <div style={{ display: 'flex', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, padding: 2 }}>
             {[7, 14, 30, 90].map((days) => (
               <button
+                type="button"
                 key={days}
                 onClick={() => setLookbackDays(days)}
                 style={{
-                  padding: '6px 12px',
-                  fontSize: 13,
+                  padding: '5px 11px',
+                  fontSize: 12,
                   fontWeight: lookbackDays === days ? 600 : 500,
                   borderRadius: 6,
                   border: 'none',
                   cursor: 'pointer',
                   background: lookbackDays === days ? 'var(--surface)' : 'transparent',
                   color: lookbackDays === days ? 'var(--text-strong)' : 'var(--muted)',
-                  boxShadow: lookbackDays === days ? '0 1px 3px rgba(0,0,0,0.12)' : 'none',
+                  boxShadow: lookbackDays === days ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
                   transition: 'all 0.15s ease',
                 }}
               >
@@ -158,106 +154,92 @@ export function AdminBilling() {
             ))}
           </div>
 
-          {/* Refresh Button */}
           <button
+            type="button"
             onClick={() => void fetchData(lookbackDays)}
             disabled={loading}
             className="secondary-button"
-            style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '7px 14px', fontSize: 13, cursor: 'pointer' }}
             title="Refresh billing telemetry"
           >
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
             <span>Refresh</span>
           </button>
         </div>
-      </div>
+      </header>
 
       {error && (
-        <div className="inline-error" style={{ marginBottom: 20, display: 'flex', alignItems: 'center', gap: 8, padding: '12px 16px', background: 'var(--danger-soft)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--danger)' }}>
+        <div className="inline-error" style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
           <AlertCircle size={16} />
           <span>{error}</span>
         </div>
       )}
 
-      {/* KPI Cards Row */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16, marginBottom: 24 }}>
-        <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Estimated Cost</span>
-            <span style={{ padding: 6, background: 'var(--success-soft)', color: 'var(--success)', borderRadius: 8 }}><DollarSign size={16} /></span>
+      <section className="metric-grid">
+        <article className="metric-card">
+          <div className="metric-card-top">
+            <span>Estimated cost</span>
+            <DollarSign size={16} />
           </div>
-          <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
-            ${totalCostUsd.toFixed(4)}
-          </div>
-          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
-            ≈ ₹{totalCostInr.toFixed(2)} INR
-          </div>
-        </div>
+          <strong>${totalCostUsd.toFixed(4)}</strong>
+          <small>≈ ₹{totalCostInr.toFixed(2)} INR</small>
+        </article>
 
-        <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Token Volume</span>
-            <span style={{ padding: 6, background: 'var(--primary-soft)', color: 'var(--primary)', borderRadius: 8 }}><Layers size={16} /></span>
+        <article className="metric-card">
+          <div className="metric-card-top">
+            <span>Token volume</span>
+            <Layers size={16} />
           </div>
-          <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
-            {totalTokens.toLocaleString()}
-          </div>
-          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
-            Prompt & completion tokens
-          </div>
-        </div>
+          <strong>{totalTokens.toLocaleString()}</strong>
+          <small>Prompt &amp; completion tokens</small>
+        </article>
 
-        <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>LLM Invocations</span>
-            <span style={{ padding: 6, background: 'var(--primary-soft)', color: 'var(--primary)', borderRadius: 8 }}><Cpu size={16} /></span>
+        <article className="metric-card">
+          <div className="metric-card-top">
+            <span>LLM invocations</span>
+            <Cpu size={16} />
           </div>
-          <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
-            {totalRequests.toLocaleString()}
-          </div>
-          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
-            Invocations in past {lookbackDays} days
-          </div>
-        </div>
+          <strong>{totalRequests.toLocaleString()}</strong>
+          <small>Invocations in past {lookbackDays} days</small>
+        </article>
 
-        <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Cost / 1k Tokens</span>
-            <span style={{ padding: 6, background: 'var(--warning-soft)', color: 'var(--warning)', borderRadius: 8 }}><TrendingUp size={16} /></span>
+        <article className="metric-card">
+          <div className="metric-card-top">
+            <span>Cost / 1k tokens</span>
+            <TrendingUp size={16} />
           </div>
-          <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
-            ${avgCostPer1k.toFixed(5)}
-          </div>
-          <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 4 }}>
-            Aggregated cost efficiency
-          </div>
-        </div>
-      </div>
+          <strong>${avgCostPer1k.toFixed(5)}</strong>
+          <small>Aggregated cost efficiency</small>
+        </article>
+      </section>
 
-      {/* Provider & Model Matrix Section */}
-      <div style={{ background: 'var(--surface)', borderRadius: 12, border: '1px solid var(--border)', padding: 20, marginBottom: 24 }}>
-        <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-strong)' }}>
-          <CreditCard size={18} style={{ color: 'var(--primary)' }} />
-          <span>Provider & Model Consumption Matrix</span>
-        </h2>
+      <section className="panel data-panel" style={{ marginBottom: 15 }}>
+        <div className="panel-heading" style={{ padding: '16px 18px', marginBottom: 0, borderBottom: '1px solid var(--border)' }}>
+          <div>
+            <h2>
+              <CreditCard size={16} />
+              <span>Provider &amp; Model Consumption Matrix</span>
+            </h2>
+          </div>
+          <span className="panel-period">Last {lookbackDays} days</span>
+        </div>
 
         {!data?.by_provider_model || data.by_provider_model.length === 0 ? (
-          <div style={{ padding: '36px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 14 }}>
+          <div className="table-empty">
             No token activity recorded in the selected {lookbackDays}-day window.
           </div>
         ) : (
-          <div className="table-wrapper" style={{ overflowX: 'auto' }}>
-            <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
+          <div className="table-scroll">
+            <table className="data-table">
               <thead>
-                <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--muted)' }}>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>Provider</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>Model</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'right' }}>Requests</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'right' }}>Tokens</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'right' }}>Share (%)</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'right' }}>Cost (USD)</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600, textAlign: 'right' }}>Cost (INR)</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>Tier Badge</th>
+                <tr>
+                  <th>Provider</th>
+                  <th>Model</th>
+                  <th style={{ textAlign: 'right' }}>Requests</th>
+                  <th style={{ textAlign: 'right' }}>Tokens</th>
+                  <th style={{ textAlign: 'right' }}>Share (%)</th>
+                  <th style={{ textAlign: 'right' }}>Cost (USD)</th>
+                  <th style={{ textAlign: 'right' }}>Cost (INR)</th>
+                  <th>Tier</th>
                 </tr>
               </thead>
               <tbody>
@@ -269,16 +251,16 @@ export function AdminBilling() {
                   const isOpenRouter = providerLower.includes('openrouter')
 
                   return (
-                    <tr key={`${row.provider}-${row.model}-${idx}`} style={{ borderBottom: '1px solid var(--border)' }}>
-                      <td style={{ padding: '12px' }}>
+                    <tr key={`${row.provider}-${row.model}-${idx}`}>
+                      <td>
                         <span
                           style={{
                             display: 'inline-flex',
                             alignItems: 'center',
-                            padding: '3px 8px',
-                            borderRadius: 6,
-                            fontSize: 12,
-                            fontWeight: 600,
+                            padding: '2px 8px',
+                            borderRadius: 999,
+                            fontSize: 10,
+                            fontWeight: 700,
                             background: isGroq ? 'var(--warning-soft)' : isOpenRouter ? 'var(--primary-soft)' : 'var(--success-soft)',
                             color: isGroq ? 'var(--warning)' : isOpenRouter ? 'var(--primary)' : 'var(--success)',
                           }}
@@ -286,12 +268,12 @@ export function AdminBilling() {
                           {row.provider}
                         </span>
                       </td>
-                      <td style={{ padding: '12px', fontFamily: 'monospace', fontSize: 13, fontWeight: 500, color: 'var(--text)' }}>
+                      <td style={{ fontFamily: 'monospace', fontSize: 12, fontWeight: 500, color: 'var(--text)' }}>
                         {row.model}
                       </td>
-                      <td style={{ padding: '12px', textAlign: 'right', color: 'var(--text)' }}>{row.request_count.toLocaleString()}</td>
-                      <td style={{ padding: '12px', textAlign: 'right', fontWeight: 600, color: 'var(--text-strong)' }}>{row.total_tokens.toLocaleString()}</td>
-                      <td style={{ padding: '12px', textAlign: 'right', color: 'var(--text)' }}>
+                      <td style={{ textAlign: 'right' }}>{row.request_count.toLocaleString()}</td>
+                      <td style={{ textAlign: 'right', fontWeight: 600, color: 'var(--text-strong)' }}>{row.total_tokens.toLocaleString()}</td>
+                      <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}>
                           <span>{sharePct}%</span>
                           <div style={{ width: 48, height: 6, background: 'var(--surface-hover)', borderRadius: 3, overflow: 'hidden' }}>
@@ -299,15 +281,15 @@ export function AdminBilling() {
                           </div>
                         </div>
                       </td>
-                      <td style={{ padding: '12px', textAlign: 'right', fontWeight: 600, color: 'var(--text-strong)' }}>${row.estimated_cost_usd.toFixed(4)}</td>
-                      <td style={{ padding: '12px', textAlign: 'right', color: 'var(--muted)' }}>₹{costInr}</td>
-                      <td style={{ padding: '12px' }}>
+                      <td style={{ textAlign: 'right', fontWeight: 600, color: 'var(--text-strong)' }}>${row.estimated_cost_usd.toFixed(4)}</td>
+                      <td style={{ textAlign: 'right', color: 'var(--muted)' }}>₹{costInr}</td>
+                      <td>
                         <span
                           style={{
                             padding: '2px 8px',
-                            borderRadius: 12,
-                            fontSize: 11,
-                            fontWeight: 500,
+                            borderRadius: 999,
+                            fontSize: 10,
+                            fontWeight: 600,
                             background: isGroq ? 'var(--warning-soft)' : 'var(--success-soft)',
                             color: isGroq ? 'var(--warning)' : 'var(--success)',
                             border: '1px solid var(--border)',
@@ -323,21 +305,23 @@ export function AdminBilling() {
             </table>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Department Allocation Breakdown Section */}
-      <div style={{ background: 'var(--surface)', borderRadius: 12, border: '1px solid var(--border)', padding: 20, marginBottom: 24 }}>
-        <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-strong)' }}>
-          <Building2 size={18} style={{ color: 'var(--primary)' }} />
-          <span>Department Usage & Cost Allocation</span>
-        </h2>
+      <section className="panel" style={{ marginBottom: 15 }}>
+        <div className="panel-heading">
+          <h2>
+            <Building2 size={16} />
+            <span>Department Usage &amp; Cost Allocation</span>
+          </h2>
+          <span className="panel-period">Last {lookbackDays} days</span>
+        </div>
 
         {!data?.by_department || data.by_department.length === 0 ? (
-          <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 14 }}>
+          <div style={{ padding: '18px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
             Department breakdown will populate as employees execute queries across Engineering, HR, Finance, and Enterprise.
           </div>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
             {data.by_department.map((dept) => {
               const deptPct = totalTokens > 0 ? ((dept.total_tokens / totalTokens) * 100).toFixed(1) : '0.0'
               const deptCostInr = (dept.estimated_cost_usd * USD_TO_INR_ESTIMATE).toFixed(2)
@@ -346,33 +330,33 @@ export function AdminBilling() {
                 <div
                   key={dept.department}
                   style={{
-                    padding: 16,
+                    padding: '13px 15px',
                     borderRadius: 10,
                     border: '1px solid var(--border)',
                     background: 'var(--surface-soft)',
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <span style={{ fontWeight: 600, fontSize: 15, color: 'var(--text-strong)' }}>{dept.department}</span>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--primary)' }}>{deptPct}% of total</span>
+                    <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-strong)' }}>{dept.department}</span>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--primary)' }}>{deptPct}% of total</span>
                   </div>
 
-                  <div style={{ width: '100%', height: 6, background: 'var(--surface-hover)', borderRadius: 3, overflow: 'hidden', marginBottom: 12 }}>
+                  <div style={{ width: '100%', height: 6, background: 'var(--surface-hover)', borderRadius: 3, overflow: 'hidden', marginBottom: 10 }}>
                     <div style={{ width: `${deptPct}%`, height: '100%', background: 'var(--primary)' }} />
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 4 }}>
-                    <span style={{ color: 'var(--muted)' }}>Tokens:</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+                    <span style={{ color: 'var(--muted)' }}>Tokens</span>
                     <span style={{ fontWeight: 600, color: 'var(--text-strong)' }}>{dept.total_tokens.toLocaleString()}</span>
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 4 }}>
-                    <span style={{ color: 'var(--muted)' }}>Cost:</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+                    <span style={{ color: 'var(--muted)' }}>Cost</span>
                     <span style={{ fontWeight: 600, color: 'var(--text-strong)' }}>${dept.estimated_cost_usd.toFixed(4)} (₹{deptCostInr})</span>
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                    <span style={{ color: 'var(--muted)' }}>Queries:</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                    <span style={{ color: 'var(--muted)' }}>Queries</span>
                     <span style={{ color: 'var(--text)' }}>{dept.request_count.toLocaleString()}</span>
                   </div>
                 </div>
@@ -380,14 +364,12 @@ export function AdminBilling() {
             })}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Observability & Pricing Guardrail Notes */}
-      <div style={{ padding: 16, borderRadius: 10, background: 'var(--primary-soft)', border: '1px solid var(--primary-line)', display: 'flex', gap: 12 }}>
-        <Info size={20} style={{ color: 'var(--primary)', flexShrink: 0, marginTop: 2 }} />
-        <div style={{ fontSize: 13, color: 'var(--text)', lineHeight: 1.5 }}>
-          <strong style={{ color: 'var(--text-strong)' }}>Enterprise Pricing & Observability Note:</strong>
-          <br />
+      <div style={{ padding: '14px 16px', borderRadius: 10, background: 'var(--primary-soft)', border: '1px solid var(--primary-line)', display: 'flex', gap: 12 }}>
+        <Info size={18} style={{ color: 'var(--primary)', flexShrink: 0, marginTop: 2 }} />
+        <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.5 }}>
+          <strong style={{ color: 'var(--text-strong)' }}>Enterprise Pricing &amp; Observability Note:</strong>{' '}
           Cortex runs dual-tier model orchestration: Fast routing and classification models execute with minimal latency, while heavy synthesis models execute over Groq / OpenRouter with token metering.
           Local ONNX FastEmbed retrieval and PostgreSQL vector lookups execute with zero API cost ($0.00). All estimates reflect standard published API rate cards.
         </div>

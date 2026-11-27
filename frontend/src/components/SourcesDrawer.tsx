@@ -3,7 +3,21 @@ import { BookOpen, ChevronRight, FileText, LoaderCircle, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { CitationData, EvidenceRef } from '../api/types'
 
-interface EvidenceContext { target: { text: string; citation: string; section: string }; preceding?: { text: string; citation: string; section: string } | null; succeeding?: { text: string; citation: string; section: string } | null }
+interface EvidenceTargetChunk {
+  text: string
+  citation: string
+  section: string
+  filename?: string | null
+  title?: string | null
+  department?: string | null
+  version?: number | null
+}
+
+interface EvidenceContext {
+  target: EvidenceTargetChunk
+  preceding?: EvidenceTargetChunk | null
+  succeeding?: EvidenceTargetChunk | null
+}
 
 function cleanDocTitle(citation?: string): string {
   if (!citation) return 'Document Source'
@@ -68,17 +82,38 @@ export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { o
         </button>)}</div>
         {selected && <section className="evidence-panel">
           <div className="evidence-panel-header">
-            <div className="evidence-panel-title"><FileText size={16} /><span>{cleanDocTitle(selected.citation)}</span></div>
-            {selected.section && selected.section !== cleanDocTitle(selected.citation) && (
-              <div className="evidence-section-subtitle"><span className="section-label">Section:</span>{selected.section}</div>
-            )}
+            <div className="evidence-panel-title">
+              <FileText size={16} />
+              <span>{context?.target.title || cleanDocTitle(selected.citation)}</span>
+            </div>
+            <div className="evidence-meta-badges">
+              {context?.target.filename && (
+                <div className="evidence-file-pill" title={context.target.filename}>
+                  <span className="section-label">File</span>
+                  <code>{context.target.filename}</code>
+                </div>
+              )}
+              {(context?.target.section || (selected.section && selected.section !== cleanDocTitle(selected.citation))) && (
+                <div className="evidence-section-subtitle">
+                  <span className="section-label">Section</span>
+                  <span>{context?.target.section || selected.section}</span>
+                </div>
+              )}
+              {(context?.target.department || context?.target.version != null) && (
+                <div className="evidence-section-subtitle">
+                  <span>
+                    {[context.target.department, context.target.version != null ? `v${context.target.version}` : null]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
           {loading && <div className="loading-row"><LoaderCircle className="spin" size={17} /> Loading cited passage…</div>}
           {error && <p className="inline-error">{error}</p>}
           {context && <div className="evidence-stack">
-            {context.preceding && <div className="evidence-context"><small>PRECEDING CONTEXT</small><p>{context.preceding.text}</p></div>}
             <div className="evidence-target"><small>PASSAGE CITED IN THE ANSWER</small><p>{context.target.text}</p></div>
-            {context.succeeding && <div className="evidence-context"><small>FOLLOWING CONTEXT</small><p>{context.succeeding.text}</p></div>}
           </div>}
           {!loading && !context && !error && (
             <div className="evidence-stack">
@@ -90,7 +125,7 @@ export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { o
           )}
         </section>}
       </div>
-      <footer className="drawer-footer">Source passages are shown with adjacent context. Access is checked again when a source is opened.</footer>
+      <footer className="drawer-footer">Showing only the verified passage cited in this answer. Access is checked again when opened.</footer>
     </aside>
   </>
 }
