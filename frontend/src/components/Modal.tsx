@@ -9,11 +9,13 @@ export function Modal({
   onClose,
   children,
   wide = false,
+  className = '',
 }: {
   title: string
   onClose: () => void
   children: ReactNode
   wide?: boolean
+  className?: string
 }) {
   const titleId = useId()
   const dialogRef = useRef<HTMLElement>(null)
@@ -77,7 +79,7 @@ export function Modal({
     >
       <section
         ref={dialogRef}
-        className={`modal ${wide ? 'modal-wide' : ''}`}
+        className={`modal ${wide ? 'modal-wide' : ''} ${className}`.trim()}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

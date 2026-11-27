@@ -140,8 +140,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
   }, [dagTrace])
 
   return (
-    <Modal title="Interactive Execution DAG Visualizer" onClose={onClose} wide>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <Modal title="Interactive Execution DAG Visualizer" onClose={onClose} wide className="modal-dag">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0, overflow: 'hidden' }}>
         {/* Top Telemetry Strip */}
         <div
           style={{
@@ -149,8 +149,9 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
+            flexShrink: 0,
             gap: 12,
-            padding: '12px 16px',
+            padding: '10px 14px',
             background: 'var(--surface-soft)',
             borderRadius: 10,
             border: '1px solid var(--border)',
@@ -210,8 +211,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
           </div>
         </div>
 
-        {/* Split View: Left DAG Canvas, Right Node Inspector */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.8fr) minmax(280px, 1.2fr)', gap: 16 }}>
+        {/* Split View: Left DAG Canvas (scrollable pipeline), Right Node Inspector */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.8fr) minmax(280px, 1.2fr)', gap: 16, flex: 1, minHeight: 0, overflow: 'hidden' }}>
           {/* DAG Pipeline Flow Canvas */}
           <div
             style={{
@@ -219,7 +220,7 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
               border: '1px solid var(--border)',
               borderRadius: 12,
               padding: 16,
-              maxHeight: 520,
+              minHeight: 0,
               overflowY: 'auto',
             }}
           >
@@ -312,7 +313,7 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
               padding: 16,
               display: 'flex',
               flexDirection: 'column',
-              maxHeight: 520,
+              minHeight: 0,
               overflowY: 'auto',
             }}
           >
