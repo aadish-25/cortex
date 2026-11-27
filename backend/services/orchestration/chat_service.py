@@ -27,6 +27,10 @@ from backend.services.orchestration.web_search_service import (
     PROMPT_DELIMITER_TAG_PATTERN,
     escape_external_untrusted_content,
 )
+from backend.services.retrieval.citation_verifier import (
+    sanitize_out_of_range_citations,
+    verify_citations,
+)
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 logger = logging.getLogger(__name__)
@@ -847,22 +851,43 @@ class ChatService:
             )
             yield format_sse_frame("suggestions", {"suggestions": suggestions}, event_id=eid)
 
-        # 10. Persist Assistant Message in Database (Immutable history)
+        # 10. Post-synthesis Citation Entailment Verification
+        verification_summary = None
+        if orch_res.evidence_chunks and full_assistant_text:
+            valid_anchors = {
+                int(item["anchor"])
+                for item in orch_res.evidence_chunks
+                if item.get("anchor") is not None
+            }
+            full_assistant_text = sanitize_out_of_range_citations(full_assistant_text, valid_anchors)
+            verification = verify_citations(full_assistant_text, orch_res.evidence_chunks)
+            verification_summary = verification.model_dump()
+            if verification.total_citations_checked > 0:
+                eid = await redis_manager.append_stream_event(
+                    stream_key,
+                    "citation_verification",
+                    json.dumps(verification_summary),
+                )
+                yield format_sse_frame("citation_verification", verification_summary, event_id=eid)
+
+        # Persist Assistant Message in Database (Immutable history)
         # Save regardless of whether generation was complete or interrupted
+        citations_record = (
+            {
+                "citations": orch_res.citations,
+                "citation_map": {str(k): v for k, v in orch_res.citation_map.items()},
+                "evidence_chunks": public_evidence_chunks,
+                **({"verification": verification_summary} if verification_summary else {}),
+            }
+            if orch_res.citations or public_evidence_chunks
+            else None
+        )
         saved_msg = await memory_service.append_message(
             session=session,
             conversation_id=conversation.id,
             sender="assistant",
             content=full_assistant_text,
-            citations=(
-                {
-                    "citations": orch_res.citations,
-                    "citation_map": {str(k): v for k, v in orch_res.citation_map.items()},
-                    "evidence_chunks": public_evidence_chunks,
-                }
-                if orch_res.citations or public_evidence_chunks
-                else None
-            ),
+            citations=citations_record,
             message_id=assistant_msg_id,
             parent_message_id=parent_message_id,
             variant_index=variant_index,

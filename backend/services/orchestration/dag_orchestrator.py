@@ -563,6 +563,7 @@ def synthesis_join_node(
                         "citation": chunk.citation,
                         "section": getattr(chunk, "section", ""),
                         "department": getattr(chunk, "department", ""),
+                        "text": chunk.text,
                     })
                     numbered_chunks.append(
                         f"[{anchor_counter}] [{chunk.citation}]\n{chunk.text}"
