@@ -60,25 +60,34 @@ async def test_sweeper_forward_pass_flags_missing_vectors(async_session_factory)
         await session.refresh(doc)
 
         mock_qdrant = MagicMock()
-        # Simulate 0 points found in Qdrant for this document
-        count_res = MagicMock()
-        count_res.count = 0
-        mock_qdrant.count.return_value = count_res
+        # Simulate 0 points found ONLY for our test document (avoid touching pre-existing live docs)
+        def _count_side_effect(*args, **kwargs):
+            flt = kwargs.get("count_filter")
+            val = flt.must[0].match.value if flt and getattr(flt, "must", None) else None
+            c = MagicMock()
+            c.count = 0 if val == str(doc.id) else 5
+            return c
+
+        mock_qdrant.count.side_effect = _count_side_effect
         mock_qdrant.scroll.return_value = ([], None)
 
-        with patch("backend.worker.sweeper.get_redis_client", return_value=mock_redis):
-            res = await run_reconciliation_sweeper(session, mock_qdrant)
-            assert res["status"] == "SUCCESS"
-            assert res["missing_docs_flagged"] >= 1
+        try:
+            with patch("backend.worker.sweeper.get_redis_client", return_value=mock_redis):
+                res = await run_reconciliation_sweeper(session, mock_qdrant)
+                assert res["status"] == "SUCCESS"
+                assert res["missing_docs_flagged"] == 1
 
-            # Verify document state in DB was updated
-            await session.refresh(doc)
-            assert doc.status == DocumentStatus.UPDATING
-            assert doc.is_live is False
+                # Verify document state in DB was updated
+                await session.refresh(doc)
+                assert doc.status == DocumentStatus.UPDATING
+                assert doc.is_live is False
 
-            # Lock should be released atomically via Lua script (not unsafe unconditional DEL)
-            mock_redis.eval.assert_called_once()
-            mock_redis.delete.assert_not_called()
+                # Lock should be released atomically via Lua script (not unsafe unconditional DEL)
+                mock_redis.eval.assert_called_once()
+                mock_redis.delete.assert_not_called()
+        finally:
+            await session.delete(doc)
+            await session.commit()
 
 
 @pytest.mark.asyncio
