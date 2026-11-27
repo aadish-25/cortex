@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import time
@@ -101,9 +102,9 @@ async def execute_crag_recovery(
     rerank_latency_ms: float = 0.0
 
     if candidates:
-        # 3. Cross-encoder re-evaluation
+        # 3. Cross-encoder re-evaluation off the event loop
         rerank_t0 = time.perf_counter()
-        reranked = rerank_chunks(crag_query, candidates, top_k=top_k)
+        reranked = await asyncio.to_thread(rerank_chunks, crag_query, candidates, top_k=top_k)
         rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
         scores_val = [float(c.score) for c in reranked]
         top_score = scores_val[0] if scores_val else 0.0

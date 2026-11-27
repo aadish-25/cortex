@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import logging
 import hashlib
@@ -166,7 +167,7 @@ async def finalize_document_activation(
     superseded_ids = [older_doc.id for older_doc in old_versions]
     if superseded_ids:
         try:
-            purge_superseded_versions(qdrant_client, superseded_ids)
+            await asyncio.to_thread(purge_superseded_versions, qdrant_client, superseded_ids)
         except Exception:
             # Non-fatal: row deactivation proceeds in SQL; sweeper reverse pass cleans orphans.
             logger.warning("Failed to purge superseded Qdrant vectors for %s", superseded_ids)
