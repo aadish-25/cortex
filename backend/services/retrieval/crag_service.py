@@ -80,11 +80,11 @@ async def execute_crag_recovery(
 ) -> SearchResult:
     """
     Single-Pass Corrective RAG (CRAG) Engine (PRD 6.3):
-    1. Condition: Called when top reranker score is in fuzzy zone (0.15 <= score < 0.35).
+    1. Condition: Called when top reranker score is in fuzzy zone (0.40 <= score < 0.70).
     2. Strips conversational fluff to generate keyword-focused query.
-    3. Runs a second hybrid search + RRF + Cross-Encoder pass.
-    4. If new score >= 0.35, upgrades to HIGH confidence.
-    5. If still < 0.35, routes to Decision D9 Updating Policy Probe or safe fallback.
+    3. Runs a second hybrid search + weighted RRF + Cross-Encoder pass.
+    4. If new score >= 0.70, upgrades to HIGH confidence.
+    5. If still < 0.70, routes to Decision D9 Updating Policy Probe or safe fallback.
     6. Strictly single-pass (no loops).
     """
     logger.info("Executing single-pass CRAG recovery for a fuzzy query")

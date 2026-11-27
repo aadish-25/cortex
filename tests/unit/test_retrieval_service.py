@@ -19,12 +19,13 @@ from backend.db.qdrant import get_qdrant_client
 
 
 def test_classify_confidence_tiers():
-    """Verifies deterministic confidence boundary mapping (Decisions D10 & D11)."""
+    """Verifies recalibrated confidence boundary mapping (HIGH >= 0.70, FUZZY >= 0.40)."""
     assert classify_confidence(0.95) == ConfidenceLevel.HIGH
-    assert classify_confidence(0.35) == ConfidenceLevel.HIGH
-    assert classify_confidence(0.349) == ConfidenceLevel.FUZZY
-    assert classify_confidence(0.15) == ConfidenceLevel.FUZZY
-    assert classify_confidence(0.149) == ConfidenceLevel.LOW
+    assert classify_confidence(0.70) == ConfidenceLevel.HIGH
+    assert classify_confidence(0.699) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.50) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.40) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.399) == ConfidenceLevel.LOW
     assert classify_confidence(-0.5) == ConfidenceLevel.LOW
 
 
