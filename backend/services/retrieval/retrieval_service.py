@@ -213,9 +213,9 @@ async def internal_knowledge_search(
             fallback_message=FALLBACK_STRING,
         )
 
-    # 4. Neural Cross-Encoder Re-ranking
+    # 4. Neural Cross-Encoder Re-ranking off the event loop
     rerank_t0 = time.perf_counter()
-    reranked = rerank_chunks(query, candidates, top_k=top_k)
+    reranked = await asyncio.to_thread(rerank_chunks, query, candidates, top_k=top_k)
     rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
     scores = [float(c.score) for c in reranked]
     top_score = scores[0] if scores else 0.0
