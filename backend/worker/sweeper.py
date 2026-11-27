@@ -14,6 +14,7 @@ and an owner token for safe release (prevents a process from deleting another
 worker's lock after TTL expiry).
 """
 
+import asyncio
 import logging
 import uuid
 from typing import Any, Dict, List, Optional, Set
@@ -88,7 +89,7 @@ async def _scroll_all_points(qdrant_client: QdrantClient, collection_name: str) 
             scroll_kwargs["offset"] = offset
 
         try:
-            scroll_res = qdrant_client.scroll(**scroll_kwargs)
+            scroll_res = await asyncio.to_thread(qdrant_client.scroll, **scroll_kwargs)
         except Exception as exc:
             logger.warning("Qdrant scroll failed at offset=%s: %s", offset, exc)
             break

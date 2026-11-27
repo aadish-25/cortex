@@ -1,3 +1,4 @@
+import asyncio
 from typing import List, Optional
 from pathlib import Path
 import uuid
@@ -110,20 +111,22 @@ async def upload_document(
     await record_document_processing_log(session, new_doc.id, "upload", "STARTED", "Source file stored; ingestion started.")
 
     try:
-        # 2. Parse file sections
-        sections = parse_file(filename, content)
+        # 2. Parse file sections off event loop
+        sections = await asyncio.to_thread(parse_file, filename, content)
 
-        # 3. Chunk sections with D6 Identity Header stamping
-        chunks = chunk_sections(
+        # 3. Chunk sections with D6 Identity Header stamping off event loop
+        chunks = await asyncio.to_thread(
+            chunk_sections,
             sections=sections,
             title=new_doc.title,
             version=new_doc.version,
             department=new_doc.department,
         )
 
-        # 4. FastEmbed + Staged Qdrant indexing (is_live=False)
+        # 4. FastEmbed ONNX inference + Staged Qdrant indexing offloaded to worker thread
         qdrant_client = get_qdrant_client()
-        points_indexed = index_document_chunks(
+        points_indexed = await asyncio.to_thread(
+            index_document_chunks,
             client=qdrant_client,
             document_id=new_doc.id,
             version=new_doc.version,
@@ -134,7 +137,8 @@ async def upload_document(
         )
 
         # 5. Atomic switchover: Flip new version to is_live=True and purge older version chunks
-        activate_document_version(
+        await asyncio.to_thread(
+            activate_document_version,
             client=qdrant_client,
             document_id=new_doc.id,
             active_version=new_doc.version,
