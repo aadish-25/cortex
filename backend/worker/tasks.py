@@ -131,11 +131,16 @@ def reconcile_vector_store_task() -> Dict[str, Any]:
     """Run periodic bidirectional reconciliation between SQL and Qdrant."""
     from backend.db.database import async_session
     from backend.db.qdrant import get_qdrant_client
+    from backend.db.redis import redis_manager
     from backend.worker.sweeper import run_reconciliation_sweeper
 
     async def _run():
-        async with async_session() as session:
-            return await run_reconciliation_sweeper(session, get_qdrant_client())
+        await redis_manager.get_client()
+        try:
+            async with async_session() as session:
+                return await run_reconciliation_sweeper(session, get_qdrant_client())
+        finally:
+            await redis_manager.close()
 
     try:
         return asyncio.run(_run())

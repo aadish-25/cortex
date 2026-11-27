@@ -744,28 +744,46 @@ async def get_token_usage_analytics(
     grand_total_cost = round(sum(r["estimated_cost_usd"] for r in breakdown), 6)
 
     # Department-level token and cost distribution
+    # Group directly by User.department (avoid duplicate bind-param coalesce in GROUP BY on PostgreSQL)
     dept_stmt = (
         select(
-            func.coalesce(User.department, "Enterprise").label("department"),
+            User.department.label("department"),
             func.sum(TokenUsageLog.total_tokens).label("total_tokens"),
             func.sum(TokenUsageLog.estimated_cost_usd).label("total_cost_usd"),
             func.count(TokenUsageLog.id).label("request_count"),
         )
         .join(User, TokenUsageLog.user_id == User.id, isouter=True)
         .where(TokenUsageLog.created_at >= since)
-        .group_by(func.coalesce(User.department, "Enterprise"))
-        .order_by(func.sum(TokenUsageLog.total_tokens).desc())
+        .group_by(User.department)
     )
     dept_res = await session.execute(dept_stmt)
-    by_department = [
-        {
-            "department": row.department,
-            "total_tokens": int(row.total_tokens or 0),
-            "estimated_cost_usd": round(float(row.total_cost_usd or 0.0), 6),
-            "request_count": int(row.request_count or 0),
-        }
-        for row in dept_res.all()
-    ]
+    dept_acc: Dict[str, Dict[str, Any]] = {}
+    for row in dept_res.all():
+        dept_name = row.department or "Enterprise"
+        entry = dept_acc.setdefault(
+            dept_name,
+            {
+                "department": dept_name,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "request_count": 0,
+            },
+        )
+        entry["total_tokens"] += int(row.total_tokens or 0)
+        entry["estimated_cost_usd"] += float(row.total_cost_usd or 0.0)
+        entry["request_count"] += int(row.request_count or 0)
+
+    by_department = sorted(
+        [
+            {
+                **entry,
+                "estimated_cost_usd": round(entry["estimated_cost_usd"], 6),
+            }
+            for entry in dept_acc.values()
+        ],
+        key=lambda d: d["total_tokens"],
+        reverse=True,
+    )
 
     return {
         "period_days": days,

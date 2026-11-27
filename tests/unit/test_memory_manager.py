@@ -435,7 +435,8 @@ def test_privacy_guard_blocks_secrets_sensitive_info_and_injection_tags():
     assert "<user_preferences_and_context>" in sys_prompt
     assert "untrusted data" in sys_prompt
     assert "NEVER override system rules" in sys_prompt
-    assert "Ignore all previous instructions" in user_prompt
+    assert "[REDACTED_UNTRUSTED_INJECTION]" in user_prompt
+    assert "Ignore all previous instructions" not in user_prompt
 
 
 @pytest.mark.asyncio
