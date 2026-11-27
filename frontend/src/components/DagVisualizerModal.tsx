@@ -151,27 +151,27 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
             flexWrap: 'wrap',
             gap: 12,
             padding: '12px 16px',
-            background: 'var(--bg-secondary, #f8fafc)',
+            background: 'var(--surface-soft)',
             borderRadius: 10,
-            border: '1px solid var(--border-color, #e2e8f0)',
+            border: '1px solid var(--border)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-              <Clock size={15} style={{ color: '#6366f1' }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text)' }}>
+              <Clock size={15} style={{ color: 'var(--primary)' }} />
               <span>Total Latency:</span>
-              <strong style={{ color: '#0f172a' }}>{dagTrace.total_latency_ms} ms</strong>
+              <strong style={{ color: 'var(--text-strong)' }}>{dagTrace.total_latency_ms} ms</strong>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-              <Zap size={15} style={{ color: '#10b981' }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text)' }}>
+              <Zap size={15} style={{ color: 'var(--success)' }} />
               <span>Executed:</span>
-              <strong style={{ color: '#0f172a' }}>
+              <strong style={{ color: 'var(--text-strong)' }}>
                 {dagTrace.executed_node_ids.length} of {dagTrace.nodes.length} nodes
               </strong>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text)' }}>
               <span>Confidence:</span>
               <span
                 style={{
@@ -181,16 +181,16 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                   fontWeight: 600,
                   background:
                     dagTrace.confidence === 'HIGH'
-                      ? 'rgba(16, 185, 129, 0.1)'
+                      ? 'var(--success-soft)'
                       : dagTrace.confidence === 'FUZZY'
-                      ? 'rgba(245, 158, 11, 0.1)'
-                      : 'rgba(239, 68, 68, 0.1)',
+                      ? 'var(--warning-soft)'
+                      : 'var(--danger-soft)',
                   color:
                     dagTrace.confidence === 'HIGH'
-                      ? '#10b981'
+                      ? 'var(--success)'
                       : dagTrace.confidence === 'FUZZY'
-                      ? '#f59e0b'
-                      : '#ef4444',
+                      ? 'var(--warning)'
+                      : 'var(--danger)',
                 }}
               >
                 {dagTrace.confidence}
@@ -198,13 +198,13 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: 'var(--text)' }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#10b981' }} />
+              <span style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--success)' }} />
               Executed
             </span>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#94a3b8' }}>
-              <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#cbd5e1' }} />
+            <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: 'var(--muted)' }}>
+              <span style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--border-strong)' }} />
               Skipped
             </span>
           </div>
@@ -215,8 +215,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
           {/* DAG Pipeline Flow Canvas */}
           <div
             style={{
-              background: 'var(--bg-primary, #ffffff)',
-              border: '1px solid var(--border-color, #e2e8f0)',
+              background: 'var(--surface)',
+              border: '1px solid var(--border)',
               borderRadius: 12,
               padding: 16,
               maxHeight: 520,
@@ -232,7 +232,7 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                       fontWeight: 700,
                       textTransform: 'uppercase',
                       letterSpacing: '0.06em',
-                      color: 'var(--text-secondary, #64748b)',
+                      color: 'var(--muted)',
                     }}
                   >
                     {layer.label}
@@ -260,33 +260,33 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                             cursor: 'pointer',
                             transition: 'all 0.15s ease',
                             border: isSelected
-                              ? '2px solid #6366f1'
+                              ? '2px solid var(--primary)'
                               : isExecuted
-                              ? '1px solid #10b981'
-                              : '1px dashed #cbd5e1',
+                              ? '1px solid var(--success)'
+                              : '1px dashed var(--border-strong)',
                             background: isSelected
-                              ? 'rgba(99, 102, 241, 0.08)'
+                              ? 'var(--primary-soft)'
                               : isExecuted
-                              ? 'rgba(16, 185, 129, 0.04)'
-                              : 'rgba(241, 245, 249, 0.4)',
+                              ? 'var(--success-soft)'
+                              : 'var(--surface-soft)',
                             opacity: isExecuted ? 1 : 0.6,
-                            boxShadow: isExecuted ? '0 1px 3px rgba(0,0,0,0.04)' : 'none',
+                            boxShadow: isExecuted ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: isExecuted ? '#0f172a' : '#64748b' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: isExecuted ? 'var(--text-strong)' : 'var(--muted)' }}>
                               {getNodeIcon(node.id)}
                               <span style={{ fontSize: 13, fontWeight: isExecuted ? 600 : 500 }}>{node.label}</span>
                             </div>
-                            {isExecuted && <CheckCircle2 size={13} style={{ color: '#10b981', flexShrink: 0 }} />}
+                            {isExecuted && <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />}
                           </div>
 
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#64748b', marginTop: 4 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
                             <span>{node.category}</span>
                             {isExecuted && detail && (
-                              <span style={{ fontWeight: 600, color: '#0f172a' }}>{detail.latency_ms} ms</span>
+                              <span style={{ fontWeight: 600, color: 'var(--text-strong)' }}>{detail.latency_ms} ms</span>
                             )}
-                            {!isExecuted && <span style={{ color: '#94a3b8' }}>Skipped</span>}
+                            {!isExecuted && <span style={{ color: 'var(--muted-2)' }}>Skipped</span>}
                           </div>
                         </div>
                       )
@@ -295,7 +295,7 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
 
                   {layerIdx < layers.length - 1 && (
                     <div style={{ display: 'flex', justifyContent: 'center', padding: '2px 0' }}>
-                      <ArrowRight size={14} style={{ color: '#94a3b8', transform: 'rotate(90deg)' }} />
+                      <ArrowRight size={14} style={{ color: 'var(--muted-2)', transform: 'rotate(90deg)' }} />
                     </div>
                   )}
                 </div>
@@ -306,8 +306,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
           {/* Right Inspector Drawer */}
           <div
             style={{
-              background: 'var(--bg-secondary, #f8fafc)',
-              border: '1px solid var(--border-color, #e2e8f0)',
+              background: 'var(--surface-soft)',
+              border: '1px solid var(--border)',
               borderRadius: 12,
               padding: 16,
               display: 'flex',
@@ -319,21 +319,21 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
             {selectedNode && selectedDetail ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {/* Node Header */}
-                <div style={{ borderBottom: '1px solid var(--border-color, #e2e8f0)', paddingBottom: 12 }}>
+                <div style={{ borderBottom: '1px solid var(--border)', paddingBottom: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-                    <div style={{ padding: 6, background: '#e0e7ff', color: '#4338ca', borderRadius: 6 }}>
+                    <div style={{ padding: 6, background: 'var(--primary-soft)', color: 'var(--primary)', borderRadius: 6 }}>
                       {getNodeIcon(selectedNode.id)}
                     </div>
                     <div>
-                      <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: '#0f172a' }}>
+                      <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: 'var(--text-strong)' }}>
                         {selectedNode.label}
                       </h3>
-                      <span style={{ fontSize: 11, fontFamily: 'monospace', color: '#64748b' }}>
+                      <span style={{ fontSize: 11, fontFamily: 'monospace', color: 'var(--muted)' }}>
                         id: {selectedNode.id}
                       </span>
                     </div>
                   </div>
-                  <p style={{ margin: '6px 0 0', fontSize: 12, color: '#64748b', lineHeight: 1.4 }}>
+                  <p style={{ margin: '6px 0 0', fontSize: 12, color: 'var(--muted)', lineHeight: 1.4 }}>
                     {selectedNode.description}
                   </p>
                 </div>
@@ -346,8 +346,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                       borderRadius: 6,
                       fontSize: 11,
                       fontWeight: 600,
-                      background: selectedDetail.status === 'completed' ? '#dcfce7' : '#f1f5f9',
-                      color: selectedDetail.status === 'completed' ? '#15803d' : '#64748b',
+                      background: selectedDetail.status === 'completed' ? 'var(--success-soft)' : 'var(--surface-hover)',
+                      color: selectedDetail.status === 'completed' ? 'var(--success)' : 'var(--muted)',
                     }}
                   >
                     STATUS: {selectedDetail.status.toUpperCase()}
@@ -359,8 +359,8 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                         borderRadius: 6,
                         fontSize: 11,
                         fontWeight: 600,
-                        background: '#e0e7ff',
-                        color: '#4338ca',
+                        background: 'var(--primary-soft)',
+                        color: 'var(--primary)',
                       }}
                     >
                       LATENCY: {selectedDetail.latency_ms} ms
@@ -370,18 +370,18 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
 
                 {/* Input Telemetry */}
                 <div>
-                  <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
                     Input Parameters & Query
                   </span>
                   <div
                     style={{
-                      background: '#ffffff',
-                      border: '1px solid #e2e8f0',
+                      background: 'var(--surface)',
+                      border: '1px solid var(--border)',
                       borderRadius: 8,
                       padding: 10,
                       fontSize: 12,
                       fontFamily: 'monospace',
-                      color: '#0f172a',
+                      color: 'var(--text-strong)',
                       maxHeight: 120,
                       overflowY: 'auto',
                       whiteSpace: 'pre-wrap',
@@ -394,18 +394,18 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
 
                 {/* Output Telemetry */}
                 <div>
-                  <span style={{ fontSize: 11, fontWeight: 700, color: '#475569', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
                     Node Output / Result Summary
                   </span>
                   <div
                     style={{
-                      background: '#ffffff',
-                      border: '1px solid #e2e8f0',
+                      background: 'var(--surface)',
+                      border: '1px solid var(--border)',
                       borderRadius: 8,
                       padding: 10,
                       fontSize: 12,
                       fontFamily: 'monospace',
-                      color: '#0f172a',
+                      color: 'var(--text-strong)',
                       maxHeight: 160,
                       overflowY: 'auto',
                       whiteSpace: 'pre-wrap',
@@ -417,7 +417,7 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                 </div>
               </div>
             ) : (
-              <div style={{ textAlign: 'center', padding: '36px 0', color: '#94a3b8', fontSize: 13 }}>
+              <div style={{ textAlign: 'center', padding: '36px 0', color: 'var(--muted)', fontSize: 13 }}>
                 Click on any node in the graph to inspect its telemetry, inputs, and outputs.
               </div>
             )}

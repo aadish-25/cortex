@@ -37,7 +37,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try { sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(fresh)) } catch {}
     } catch {
       setUser(null)
-      try { sessionStorage.removeItem(SESSION_USER_KEY) } catch {}
+      try { sessionStorage.clear() } catch {}
     } finally {
       setLoading(false)
     }
@@ -69,7 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     catch { /* Expired/revoked cookies are already unusable. */ }
     finally {
       setUser(null)
-      try { sessionStorage.removeItem(SESSION_USER_KEY) } catch {}
+      try { sessionStorage.clear() } catch {}
     }
   }, [])
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowUp, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, ExternalLink, FileSearch, FileText, GitBranch, LoaderCircle, Mic, MoreHorizontal, Pencil, Plus, RefreshCw, Search, ShieldAlert, Square, ThumbsDown, ThumbsUp, X } from 'lucide-react'
 import { api, streamChat, type StreamEvent } from '../api/client'
@@ -129,7 +129,7 @@ function formatMessageTime(createdAt?: string | Date): string {
   return isToday ? `Today, ${timeStr}` : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
 }
 
-function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSuggestion, onInspectDag, feedbackState, busy }: {
+const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSuggestion, onInspectDag, feedbackState, busy }: {
   message: UIMessage
   variants: UIMessage[]
   allMessages: UIMessage[]
@@ -275,7 +275,7 @@ function AssistantMessage({ message, variants, allMessages, onOpenSources, onReg
       </div>}
     </div>
   </article>
-}
+})
 
 function MemoryEventCard({ event }: { event: MemoryEventData }) {
   const parts: string[] = []
@@ -670,8 +670,40 @@ export function ChatPage() {
   const abortRef = useRef<AbortController | null>(null)
   const activeAssistantIdRef = useRef<string | null>(null)
   const activeConvIdRef = useRef<string | null>(null)
+  const tokenBufferRef = useRef<{ assistantId: string; text: string } | null>(null)
+  const rafIdRef = useRef<number | null>(null)
+
+  const flushBufferedTokens = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    const pending = tokenBufferRef.current
+    if (!pending || !pending.text) {
+      tokenBufferRef.current = null
+      return
+    }
+    const { assistantId, text } = pending
+    tokenBufferRef.current = null
+    setMessages((current) =>
+      current.map((item) =>
+        item.id === assistantId ? { ...item, content: item.content + text } : item,
+      ),
+    )
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      tokenBufferRef.current = null
+    }
+  }, [])
 
   function stopGeneration() {
+    flushBufferedTokens()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
@@ -720,6 +752,11 @@ export function ChatPage() {
     // Abort ongoing stream whenever user switches away from the conversation that owns it
     // (including switching out of an unsaved new chat '__NEW__' into an existing conversation).
     if (abortRef.current && activeConvIdRef.current !== targetConvKey) {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      tokenBufferRef.current = null
       abortRef.current.abort()
       abortRef.current = null
       setIsStreaming(false)
@@ -762,7 +799,18 @@ export function ChatPage() {
 
   function handleStreamEvent(assistantId: string, event: StreamEvent) {
     if (event.type === 'token') {
-      setMessages((current) => current.map((item) => item.id === assistantId ? { ...item, content: item.content + (event.data?.delta || '') } : item))
+      const delta = event.data?.delta || ''
+      if (!delta) return
+      if (tokenBufferRef.current && tokenBufferRef.current.assistantId === assistantId) {
+        tokenBufferRef.current.text += delta
+      } else {
+        tokenBufferRef.current = { assistantId, text: delta }
+      }
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          flushBufferedTokens()
+        })
+      }
     } else if (event.type === 'step') {
       setMessages((current) => current.map((item) => item.id === assistantId ? { ...item, steps: [...(item.steps || []), event.data] } : item))
     } else if (event.type === 'citations') {
@@ -778,16 +826,20 @@ export function ChatPage() {
     } else if (event.type === 'corpus_gap') {
       patchMessage(assistantId, { corpusGap: event.data })
     } else if (event.type === 'interrupted') {
+      flushBufferedTokens()
       patchMessage(assistantId, { streaming: false, interrupted: true, id: event.data?.message_id || assistantId })
       setIsStreaming(false)
     } else if (event.type === 'error') {
       if (!event.data?.retryable) {
+        flushBufferedTokens()
         patchMessage(assistantId, { streaming: false, error: event.data?.message || event.data?.error || 'The response could not be completed.' })
         setIsStreaming(false)
       }
     } else if (event.type === 'session_terminated') {
+      flushBufferedTokens()
       void signOut().finally(() => navigate('/login', { replace: true }))
     } else if (event.type === 'done') {
+      flushBufferedTokens()
       const doneId = event.data?.message_id || assistantId
       const newConvId = event.data?.conversation_id
       if (newConvId) {
