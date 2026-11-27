@@ -7,7 +7,7 @@ outbox tickets when Jira experiences transient outages during `confirm_draft`.
 """
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Dict, Optional
@@ -17,12 +17,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.action_draft import ActionDraft
 from backend.models.audit import AuditLog
-from backend.models.enums import AuditCategory, TicketPriority, TicketStatus, TicketTaxonomy
+from backend.models.enums import (
+    ActionDraftStatus,
+    AuditCategory,
+    TicketPriority,
+    TicketStatus,
+    TicketTaxonomy,
+)
 from backend.models.ticket import Ticket
 from backend.models.user import User
 from backend.services.integrations.jira_service import jira_service
 
 logger = logging.getLogger(__name__)
+
+# Grace window before reclaiming an uncommitted CONFIRMING draft whose request process
+# may have crashed mid-Jira call (well past the 20s Jira HTTP timeout).
+OUTBOX_CRASH_RECOVERY_AGE_SECONDS = 45
 
 
 async def drain_jira_outbox(
@@ -33,8 +43,9 @@ async def drain_jira_outbox(
 ) -> Dict[str, Any]:
     """
     Queries tickets with `status == OUTBOX_PENDING` (row-locked via SKIP LOCKED),
-    retries dispatch to Jira Cloud with exponential backoff, and updates ticket
-    + linked ActionDraft state atomically on success.
+    skips drafts still actively in-flight during synchronous `confirm_draft`,
+    retries dispatch to Jira Cloud with exponential backoff, and commits each
+    ticket + linked ActionDraft atomically per item.
     """
     stmt = (
         sa_select(Ticket)
@@ -48,11 +59,38 @@ async def drain_jira_outbox(
     stats: Dict[str, Any] = {
         "processed": len(pending_tickets),
         "succeeded": 0,
+        "skipped_in_flight": 0,
         "failed": 0,
         "errors": [],
     }
 
+    now = datetime.now(timezone.utc)
+
     for ticket in pending_tickets:
+        linked_draft: Optional[ActionDraft] = None
+        if ticket.draft_id:
+            draft_stmt = (
+                sa_select(ActionDraft)
+                .where(ActionDraft.id == ticket.draft_id)
+                .with_for_update(skip_locked=True)
+            )
+            draft_res = await session.execute(draft_stmt)
+            linked_draft = draft_res.scalar_one_or_none()
+            if linked_draft is not None:
+                draft_payload = linked_draft.parsed_payload
+                # Guard against racing a live in-flight confirm_draft() call unless it
+                # exceeded the crash-recovery grace window.
+                if (
+                    not linked_draft.is_committed
+                    and draft_payload.status == ActionDraftStatus.CONFIRMING
+                ):
+                    created_at = ticket.created_at
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    if (now - created_at) < timedelta(seconds=OUTBOX_CRASH_RECOVERY_AGE_SECONDS):
+                        stats["skipped_in_flight"] += 1
+                        continue
+
         requester_name = "Cortex User"
         requester_email = "cortex@enterprise.local"
         user_res = await session.execute(sa_select(User).where(User.id == ticket.user_id))
@@ -65,17 +103,13 @@ async def drain_jira_outbox(
         priority = TicketPriority.MEDIUM
         domain_fields: Optional[Dict[str, Any]] = None
         project_key_override: Optional[str] = None
-        linked_draft: Optional[ActionDraft] = None
 
-        if ticket.draft_id:
-            draft_res = await session.execute(sa_select(ActionDraft).where(ActionDraft.id == ticket.draft_id))
-            linked_draft = draft_res.scalar_one_or_none()
-            if linked_draft:
-                draft_payload = linked_draft.parsed_payload
-                taxonomy_tier = draft_payload.taxonomy_tier
-                priority = draft_payload.priority
-                domain_fields = draft_payload.domain_fields
-                project_key_override = draft_payload.project_key
+        if linked_draft is not None:
+            draft_payload = linked_draft.parsed_payload
+            taxonomy_tier = draft_payload.taxonomy_tier
+            priority = draft_payload.priority
+            domain_fields = draft_payload.domain_fields
+            project_key_override = draft_payload.project_key
 
         jira_res: Optional[Dict[str, Any]] = None
         last_exc: Optional[Exception] = None
@@ -108,8 +142,11 @@ async def drain_jira_outbox(
             ticket.jira_key = jira_key
             session.add(ticket)
 
-            if linked_draft:
+            if linked_draft is not None:
                 dp = linked_draft.parsed_payload
+                # Also complete crash-recovered CONFIRMING drafts so retries return idempotently
+                linked_draft.is_committed = True
+                dp.status = ActionDraftStatus.CONFIRMED
                 dp.jira_key = jira_key
                 dp.jira_url = jira_url
                 linked_draft.set_payload(dp)
@@ -128,17 +165,14 @@ async def drain_jira_outbox(
                 created_at=datetime.now(timezone.utc),
             )
             session.add(audit_log)
+            await session.commit()
             stats["succeeded"] += 1
             logger.info("Outbox worker drained Ticket %s -> Jira %s", ticket.id, jira_key)
         else:
-            # Leave status OUTBOX_PENDING with jira_key=None for the next retry cycle
             stats["failed"] += 1
             err_msg = f"Ticket {ticket.id}: {last_exc or 'Missing Jira key in response'}"
             stats["errors"].append(err_msg)
             logger.warning("Outbox dispatch deferred for Ticket %s: %s", ticket.id, last_exc)
-
-    if stats["succeeded"] > 0:
-        await session.commit()
 
     return stats
 

@@ -11,6 +11,7 @@ from backend.services.retrieval.reranker_service import ConfidenceLevel
 def test_build_dag_trace_structure():
     """Verifies that build_dag_trace outputs all system nodes, correctly flags active branches, and skips others."""
     plan = ExecutionPlan(
+        original_query="show recent git commit history",
         tasks=[
             PlanTask(
                 id=1,
@@ -18,7 +19,7 @@ def test_build_dag_trace_structure():
                 tool_action=ToolAction.GITHUB_COMMIT_HISTORY,
                 query="",
             ),
-        ]
+        ],
     )
     task_outputs = {
         1: {
@@ -72,22 +73,24 @@ def test_build_dag_trace_internal_rag_and_crag():
     from backend.services.retrieval.reranker_service import ScoredChunk
 
     plan = ExecutionPlan(
+        original_query="leave policy",
         tasks=[
             PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query="leave policy"),
-        ]
+        ],
     )
     fake_chunk = ScoredChunk(
         chunk_id="chunk-123",
-        document_id="doc-456",
         score=0.42,
         text="Annual leave is 20 days",
         citation="Leave Policy v1",
         section="Annual Leave",
         department="HR",
         clearance_level="Internal",
+        payload={"document_id": "doc-456"},
     )
     task_outputs = {
         1: SearchResult(
+            query="leave policy",
             chunks=[fake_chunk],
             confidence=ConfidenceLevel.FUZZY,
             top_score=0.42,

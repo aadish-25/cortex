@@ -1,104 +1,123 @@
-import { useEffect, useState } from 'react'
-import { DollarSign, Cpu, Layers, Building2, RefreshCw, AlertCircle, TrendingUp, Info, CreditCard } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  CreditCard,
+  DollarSign,
+  Layers,
+  RefreshCw,
+  TrendingUp,
+  Cpu,
+  Building2,
+  Info,
+  AlertCircle,
+} from 'lucide-react'
 import { api } from '../api/client'
 
-interface BillingProviderRow {
+interface ProviderModelUsage {
   provider: string
   model: string
-  request_count: number
-  prompt_tokens: number
-  completion_tokens: number
   total_tokens: number
   estimated_cost_usd: number
+  request_count: number
 }
 
-interface BillingDeptRow {
+interface DepartmentUsage {
   department: string
-  request_count: number
   total_tokens: number
   estimated_cost_usd: number
+  request_count: number
 }
 
-interface BillingData {
-  lookback_days: number
-  currency: string
-  summary: {
-    total_requests: number
-    total_prompt_tokens: number
-    total_completion_tokens: number
-    total_tokens: number
-    total_estimated_cost_usd: number
-  }
-  by_provider_model: BillingProviderRow[]
-  by_department: BillingDeptRow[]
+interface TokenAnalyticsResponse {
+  period_days: number
+  since: string
+  grand_total_tokens: number
+  grand_total_cost_usd: number
+  by_provider_model: ProviderModelUsage[]
+  by_department?: DepartmentUsage[]
 }
 
-const USD_TO_INR_ESTIMATE = 84.5
-const SESSION_CACHE_KEY = 'cortex_admin_billing_cache_v1'
+const SESSION_CACHE_KEY = 'cortex_admin_billing_cache'
 
-let _billingCache: BillingData | null = null
-let _billingCacheDays: number = 30
-
-function loadSessionBillingCache(days: number): BillingData | null {
+function loadSavedCache(): TokenAnalyticsResponse | null {
   try {
     const raw = sessionStorage.getItem(SESSION_CACHE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    if (parsed && parsed.lookback_days === days) return parsed
+    return raw ? JSON.parse(raw) : null
   } catch {
-    // ignore storage errors
+    return null
   }
-  return null
 }
 
-function saveSessionBillingCache(data: BillingData) {
-  try {
-    sessionStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(data))
-  } catch {
-    // ignore storage errors
+let _billingCache: TokenAnalyticsResponse | null = null
+
+function getValidBillingCache(days?: number): TokenAnalyticsResponse | null {
+  const sessionEntry = loadSavedCache()
+  if (!sessionEntry) {
+    _billingCache = null
+    return null
   }
+  _billingCache = sessionEntry
+  if (days !== undefined && sessionEntry.period_days !== days) return null
+  return _billingCache
 }
+
+function saveCache(data: TokenAnalyticsResponse) {
+  try {
+    _billingCache = data
+    sessionStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(data))
+  } catch {}
+}
+
+const USD_TO_INR_ESTIMATE = 83.5
 
 export function AdminBilling() {
-  const [lookbackDays, setLookbackDays] = useState<number>(_billingCacheDays)
-  const [data, setData] = useState<BillingData | null>(() => {
-    if (_billingCache && _billingCacheDays === lookbackDays) return _billingCache
-    return loadSessionBillingCache(lookbackDays)
-  })
-  const [loading, setLoading] = useState<boolean>(!data)
-  const [error, setError] = useState('')
+  const [lookbackDays, setLookbackDays] = useState<number>(7)
+  const [data, setData] = useState<TokenAnalyticsResponse | null>(() => getValidBillingCache(7))
+  const [loading, setLoading] = useState<boolean>(() => !getValidBillingCache(7))
+  const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
 
-  async function fetchData(days: number) {
-    if (!data || _billingCacheDays !== days) {
-      setLoading(true)
-    }
-    setError('')
+  const fetchData = useCallback(async (days: number) => {
+    const cached = getValidBillingCache(days)
+    if (!cached) setLoading(true)
+    setError(null)
     try {
-      const res = await api<BillingData>(`/api/v1/admin/usage/billing?days=${days}`)
-      _billingCache = res
-      _billingCacheDays = days
-      saveSessionBillingCache(res)
-      setData(res)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load billing and usage telemetry.')
+      const res = await api<TokenAnalyticsResponse>(`/api/v1/admin/analytics/tokens?days=${days}`)
+      if (mountedRef.current) {
+        setData(res)
+        saveCache(res)
+      }
+    } catch (err: any) {
+      if (mountedRef.current) {
+        setError(err?.message || 'Failed to fetch billing & token usage data.')
+      }
     } finally {
-      setLoading(false)
+      if (mountedRef.current) {
+        setLoading(false)
+      }
     }
-  }
+  }, [])
 
   useEffect(() => {
-    const cached = _billingCache && _billingCacheDays === lookbackDays ? _billingCache : loadSessionBillingCache(lookbackDays)
+    mountedRef.current = true
+    const cached = getValidBillingCache(lookbackDays)
     if (cached) {
       setData(cached)
       setLoading(false)
     }
     void fetchData(lookbackDays)
-  }, [lookbackDays])
+    return () => {
+      mountedRef.current = false
+    }
+  }, [fetchData, lookbackDays])
 
-  const totalCostUsd = data?.summary.total_estimated_cost_usd ?? 0
+  const totalTokens = data?.grand_total_tokens || 0
+  const totalCostUsd = data?.grand_total_cost_usd || 0
   const totalCostInr = totalCostUsd * USD_TO_INR_ESTIMATE
-  const totalTokens = data?.summary.total_tokens ?? 0
-  const totalRequests = data?.summary.total_requests ?? 0
+  const totalRequests = useMemo(() => {
+    if (!data?.by_provider_model) return 0
+    return data.by_provider_model.reduce((acc, row) => acc + row.request_count, 0)
+  }, [data])
+
   const avgCostPer1k = totalTokens > 0 ? (totalCostUsd / totalTokens) * 1000 : 0
 
   return (
@@ -162,11 +181,10 @@ export function AdminBilling() {
 
       {/* KPI Cards Row */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16, marginBottom: 24 }}>
-        {/* Total Cost Card */}
         <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Estimated Cost</span>
-            <span style={{ padding: 6, background: 'rgba(16, 185, 129, 0.12)', color: 'var(--success)', borderRadius: 8 }}><DollarSign size={16} /></span>
+            <span style={{ padding: 6, background: 'var(--success-soft)', color: 'var(--success)', borderRadius: 8 }}><DollarSign size={16} /></span>
           </div>
           <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
             ${totalCostUsd.toFixed(4)}
@@ -176,7 +194,6 @@ export function AdminBilling() {
           </div>
         </div>
 
-        {/* Total Tokens Card */}
         <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Token Volume</span>
@@ -190,11 +207,10 @@ export function AdminBilling() {
           </div>
         </div>
 
-        {/* Requests Card */}
         <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>LLM Invocations</span>
-            <span style={{ padding: 6, background: 'rgba(139, 92, 246, 0.12)', color: '#8b5cf6', borderRadius: 8 }}><Cpu size={16} /></span>
+            <span style={{ padding: 6, background: 'var(--primary-soft)', color: 'var(--primary)', borderRadius: 8 }}><Cpu size={16} /></span>
           </div>
           <div style={{ fontSize: 28, fontWeight: 700, color: 'var(--text-strong)' }}>
             {totalRequests.toLocaleString()}
@@ -204,7 +220,6 @@ export function AdminBilling() {
           </div>
         </div>
 
-        {/* Unit Cost Efficiency */}
         <div className="admin-stat-card" style={{ padding: 20, borderRadius: 12, border: '1px solid var(--border)', background: 'var(--surface)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Cost / 1k Tokens</span>
@@ -264,8 +279,8 @@ export function AdminBilling() {
                             borderRadius: 6,
                             fontSize: 12,
                             fontWeight: 600,
-                            background: isGroq ? 'rgba(234, 88, 12, 0.12)' : isOpenRouter ? 'rgba(99, 102, 241, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-                            color: isGroq ? '#ea580c' : isOpenRouter ? '#6366f1' : 'var(--success)',
+                            background: isGroq ? 'var(--warning-soft)' : isOpenRouter ? 'var(--primary-soft)' : 'var(--success-soft)',
+                            color: isGroq ? 'var(--warning)' : isOpenRouter ? 'var(--primary)' : 'var(--success)',
                           }}
                         >
                           {row.provider}

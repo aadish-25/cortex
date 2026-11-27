@@ -28,7 +28,18 @@ function loadSavedCache(): {
 }
 
 // True stale-while-revalidate cache backed by sessionStorage: renders instantly on every revisit / refresh.
-const _cache = loadSavedCache()
+let _cache: ReturnType<typeof loadSavedCache> = loadSavedCache()
+
+function getValidCache() {
+  try {
+    if (!sessionStorage.getItem(SESSION_CACHE_KEY)) {
+      _cache = {}
+    }
+  } catch {
+    _cache = {}
+  }
+  return _cache
+}
 
 function saveCache() {
   try { sessionStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(_cache)) } catch {}
@@ -66,13 +77,14 @@ function buildWeeklyChartData(dailyCounts: Array<{ day: string; query_count: num
 }
 
 export function AdminOverview() {
-  const [health, setHealth] = useState<AdminHealth | null>(_cache.health ?? null)
-  const [quality, setQuality] = useState<Quality | null>(_cache.quality ?? null)
-  const [queries, setQueries] = useState<QueryStats | null>(_cache.queries ?? null)
-  const [feedback, setFeedback] = useState<Feedback | null>(_cache.feedback ?? null)
-  const [tokens, setTokens] = useState<Tokens | null>(_cache.tokens ?? null)
+  const initialCache = getValidCache()
+  const [health, setHealth] = useState<AdminHealth | null>(initialCache.health ?? null)
+  const [quality, setQuality] = useState<Quality | null>(initialCache.quality ?? null)
+  const [queries, setQueries] = useState<QueryStats | null>(initialCache.queries ?? null)
+  const [feedback, setFeedback] = useState<Feedback | null>(initialCache.feedback ?? null)
+  const [tokens, setTokens] = useState<Tokens | null>(initialCache.tokens ?? null)
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(!_cache.loaded)
+  const [loading, setLoading] = useState(!initialCache.loaded)
   const mountedRef = useRef(true)
 
   const refreshAll = useCallback(async () => {

@@ -182,7 +182,7 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
               onClick={() => onInspectDag?.(active.dagTrace!)}
               title="Inspect Execution DAG"
               aria-label="Inspect Execution DAG"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--primary-color, #4f46e5)', fontWeight: 600 }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--primary)', fontWeight: 600 }}
             >
               <GitBranch size={13} />
               <span style={{ fontSize: 11 }}>DAG</span>
@@ -302,8 +302,10 @@ function ActionDraftCard({ draft }: { draft: any }) {
   const { user } = useAuth()
   const [currentDraft, setCurrentDraft] = useState(draft)
   const [status, setStatus] = useState<string>(draft.status || 'PENDING')
-  const [confirmedData, setConfirmedData] = useState<{ ticket_id?: string; jira_key?: string; jira_url?: string } | null>(
-    draft.jira_key ? { jira_key: draft.jira_key, jira_url: draft.jira_url } : null
+  const [confirmedData, setConfirmedData] = useState<{ ticket_id?: string; status?: string; jira_key?: string | null; jira_url?: string | null } | null>(
+    draft.jira_key || draft.status === 'CONFIRMED'
+      ? { jira_key: draft.jira_key || null, jira_url: draft.jira_url || null, status: draft.status }
+      : null
   )
 
   // Countdown timer hook (15-min TTL)
@@ -381,8 +383,9 @@ function ActionDraftCard({ draft }: { draft: any }) {
       setStatus('CONFIRMED')
       setConfirmedData({
         ticket_id: result.ticket_id,
-        jira_key: result.jira_key || result.ticket_id?.slice(0, 8),
-        jira_url: result.jira_url,
+        status: result.status,
+        jira_key: result.jira_key || null,
+        jira_url: result.jira_url || null,
       })
       setIsReviewOpen(false)
     } catch (err) {
@@ -406,7 +409,8 @@ function ActionDraftCard({ draft }: { draft: any }) {
     }
   }
 
-  const assignedKey = confirmedData?.jira_key || currentDraft.jira_key || `Jira-${currentDraft.project_key || 'ENG'}-17`
+  const assignedKey = confirmedData?.jira_key || currentDraft.jira_key || null
+  const isOutboxQueued = confirmedData?.status === 'OUTBOX_PENDING' || (isConfirmed && !assignedKey)
 
   return (
     <div className="action-draft-card">
@@ -449,11 +453,17 @@ function ActionDraftCard({ draft }: { draft: any }) {
       {isConfirmed ? (
         <div className="ticket-confirmed-box">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <CheckCircle2 size={22} color="var(--success)" style={{ flexShrink: 0 }} />
+            <CheckCircle2 size={22} color={isOutboxQueued ? 'var(--warning)' : 'var(--success)'} style={{ flexShrink: 0 }} />
             <div>
-              <strong style={{ fontSize: 13, color: 'var(--text)' }}>Ticket Created Successfully</strong>
-              <div style={{ fontSize: 12, color: 'var(--text-soft)', marginTop: 2 }}>
-                Your ticket has been successfully raised. Please note that your ticket ID is <strong className="jira-key-badge">{assignedKey}</strong>.
+              <strong style={{ fontSize: 13, color: 'var(--text)' }}>
+                {assignedKey ? 'Ticket Created Successfully' : 'Ticket Queued in Outbox'}
+              </strong>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                {assignedKey ? (
+                  <>Your ticket has been successfully raised. Please note that your ticket ID is <strong className="jira-key-badge">{assignedKey}</strong>.</>
+                ) : (
+                  <>Your ticket request has been persisted and queued for automatic Jira Cloud dispatch.</>
+                )}
               </div>
             </div>
           </div>
@@ -576,11 +586,11 @@ function ActionDraftCard({ draft }: { draft: any }) {
 
       {/* 2. View Confirmed Ticket Modal */}
       {isViewOpen && (
-        <Modal title={`Ticket Details — ${assignedKey}`} onClose={() => setIsViewOpen(false)} wide>
+        <Modal title={`Ticket Details — ${assignedKey || 'Queued (Outbox Pending)'}`} onClose={() => setIsViewOpen(false)} wide>
           <div className="stack-form">
             <div style={{ padding: '12px 14px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, fontSize: 11 }}>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TICKET ID</small><strong className="jira-key-badge">{assignedKey}</strong></div>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>STATUS</small><strong style={{ color: 'var(--success)' }}>CREATED (Active)</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TICKET ID</small><strong className="jira-key-badge">{assignedKey || 'Pending Jira'}</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>STATUS</small><strong style={{ color: assignedKey ? 'var(--success)' : 'var(--warning)' }}>{assignedKey ? 'CREATED (Active)' : 'OUTBOX_PENDING'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>PRIORITY</small><strong>{editPriority || currentDraft.priority || 'MEDIUM'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>DEPARTMENT</small><strong>{currentDraft.department || 'Engineering'}</strong></div>
             </div>
