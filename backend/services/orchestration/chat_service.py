@@ -853,11 +853,15 @@ class ChatService:
 
         # 10. Post-synthesis Citation Entailment Verification
         verification_summary = None
-        if orch_res.evidence_chunks and full_assistant_text:
+        if full_assistant_text and (orch_res.evidence_chunks or orch_res.citation_map):
             valid_anchors = {
                 int(item["anchor"])
-                for item in orch_res.evidence_chunks
+                for item in (orch_res.evidence_chunks or [])
                 if item.get("anchor") is not None
+            } | {
+                int(k)
+                for k in (orch_res.citation_map or {}).keys()
+                if str(k).isdigit()
             }
             full_assistant_text = sanitize_out_of_range_citations(full_assistant_text, valid_anchors)
             verification = verify_citations(full_assistant_text, orch_res.evidence_chunks)

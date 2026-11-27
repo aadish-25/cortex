@@ -118,51 +118,50 @@ class ActionEngine:
         Evaluates operational feasibility and creates a 15-minute expiring ActionDraft.
         Enforces strict taxonomy validation and auto-populates domain context.
         """
-        feasibility = await action_guard.evaluate_feasibility(
+        guard_result = await action_guard.evaluate(
             query=request.query,
-            user_department=request.department or user.department,
-            context=request.context,
+            department_hint=request.department or user.department,
+            taxonomy_hint=request.taxonomy_tier,
         )
 
-        if not feasibility.is_feasible:
+        if not guard_result.is_feasible:
             logger.info(
                 "Action request rejected by anti-frivolous filter for user %s: %s",
                 user.email,
-                feasibility.rejection_reason,
+                guard_result.refusal_reason,
             )
             raise ActionInfeasibleError(
-                feasibility.rejection_reason or "Request lacks clear operational merit for ticketing."
+                guard_result.refusal_reason or "Request lacks clear operational merit for ticketing."
             )
 
-        target_dept = (
-            request.department
-            or feasibility.suggested_department
-            or user.department
-            or "Engineering"
-        )
+        target_dept = guard_result.department or request.department or user.department or "Engineering"
         target_project = jira_service.resolve_project_key(target_dept)
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES)
 
-        title = request.title or feasibility.suggested_title or request.query[:80].strip()
-        description = request.description or request.query
+        merged_domain = dict(guard_result.domain_fields or {})
+        if request.domain_fields:
+            merged_domain.update(request.domain_fields)
+
+        final_priority = request.priority or guard_result.priority or TicketPriority.MEDIUM
+        final_taxonomy = request.taxonomy_tier or guard_result.taxonomy_tier or TicketTaxonomy.SERVICE_REQUEST
 
         payload = ActionDraftPayload(
             department=target_dept,
             project_key=target_project,
-            taxonomy_tier=request.taxonomy_tier or feasibility.suggested_taxonomy,
-            title=title,
-            description=description,
-            priority=request.priority or feasibility.suggested_priority,
-            domain_fields=request.domain_fields or {},
+            taxonomy_tier=final_taxonomy,
+            title=guard_result.title or request.query[:80].strip(),
+            description=guard_result.description or request.query,
+            priority=final_priority,
+            domain_fields=merged_domain,
             status=ActionDraftStatus.PENDING,
-            feasibility_reason=feasibility.rejection_reason,
+            feasibility_reason=guard_result.refusal_reason,
         )
 
         draft = ActionDraft(
             user_id=user.id,
-            action_type=request.action_type,
+            action_type="RAISE_TICKET",
             payload=payload.model_dump_json(),
             expires_at=expires_at,
             is_committed=False,
@@ -193,8 +192,8 @@ class ActionEngine:
             "Created ActionDraft %s for user %s (dept=%s, project=%s)",
             draft.id,
             user.email,
-            target_project,
             target_dept,
+            target_project,
         )
 
         return self._to_response(draft)

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import itertools
 import logging
 from typing import Any, Dict, List, Optional
 import httpx
@@ -10,6 +11,8 @@ from backend.core.rate_limiter import rate_limiter
 from backend.models.enums import TicketPriority, TicketTaxonomy
 
 logger = logging.getLogger(__name__)
+
+_MOCK_ISSUE_SEQ = itertools.count(901)
 
 # Default department to Jira Project Key routing
 DEPARTMENT_PROJECT_MAP: Dict[str, str] = {
@@ -290,18 +293,19 @@ class JiraService:
         Creates an issue in the appropriate Jira department queue using ADF formatting.
         Returns dict containing: 'key', 'id', 'url', 'project_key', 'issue_type'.
         """
-        # In mock / test environment when credentials are dummy, return simulated response
+        project_key = project_key_override or self.resolve_project_key(department)
+
+        # In mock / test environment when credentials are dummy, return unique simulated response
         if is_test_environment() and (not self.is_configured or self.token == "mock_token"):
-            mock_key = f"{project_key_override or 'MOCK'}-999"
+            seq = next(_MOCK_ISSUE_SEQ)
+            mock_key = f"{project_key}-{seq}"
             return {
                 "key": mock_key,
-                "id": "99999",
+                "id": str(90000 + seq),
                 "url": f"https://mock-jira.atlassian.net/browse/{mock_key}",
-                "project_key": project_key_override or "MOCK",
+                "project_key": project_key,
                 "issue_type": "Task",
             }
-
-        project_key = project_key_override or self.resolve_project_key(department)
         available_types = await self.get_project_issue_types(project_key)
         issue_type_name = self.resolve_issue_type(taxonomy_tier, available_types)
 

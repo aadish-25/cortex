@@ -70,12 +70,13 @@ class TestDagRealTelemetry:
         assert details["memory_context"]["latency_ms"] == 9.12
         assert details["planner"]["latency_ms"] == 73.84
         assert details["synthesis"]["latency_ms"] == 412.55
-        assert details["internal_rag"]["latency_ms"] == 91.23
+        # internal_rag excludes reranker (14.37) and crag_recovery (61.42) so total isn't double-counted
+        assert details["internal_rag"]["latency_ms"] == 15.44
         assert details["reranker"]["latency_ms"] == 14.37
         assert details["crag_recovery"]["latency_ms"] == 61.42
 
-        expected_total = round(0.45 + 9.12 + 73.84 + 412.55 + 91.23 + 14.37 + 61.42, 2)
-        assert round(trace["total_latency_ms"], 1) == round(expected_total, 1)
+        expected_total = round(0.45 + 9.12 + 73.84 + 412.55 + 15.44 + 14.37 + 61.42, 2)
+        assert round(trace["total_latency_ms"], 2) == expected_total
 
     def test_omitted_stage_latencies_default_to_zero_not_magic_constants(self):
         """When stage_latencies is omitted, nodes use 0.0 (not hardcoded 2.0/15.0/48.0/185.0)."""
