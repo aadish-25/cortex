@@ -23,6 +23,10 @@ from backend.services.memory.memory_manager import memory_manager
 from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.memory_service import estimate_token_count, memory_service
+from backend.services.orchestration.web_search_service import (
+    PROMPT_DELIMITER_TAG_PATTERN,
+    escape_external_untrusted_content,
+)
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 logger = logging.getLogger(__name__)
@@ -149,7 +153,7 @@ def build_sandboxed_prompt(
     # Optional Archival Memory context injection
     memory_context = ""
     if archival_memories:
-        memory_lines = "\n".join(f"- {m}" for m in archival_memories)
+        memory_lines = "\n".join(f"- {escape_external_untrusted_content(m)}" for m in archival_memories)
         memory_context = f"\n<user_preferences_and_context>\n{memory_lines}\n</user_preferences_and_context>\n"
 
     # Full conversation history — keep Executive Summary (if compacted) strictly separate from
@@ -161,7 +165,7 @@ def build_sandboxed_prompt(
         if system_summaries:
             summary_context = (
                 "\n<conversation_summary>\n"
-                + system_summaries[-1].content.strip()
+                + escape_external_untrusted_content(system_summaries[-1].content.strip(), strip_web_tags=False)
                 + "\n</conversation_summary>\n"
             )
         non_system = [m for m in conversation_history if m.role in (ChatRole.USER, ChatRole.ASSISTANT)]
@@ -169,22 +173,29 @@ def build_sandboxed_prompt(
             turns = []
             for m in non_system:
                 role_label = "User" if m.role == ChatRole.USER else "Assistant"
-                turns.append(f"{role_label}: {m.content}")
+                turns.append(f"{role_label}: {escape_external_untrusted_content(m.content, strip_web_tags=False)}")
             history_context = (
                 "\n<conversation_history>\n"
                 + "\n".join(turns)
                 + "\n</conversation_history>\n"
             )
 
-    # Sandboxed evidence container
+    # Preserve valid <external_web_sources> / <untrusted_web_source> wrappers emitted by synthesis_join_node
+    # while neutralising breakout delimiter tags and indirect injections.
+    safe_evidence = escape_external_untrusted_content(raw_evidence.strip(), strip_web_tags=False)
+    safe_user_message = PROMPT_DELIMITER_TAG_PATTERN.sub("[ESCAPED_DELIMITER]", user_message.strip())
+
+    # Sandboxed evidence and query containers
     user_prompt = (
         f"{memory_context}"
         f"{summary_context}"
         f"{history_context}"
         f"<retrieved_context>\n"
-        f"{raw_evidence.strip()}\n"
+        f"{safe_evidence}\n"
         f"</retrieved_context>\n\n"
-        f"User Query: {user_message}"
+        f"<user_query>\n"
+        f"{safe_user_message}\n"
+        f"</user_query>"
     )
 
     return system_prompt, user_prompt
