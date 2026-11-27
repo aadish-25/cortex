@@ -1,15 +1,32 @@
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.core.config import settings
 from backend.core.logging_config import is_test_environment
 from backend.core.rate_limiter import get_degradation_message, rate_limiter
+from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
 
 logger = logging.getLogger(__name__)
 
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+
+DRIVE_AUTHORIZED_DEPARTMENTS = {
+    "engineering",
+    "eng",
+    "it",
+    "information technology",
+    "hr",
+    "human resources",
+    "people",
+    "people ops",
+    "finance",
+    "accounts",
+    "legal",
+    "operations",
+    "security",
+}
 
 # Phrases indicating the user wants to list/browse files in Drive rather than match a literal filename
 _DRIVE_LIST_ALL_PATTERN = re.compile(
@@ -53,6 +70,34 @@ class GoogleDriveService:
     @property
     def is_configured(self) -> bool:
         return bool(self.api_key or self.oauth_token)
+
+    def authorize_access(self, user: Any, folder_id: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        Enforces RBAC on the Google Drive connector:
+          - Fail-closed if user is None or inactive
+          - Admin users have full Shared Drive access
+          - Public clearance users cannot access internal Shared Drive documents
+          - Non-admin users must hold >= Internal clearance within an authorized corporate department
+        """
+        if user is None or getattr(user, "is_active", True) is False:
+            return False, "Access denied: Active authenticated session required for Shared Drive access."
+
+        user_role = getattr(user, "role", None)
+        if user_role == Role.ADMIN:
+            return True, "Authorized (Admin)"
+
+        user_clearance = getattr(user, "clearance_level", ClearanceLevel.PUBLIC)
+        if CLEARANCE_RANK.get(user_clearance, 0) < CLEARANCE_RANK[ClearanceLevel.INTERNAL]:
+            return False, "Access denied: Internal clearance or higher is required to search corporate Google Drive."
+
+        dept_norm = (getattr(user, "department", "") or "").strip().lower()
+        if dept_norm in DRIVE_AUTHORIZED_DEPARTMENTS:
+            return True, "Authorized"
+
+        return (
+            False,
+            f"Access denied: Department '{getattr(user, 'department', 'Unknown')}' is not authorized to access shared Drive folders.",
+        )
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {

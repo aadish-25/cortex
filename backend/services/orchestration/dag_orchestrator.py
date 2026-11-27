@@ -13,7 +13,11 @@ from backend.models.chat import ChatMessage, ExecutionPlan, PlanTask, PlanTaskTy
 from backend.models.user import User
 from backend.services.orchestration.query_planner import plan_and_decompose_query
 from backend.services.orchestration.sql_lookup_service import execute_sql_lookup
-from backend.services.orchestration.web_search_service import WebSearchResult, execute_web_search
+from backend.services.orchestration.web_search_service import (
+    WebSearchResult,
+    escape_external_untrusted_content,
+    execute_web_search,
+)
 from backend.services.retrieval.crag_service import execute_crag_recovery
 from backend.services.retrieval.reranker_service import ConfidenceLevel, ScoredChunk
 from backend.services.retrieval.retrieval_service import SearchResult, internal_knowledge_search
@@ -318,6 +322,13 @@ async def execute_task(
     # FALLBACK (only when tool_action is None, e.g. offline/unit test): keyword heuristic.
     elif task.type == PlanTaskType.GITHUB_SEARCH:
         from backend.services.integrations.github_service import github_service
+        allowed, auth_reason = github_service.authorize_access(user)
+        if not allowed:
+            logger.warning("GitHub connector RBAC denied for user=%s: %s", getattr(user, "username", "?"), auth_reason)
+            return {
+                "status": "ACCESS_DENIED",
+                "message": auth_reason,
+            }, []
         action = task.tool_action
         if action is None:
             q_lower = task.query.lower()
@@ -424,6 +435,13 @@ async def execute_task(
     # FALLBACK (only when tool_action is None, e.g. offline/unit test): regex/keyword heuristic.
     elif task.type == PlanTaskType.DRIVE_SEARCH:
         from backend.services.integrations.google_drive_service import google_drive_service
+        allowed, auth_reason = google_drive_service.authorize_access(user)
+        if not allowed:
+            logger.warning("Drive connector RBAC denied for user=%s: %s", getattr(user, "username", "?"), auth_reason)
+            return {
+                "status": "ACCESS_DENIED",
+                "message": auth_reason,
+            }, []
         q_raw = (task.query or "").strip()
         action = task.tool_action
 
@@ -585,20 +603,30 @@ def synthesis_join_node(
                 response_sections.append(f"> {output.get('message')}")
             elif output.get("status") == "ADMIN_TOOL_RESULT":
                 response_sections.append(output.get("message", "Administrative operation completed."))
+            elif output.get("status") == "ACCESS_DENIED":
+                response_sections.append(f"**Access Notice:** {output.get('message', 'Access denied.')}")
             elif output.get("items"):  # GitHub code search
-                items = [f"- [`{item['name']}`]({item['html_url']}): {item.get('path')}" for item in output["items"]]
+                items = [
+                    f"- [`{escape_external_untrusted_content(item['name'])}`]({item['html_url']}): {escape_external_untrusted_content(item.get('path') or '')}"
+                    for item in output["items"]
+                ]
                 response_sections.append(f"### GitHub Code Search ({output.get('query')})\n" + "\n".join(items))
             elif "items" in output and output.get("status") == "SUCCESS":
                 response_sections.append(f"### GitHub Code Search ({output.get('query')})\nNo matching code files were found in the repository.")
             elif output.get("pull_requests"):  # GitHub PRs
-                prs = [f"- [PR #{pr['number']}: {pr['title']}]({pr['html_url']}) ({pr['state']}, by @{pr['author']})" for pr in output["pull_requests"]]
+                prs = [
+                    f"- [PR #{pr['number']}: {escape_external_untrusted_content(pr['title'])}]({pr['html_url']}) ({pr['state']}, by @{pr['author']})"
+                    for pr in output["pull_requests"]
+                ]
                 response_sections.append("### GitHub Pull Requests\n" + "\n".join(prs))
             elif output.get("issues"):  # GitHub Issues
                 issue_lines = []
                 for iss in output["issues"]:
-                    line = f"- [Issue #{iss['number']}: {iss['title']}]({iss['html_url']}) ({iss['state']}, by @{iss['author']})"
+                    safe_title = escape_external_untrusted_content(iss.get("title") or "")
+                    line = f"- [Issue #{iss['number']}: {safe_title}]({iss['html_url']}) ({iss['state']}, by @{iss['author']})"
                     if iss.get("body"):
-                        line += f"\n  Description: {iss['body']}"
+                        safe_body = escape_external_untrusted_content(str(iss["body"]))
+                        line += f"\n  Description: {safe_body}"
                     issue_lines.append(line)
                 section = "### GitHub Issues\n" + "\n".join(issue_lines)
                 if output.get("repo_files"):
@@ -607,36 +635,49 @@ def synthesis_join_node(
             elif "issues" in output and output.get("status") == "SUCCESS":
                 response_sections.append("### GitHub Issues\nThere are currently no open issues in the connected repository.")
             elif output.get("commits"):
-                commits = [f"- [`{c['sha']}`](https://github.com/{output.get('repository')}/commit/{c.get('sha')}) {c.get('message')} (by {c.get('author')}, {c.get('date')})" for c in output["commits"]]
+                commits = [
+                    f"- [`{c['sha']}`](https://github.com/{output.get('repository')}/commit/{c.get('sha')}) {escape_external_untrusted_content(c.get('message') or '')} (by {c.get('author')}, {c.get('date')})"
+                    for c in output["commits"]
+                ]
                 response_sections.append(f"### GitHub Commit History ({output.get('repository')})\n" + "\n".join(commits))
             elif output.get("comments"):
-                cmts = [f"- @{c.get('author')}: {c.get('body')}" for c in output["comments"]]
+                cmts = [
+                    f"- @{c.get('author')}: {escape_external_untrusted_content(c.get('body') or '')}"
+                    for c in output["comments"]
+                ]
                 response_sections.append(f"### GitHub Issue #{output.get('issue_number')} Comments\n" + "\n".join(cmts))
             elif output.get("diff"):
-                response_sections.append(f"### GitHub Pull Request #{output.get('pr_number')} Code Diff\n```diff\n{output['diff'][:2500]}\n```")
+                safe_diff = escape_external_untrusted_content(str(output["diff"])[:2500])
+                response_sections.append(f"### GitHub Pull Request #{output.get('pr_number')} Code Diff\n```diff\n{safe_diff}\n```")
             elif output.get("workflows"):
                 wfs = [f"- **{w.get('name')}**: Status `{w.get('status')}`, Conclusion `{w.get('conclusion')}` (Updated: {w.get('updated_at')})" for w in output["workflows"]]
                 response_sections.append(f"### GitHub Actions CI/CD Workflows ({output.get('repository')})\n" + "\n".join(wfs))
             elif output.get("files"):  # Google Drive search (with optional opened content)
-                files = [f"- [{f['name']}]({f.get('webViewLink', '#')}) (Type: {f.get('mimeType', 'unknown')})" for f in output["files"]]
+                files = [
+                    f"- [{escape_external_untrusted_content(f['name'])}]({f.get('webViewLink', '#')}) (Type: {f.get('mimeType', 'unknown')})"
+                    for f in output["files"]
+                ]
                 section = f"### Google Drive Search ({output.get('query')})\n" + "\n".join(files)
                 opened = output.get("opened_file")
                 if isinstance(opened, dict):
                     if opened.get("content"):
-                        section += f"\n\n### Extracted Document Content: {opened.get('name') or opened.get('id')}\n{opened['content'][:6000]}"
+                        safe_doc_content = escape_external_untrusted_content(str(opened["content"])[:6000])
+                        safe_doc_name = escape_external_untrusted_content(str(opened.get("name") or opened.get("id") or ""))
+                        section += f"\n\n### Extracted Document Content: {safe_doc_name}\n{safe_doc_content}"
                     elif opened.get("message"):
-                        section += f"\n\n### File Access Notice\n{opened['message']}"
+                        section += f"\n\n### File Access Notice\n{escape_external_untrusted_content(str(opened['message']))}"
                 response_sections.append(section)
             elif "files" in output and output.get("status") == "SUCCESS":  # Google Drive search returned 0 files
                 avail = output.get("available_files") or []
-                avail_note = ("\nAvailable files in Drive:\n" + "\n".join(f"- {n}" for n in avail)) if avail else ""
+                avail_note = ("\nAvailable files in Drive:\n" + "\n".join(f"- {escape_external_untrusted_content(str(n))}" for n in avail)) if avail else ""
                 response_sections.append(
                     f"### Google Drive Search ({output.get('query')})\n"
                     f"No file named '{output.get('query')}' was found in the connected Google Drive folder.{avail_note}"
                 )
             elif output.get("content"):  # File content read
                 file_label = output.get("path") or output.get("name") or output.get("id") or "File"
-                response_sections.append(f"### Document Content: {file_label}\n```\n{output['content'][:6000]}\n```")
+                safe_content = escape_external_untrusted_content(str(output["content"])[:6000])
+                response_sections.append(f"### Document Content: {file_label}\n```\n{safe_content}\n```")
             elif output.get("status") in ("ERROR", "RATE_LIMITED"):
                 response_sections.append(f"### Tool Execution Notice\n{output.get('message', 'Service notice occurred.')}")
             else:
