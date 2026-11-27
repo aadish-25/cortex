@@ -54,8 +54,9 @@ async def reformulate_query_llm_first(query: str) -> str:
     """
     if llm_service.is_configured():
         try:
+            safe_query = re.sub(r"</?user_query\b[^>]*>", "", query, flags=re.IGNORECASE).strip()
             rewritten = await llm_service.generate_structured(
-                prompt=f"Original user query: {query}",
+                prompt=f"<user_query>\n{safe_query}\n</user_query>",
                 response_model=CRAGQueryRewrite,
                 system_prompt=(
                     "Rewrite this query into a concise, spell-corrected English search phrase "

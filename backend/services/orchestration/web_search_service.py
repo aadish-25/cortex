@@ -37,6 +37,32 @@ PROMPT_INJECTION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# XML prompt container delimiter breakout pattern
+PROMPT_DELIMITER_TAG_PATTERN = re.compile(
+    r"</?(?:system|retrieved_context|user_preferences_and_context|conversation_history|conversation_summary|user_query)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+def escape_external_untrusted_content(text: str, strip_web_tags: bool = True) -> str:
+    """
+    Sanitizes untrusted external payloads (GitHub issue bodies/comments/diffs, Drive text,
+    stored memories) against indirect prompt injection and prompt container delimiter breakouts.
+    """
+    if not text:
+        return ""
+    cleaned = PROMPT_INJECTION_PATTERN.sub("[REDACTED_UNTRUSTED_INJECTION]", text)
+    cleaned = PROMPT_DELIMITER_TAG_PATTERN.sub("[ESCAPED_DELIMITER]", cleaned)
+    if strip_web_tags:
+        cleaned = re.sub(
+            r"</?(?:external_web_sources|untrusted_web_source)\b[^>]*>",
+            "[ESCAPED_DELIMITER]",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    cleaned = re.sub(r"(?im)^\s*(?:###\s*system|\[system\])\s*:?", "[ESCAPED_SYSTEM_HEADER]:", cleaned)
+    return cleaned
+
 
 @dataclass
 class WebSearchResult:
