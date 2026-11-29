@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +23,59 @@ from backend.services.vector.vector_service import (
 FALLBACK_STRING = (
     "I couldn't find verified information in the documents you have access to."
 )
+
+_STAMPED_DOC_HEADER_RE = re.compile(
+    r"^\[Document:\s*(.+?)\s*\|\s*Version:\s*\d+\s*\|\s*Department:\s*(.+?)\s*\|"
+)
+
+
+def _extract_hit_version_info(hit: Any) -> Tuple[str, str, int]:
+    """Extracts (document_id, logical_doc_key, version) from a Qdrant ScoredPoint payload."""
+    payload = getattr(hit, "payload", None) or {}
+    doc_id = str(payload.get("document_id") or payload.get("doc_id") or "").strip()
+    try:
+        version = int(payload.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+
+    logical_key = ""
+    stamped = str(payload.get("stamped_content") or "")
+    header_match = _STAMPED_DOC_HEADER_RE.match(stamped)
+    if header_match:
+        title_part = header_match.group(1).strip().lower()
+        dept_part = header_match.group(2).strip().lower()
+        logical_key = f"{dept_part}::{title_part}"
+
+    return doc_id, logical_key, version
+
+
+def deduplicate_hits_by_highest_version(
+    dense_hits: List[Any],
+    sparse_hits: List[Any],
+) -> Tuple[List[Any], List[Any]]:
+    """
+    Filters out superseded document-version hits across both modalities so a lag or
+    non-atomic failure in Qdrant deletion never leaks stale chunks alongside newer ones.
+    """
+    max_by_doc_id: Dict[str, int] = {}
+    max_by_logical: Dict[str, int] = {}
+
+    for hit in (*dense_hits, *sparse_hits):
+        doc_id, logical_key, version = _extract_hit_version_info(hit)
+        if doc_id and version > max_by_doc_id.get(doc_id, 0):
+            max_by_doc_id[doc_id] = version
+        if logical_key and version > max_by_logical.get(logical_key, 0):
+            max_by_logical[logical_key] = version
+
+    def _keep(hit: Any) -> bool:
+        doc_id, logical_key, version = _extract_hit_version_info(hit)
+        if doc_id and version < max_by_doc_id.get(doc_id, version):
+            return False
+        if logical_key and version < max_by_logical.get(logical_key, version):
+            return False
+        return True
+
+    return [h for h in dense_hits if _keep(h)], [h for h in sparse_hits if _keep(h)]
 
 
 @dataclass
@@ -141,8 +195,10 @@ def reciprocal_rank_fusion(
     Fuses dense and sparse result lists using Weighted Reciprocal Rank Fusion (RRF).
     Formula: score(d) = alpha * (1 / (k + rank_dense(d) + 1))
                       + (1 - alpha) * (1 / (k + rank_sparse(d) + 1)).
-    Deduplicates chunks and returns top_k candidate payloads.
+    Deduplicates superseded document versions (keeping highest version) before ranking.
     """
+    dense_hits, sparse_hits = deduplicate_hits_by_highest_version(dense_hits, sparse_hits)
+
     weight = settings.RETRIEVAL_ALPHA if alpha is None else max(0.0, min(1.0, float(alpha)))
     dense_weight = weight
     sparse_weight = 1.0 - weight

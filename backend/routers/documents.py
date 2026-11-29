@@ -136,12 +136,24 @@ async def upload_document(
             is_live=False,
         )
 
-        # 5. Atomic switchover: Flip new version to is_live=True and purge older version chunks
+        # 5. Ordered switchover: Flip new version to is_live=True and purge older version chunks
+        superseded_ids: Optional[List[uuid.UUID]] = None
+        if is_new_version:
+            from sqlmodel import select as sa_select
+            from backend.models.document import Document as DocModel
+            older_res = await session.execute(
+                sa_select(DocModel.id)
+                .where(DocModel.filename == new_doc.filename, DocModel.department == new_doc.department)
+                .where(DocModel.id != new_doc.id)
+            )
+            superseded_ids = list(older_res.scalars().all()) or None
+
         await asyncio.to_thread(
             activate_document_version,
             client=qdrant_client,
             document_id=new_doc.id,
             active_version=new_doc.version,
+            superseded_ids=superseded_ids,
         )
 
         # 6. Finalize in SQL database: Mark active and commit
