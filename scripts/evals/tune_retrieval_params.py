@@ -1,37 +1,40 @@
 """
 tune_retrieval_params.py — Live Qdrant Bayesian Retrieval Hyperparameter Calibration.
 
-Uses Optuna TPE (Tree-structured Parzen Estimator) to optimize real Qdrant retrieval +
-weighted RRF fusion + Cross-Encoder reranking over the seeded enterprise document corpus:
-  1. alpha in [0.0, 1.0]: Dense vector rank weight vs (1 - alpha) sparse BM25 weight.
-  2. top_k in [10, 35]: Candidate fusion depth fed to the neural cross-encoder.
-  3. tau in [0.40, 0.85]: Cross-encoder sigmoid admission threshold.
+Uses Optuna TPE on a strict DEV split (`split == "dev"`) to optimize Weighted RRF `alpha`,
+fusion depth `top_k`, and confidence threshold `tau`, then evaluates frozen parameters once
+on the held-out TEST split (`split == "test"`).
 
-Evaluates real Qdrant search hits (dense + bm25), weighted RRF, cross-encoder scores,
-Hit@K, Recall@K, MRR@K, Precision@K, and harmonic mean F1. Requires a live Qdrant instance
-with seeded documents (no synthetic math formulas).
+Enforces:
+  1. 3D RBAC pre-filtering (`build_3d_rbac_filter`) per query's department & clearance.
+  2. Query-mode sparse embeddings (`generate_sparse_query_embeddings` / `query_embed`).
+  3. Gold chunk ID / verbatim passage span evaluation (`_chunk_is_gold`), never title/keyword guessing.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
 from pathlib import Path
+import random
+import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from qdrant_client import QdrantClient, models
+from qdrant_client import QdrantClient
 
 from backend.core.config import settings
 from backend.db.qdrant import get_qdrant_client
+from backend.models.enums import ClearanceLevel, Role
+from backend.models.user import User
 from backend.services.retrieval.reranker_service import rerank_chunks
-from backend.services.retrieval.retrieval_service import reciprocal_rank_fusion
+from backend.services.retrieval.retrieval_service import build_3d_rbac_filter, reciprocal_rank_fusion
 from backend.services.vector.embedding_service import (
     generate_dense_embeddings,
-    generate_sparse_embeddings,
+    generate_sparse_query_embeddings,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -42,89 +45,170 @@ logger = logging.getLogger("cortex.evals.tuning")
 class BenchmarkItem:
     query: str
     department: str
+    clearance_level: ClearanceLevel
+    split: str
     expected_doc_title: str
-    expected_keywords: List[str]
+    gold_chunk_spans: List[str]
     ground_truth_answer: str
+    gold_chunk_ids: List[str] = field(default_factory=list)
 
 
-# Standardized Enterprise Benchmark grounded in data/sample_documents/manifest.json
+# Small split dev/test calibration items grounded in verbatim spans from data/sample_documents/.
 BENCHMARK_SUITE: List[BenchmarkItem] = [
     BenchmarkItem(
         query="What is the daily meal allowance and hotel ceiling for engineering offsite travel in Bengaluru?",
         department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="dev",
         expected_doc_title="Engineering Department Travel and Technical Offsite Policy",
-        expected_keywords=["2,500", "6,500", "hotel", "meal", "Bengaluru"],
-        ground_truth_answer="Engineering offsite travel provides ₹2,500/day meal allowance and hotel reimbursement up to ₹6,500/night in Tier-1 cities.",
+        gold_chunk_spans=["**Daily Meal Allowance:** **₹2,500 per day**"],
+        ground_truth_answer="Engineering offsite travel provides ₹2,500/day meal allowance.",
     ),
     BenchmarkItem(
         query="What is the maximum hardware provisioning allowance for engineers and refresh cycle?",
         department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="dev",
         expected_doc_title="Engineering Workstation",
-        expected_keywords=["1,50,000", "MacBook", "3-year", "stipend", "CrowdStrike"],
-        ground_truth_answer="Engineers receive up to ₹1,50,000 hardware provisioning on a 3-year refresh cycle plus ₹5,000/month cloud stipend.",
-    ),
-    BenchmarkItem(
-        query="What triggers an automated canary deployment rollback and what is the RCA deadline?",
-        department="Engineering",
-        expected_doc_title="Deployment Rollback",
-        expected_keywords=["5xx", "800ms", "rollback", "24 hours", "Expand/Contract"],
-        ground_truth_answer="Automated rollback triggers on >0.5% 5xx errors for 2 minutes or p99 >800ms; full RCA is required within 24 hours.",
-    ),
-    BenchmarkItem(
-        query="What are the performance SLA targets and Kafka throughput for Project Apex?",
-        department="Engineering",
-        expected_doc_title="Project Apex",
-        expected_keywords=["Kafka", "15,000", "99.99%", "RPO", "RTO"],
-        ground_truth_answer="Project Apex specifies 15,000 TPS Kafka ingestion, 99.99% uptime SLA, RPO <1 minute, and RTO <15 minutes.",
+        gold_chunk_spans=["**Workstation Allocation Ceiling:** Up to **₹1,50,000"],
+        ground_truth_answer="Engineers receive up to ₹1,50,000 hardware provisioning.",
     ),
     BenchmarkItem(
         query="When are three competitive quotes or a formal RFP required for vendor procurement?",
         department="Finance",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="dev",
         expected_doc_title="Vendor Procurement",
-        expected_keywords=["3-quote", "2,00,000", "RFP", "GSTIN", "CFO"],
-        ground_truth_answer="Three quotes are required above ₹2,00,000 and a formal RFP above ₹10,00,000, with CFO signoff above ₹25,00,000.",
-    ),
-    BenchmarkItem(
-        query="How are variable pay multipliers determined and when is the bonus disbursed?",
-        department="HR",
-        expected_doc_title="Annual Performance Appraisal",
-        expected_keywords=["1.5x", "1.2x", "bell", "March", "PIP"],
-        ground_truth_answer="Multipliers are 1.5x for Outstanding and 1.2x for Exceeds, disbursed with March payroll after review.",
+        gold_chunk_spans=["exceeding ₹2,00,000 (Indian Rupees Two Lakhs)"],
+        ground_truth_answer="Three quotes are required above ₹2,00,000.",
     ),
     BenchmarkItem(
         query="Within how many hours must a data breach be reported under India DPDP Act 2023?",
         department="HR",
-        expected_doc_title="DPDP Act 2023",
-        expected_keywords=["72 hours", "DPBI", "DPO", "retention", "consent"],
-        ground_truth_answer="Mandatory DPBI breach notification within 72 hours, alongside Data Principal consent and retention controls.",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="dev",
+        expected_doc_title="Digital Personal Data Protection",
+        gold_chunk_spans=["Within **72 hours** of detection"],
+        ground_truth_answer="Mandatory DPBI breach notification within 72 hours.",
     ),
     BenchmarkItem(
-        query="How often are IAM access reviews and credential rotations mandated under SOC 2 and ISO 27001?",
+        query="What error rate triggers an automated canary deployment rollback?",
         department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="test",
+        expected_doc_title="Deployment, Canary Release",
+        gold_chunk_spans=["Error rate <0.5%, p99 latency <700ms"],
+        ground_truth_answer="Canary stage checks error rate <0.5% and p99 latency <700ms.",
+    ),
+    BenchmarkItem(
+        query="What is the Kafka throughput target for Project Apex?",
+        department="Engineering",
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+        split="test",
+        expected_doc_title="Project Apex",
+        gold_chunk_spans=["**15,000 messages/second (TPS)**"],
+        ground_truth_answer="Project Apex specifies 15,000 messages/second (TPS) Kafka throughput.",
+    ),
+    BenchmarkItem(
+        query="How are variable pay multipliers determined by rating?",
+        department="HR",
+        clearance_level=ClearanceLevel.INTERNAL,
+        split="test",
+        expected_doc_title="Annual Performance Appraisal",
+        gold_chunk_spans=["5 — Outstanding | OT | **1.5x**"],
+        ground_truth_answer="Multipliers are 1.5x for Outstanding and 1.2x for Exceeds Expectations.",
+    ),
+    BenchmarkItem(
+        query="How often are IAM access reviews mandated under SOC 2 and ISO 27001?",
+        department="Engineering",
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+        split="test",
         expected_doc_title="SOC 2",
-        expected_keywords=["90 days", "60 days", "FIDO2", "SEV-1", "access"],
-        ground_truth_answer="IAM recertification runs every 90 days, passwords rotate every 60 days, and FIDO2/WebAuthn is mandatory for privileged access.",
+        gold_chunk_spans=["**formally recertified every 90 days (quarterly)**"],
+        ground_truth_answer="IAM access recertification runs every 90 days.",
     ),
 ]
 
 
-def _chunk_matches_item(chunk_text: str, citation: str, item: BenchmarkItem) -> bool:
-    """Checks whether a retrieved passage substantiates keywords or source title for a benchmark query."""
-    haystack = f"{citation}\n{chunk_text}".lower()
-    title_match = item.expected_doc_title.lower() in haystack
-    kw_hits = sum(1 for kw in item.expected_keywords if kw.lower() in haystack)
-    return title_match or kw_hits >= max(1, min(2, len(item.expected_keywords)))
+def get_split_items(split: str, items: Sequence[BenchmarkItem] = BENCHMARK_SUITE) -> List[BenchmarkItem]:
+    """Returns benchmark items belonging to the requested split ('dev' or 'test')."""
+    target = split.strip().lower()
+    if target not in {"dev", "test"}:
+        raise ValueError(f"Invalid split '{split}'; expected 'dev' or 'test'.")
+    return [item for item in items if item.split == target]
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _chunk_is_gold(
+    chunk_id: str,
+    chunk_text: str,
+    citation: str,
+    item: BenchmarkItem,
+    resolved_gold_ids: Optional[Set[str]] = None,
+) -> bool:
+    """
+    Verifies chunk relevance strictly via explicit/resolved gold chunk IDs or
+    exact verbatim passage spans inside chunk_text (never title-only or bag-of-keywords).
+    """
+    gold_ids = set(item.gold_chunk_ids or []) | (resolved_gold_ids or set())
+    if gold_ids:
+        return str(chunk_id) in gold_ids
+
+    norm_text = _normalize_ws(chunk_text)
+    if not norm_text:
+        return False
+    return any(_normalize_ws(span) in norm_text for span in item.gold_chunk_spans if span.strip())
+
+
+def resolve_gold_chunk_ids(
+    client: QdrantClient,
+    items: Sequence[BenchmarkItem],
+    collection_name: Optional[str] = None,
+) -> Dict[str, Set[str]]:
+    """Resolves actual Qdrant point IDs matching each benchmark item's verbatim gold span."""
+    target_collection = collection_name or settings.QDRANT_COLLECTION
+    all_points: List[Any] = []
+    offset = None
+    while True:
+        res = client.scroll(
+            collection_name=target_collection,
+            limit=256,
+            with_payload=["text", "citation", "department"],
+            with_vectors=False,
+            offset=offset,
+        )
+        points, next_offset = res if isinstance(res, tuple) else (res[0], res[1] if len(res) > 1 else None)
+        all_points.extend(points)
+        if not next_offset:
+            break
+        offset = next_offset
+
+    resolved: Dict[str, Set[str]] = {}
+    for item in items:
+        matched_ids: Set[str] = set(item.gold_chunk_ids or [])
+        if not matched_ids:
+            for pt in all_points:
+                payload = getattr(pt, "payload", None) or {}
+                norm_text = _normalize_ws(str(payload.get("text") or ""))
+                if any(_normalize_ws(span) in norm_text for span in item.gold_chunk_spans):
+                    matched_ids.add(str(pt.id))
+        if matched_ids:
+            resolved[item.query] = matched_ids
+    return resolved
 
 
 def precompute_qdrant_candidates(
     client: QdrantClient,
-    items: List[BenchmarkItem] = BENCHMARK_SUITE,
+    items: Sequence[BenchmarkItem] = BENCHMARK_SUITE,
     pool_limit: int = 40,
     collection_name: Optional[str] = None,
 ) -> List[Tuple[BenchmarkItem, List[Any], List[Any]]]:
     """
-    Executes real Dense and Sparse BM25 Qdrant searches for each benchmark query
-    and caches raw ranked point lists so Optuna trials evaluate fusion and thresholding quickly.
+    Executes real Dense + BM25 query_embed Qdrant searches with 3D RBAC filtering
+    per benchmark item's department & clearance.
     """
     target_collection = collection_name or settings.QDRANT_COLLECTION
     info = client.get_collection(target_collection)
@@ -135,27 +219,36 @@ def precompute_qdrant_candidates(
             "Run `python scripts/seed_documents.py` before running Optuna calibration."
         )
 
-    queries = [item.query for item in items]
+    item_list = list(items)
+    queries = [item.query for item in item_list]
     dense_vecs = generate_dense_embeddings(queries)
-    sparse_vecs = generate_sparse_embeddings(queries)
-    live_filter = models.Filter(
-        must=[models.FieldCondition(key="is_live", match=models.MatchValue(value=True))]
-    )
+    sparse_vecs = generate_sparse_query_embeddings(queries)
 
     cached: List[Tuple[BenchmarkItem, List[Any], List[Any]]] = []
-    for item, q_dense, q_sparse in zip(items, dense_vecs, sparse_vecs):
+    for idx, (item, q_dense, q_sparse) in enumerate(zip(item_list, dense_vecs, sparse_vecs)):
+        scoped_user = User(
+            name=f"Eval User {idx}",
+            username=f"eval_tune_{idx}",
+            email="aadishpcs@gmail.com",
+            hashed_password="x",
+            role=Role.EMPLOYEE,
+            department=item.department,
+            clearance_level=item.clearance_level,
+        )
+        rbac_filter = build_3d_rbac_filter(scoped_user)
+
         dense_hits = client.query_points(
             collection_name=target_collection,
             query=q_dense,
             using="dense",
-            query_filter=live_filter,
+            query_filter=rbac_filter,
             limit=pool_limit,
         ).points
         sparse_hits = client.query_points(
             collection_name=target_collection,
             query=q_sparse,
             using="bm25",
-            query_filter=live_filter,
+            query_filter=rbac_filter,
             limit=pool_limit,
         ).points
         cached.append((item, dense_hits, sparse_hits))
@@ -167,14 +260,12 @@ def evaluate_benchmark(
     alpha: float,
     top_k: int,
     tau: float,
-    precomputed: List[Tuple[BenchmarkItem, List[Any], List[Any]]],
+    precomputed: Sequence[Tuple[BenchmarkItem, List[Any], List[Any]]],
     final_k: int = 5,
     rerank_cache: Optional[Dict[Tuple[str, Tuple[str, ...]], List[Any]]] = None,
+    resolved_gold_ids: Optional[Dict[str, Set[str]]] = None,
 ) -> Dict[str, float]:
-    """
-    Evaluates real Weighted RRF + Cross-Encoder Reranking over Qdrant hits.
-    Returns F1, Hit@K, Keyword Recall, Precision, and MRR@K.
-    """
+    """Evaluates Weighted RRF + Cross-Encoder Reranking strictly against gold chunk IDs/spans."""
     total_recall = 0.0
     total_precision = 0.0
     total_mrr = 0.0
@@ -206,20 +297,24 @@ def evaluate_benchmark(
             continue
 
         admitted_queries += 1
-        combined_text = "\n".join(f"{c.citation}\n{c.text}" for c in admitted).lower()
-        kw_matched = sum(1 for kw in item.expected_keywords if kw.lower() in combined_text)
-        kw_recall = kw_matched / max(1, len(item.expected_keywords))
-        relevant_chunks = sum(1 for c in admitted if _chunk_matches_item(c.text, c.citation, item))
+        gold_ids_for_item = (resolved_gold_ids or {}).get(item.query)
+        gold_flags = [
+            _chunk_is_gold(c.chunk_id, c.text, c.citation, item, resolved_gold_ids=gold_ids_for_item)
+            for c in admitted
+        ]
+        relevant_chunks = sum(1 for flag in gold_flags if flag)
         precision = relevant_chunks / len(admitted)
+        expected_gold_count = len(gold_ids_for_item) if gold_ids_for_item else max(1, len(item.gold_chunk_ids or [1]))
+        recall = min(1.0, relevant_chunks / max(1, expected_gold_count))
 
         first_rel_rank = 0.0
-        for idx, c in enumerate(admitted, start=1):
-            if _chunk_matches_item(c.text, c.citation, item):
+        for idx, is_rel in enumerate(gold_flags, start=1):
+            if is_rel:
                 first_rel_rank = 1.0 / idx
                 hits_at_k += 1
                 break
 
-        total_recall += kw_recall
+        total_recall += recall
         total_precision += precision
         total_mrr += first_rel_rank
 
@@ -241,6 +336,7 @@ def evaluate_benchmark(
         "mean_recall": round(mean_recall, 4),
         "mean_precision": round(mean_precision, 4),
         "admitted_ratio": round(admitted_queries / n, 4),
+        "n_queries": len(precomputed),
     }
 
 
@@ -250,57 +346,106 @@ def run_optuna_calibration(
     output_path: Optional[str] = None,
     qdrant_client: Optional[QdrantClient] = None,
 ) -> Dict[str, Any]:
-    """Executes Optuna Bayesian optimization against real live Qdrant + Cross-Encoder."""
-    import optuna
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-
+    """Tunes hyperparameters on DEV split only and evaluates frozen best params on TEST split once."""
     client = qdrant_client or get_qdrant_client()
-    precomputed = precompute_qdrant_candidates(client, BENCHMARK_SUITE)
+    dev_items = get_split_items("dev")
+    test_items = get_split_items("test")
+
+    resolved_gold = resolve_gold_chunk_ids(client, list(dev_items) + list(test_items))
+    dev_precomputed = precompute_qdrant_candidates(client, dev_items)
+    test_precomputed = precompute_qdrant_candidates(client, test_items)
     rerank_cache: Dict[Tuple[str, Tuple[str, ...]], List[Any]] = {}
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(
-        direction="maximize",
-        sampler=sampler,
-        study_name="cortex_live_qdrant_calibration",
+    study_name = "cortex_live_qdrant_dev_calibration"
+    sampler_used = "optuna_tpe"
+
+    try:
+        import optuna
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+        sampler = optuna.samplers.TPESampler(seed=seed)
+        study = optuna.create_study(
+            direction="maximize",
+            sampler=sampler,
+            study_name=study_name,
+        )
+
+        def objective(trial: "optuna.Trial") -> float:
+            alpha = trial.suggest_float("alpha", 0.0, 1.0, step=0.05)
+            top_k = trial.suggest_int("top_k", 10, 35, step=5)
+            tau = trial.suggest_float("tau", 0.25, 0.85, step=0.05)
+
+            res = evaluate_benchmark(
+                alpha=alpha,
+                top_k=top_k,
+                tau=tau,
+                precomputed=dev_precomputed,
+                rerank_cache=rerank_cache,
+                resolved_gold_ids=resolved_gold,
+            )
+            trial.set_user_attr("dev_metrics", res)
+            return res["f1_score"]
+
+        logger.info("Starting DEV-split Optuna calibration (%d dev queries, %d trials)...", len(dev_items), n_trials)
+        study.optimize(objective, n_trials=n_trials)
+
+        best_trial = study.best_trial
+        best_alpha = round(float(best_trial.params["alpha"]), 3)
+        best_top_k = int(best_trial.params["top_k"])
+        best_tau = round(float(best_trial.params["tau"]), 3)
+        dev_best_metrics = best_trial.user_attrs.get("dev_metrics", {})
+    except ImportError:
+        sampler_used = "deterministic_random_fallback"
+        logger.warning(
+            "optuna package is not installed; falling back to seeded random DEV-split calibration (%d trials).",
+            n_trials,
+        )
+        rng = random.Random(seed)
+        alpha_grid = [round(i * 0.05, 2) for i in range(21)]
+        top_k_grid = [10, 15, 20, 25, 30, 35]
+        tau_grid = [round(0.25 + i * 0.05, 2) for i in range(13)]
+
+        best_alpha, best_top_k, best_tau = 0.65, 20, 0.45
+        dev_best_metrics: Dict[str, Any] = {"f1_score": -1.0}
+        for _ in range(max(1, n_trials)):
+            alpha = rng.choice(alpha_grid)
+            top_k = rng.choice(top_k_grid)
+            tau = rng.choice(tau_grid)
+            res = evaluate_benchmark(
+                alpha=alpha,
+                top_k=top_k,
+                tau=tau,
+                precomputed=dev_precomputed,
+                rerank_cache=rerank_cache,
+                resolved_gold_ids=resolved_gold,
+            )
+            if res["f1_score"] > dev_best_metrics.get("f1_score", -1.0):
+                best_alpha, best_top_k, best_tau = alpha, top_k, tau
+                dev_best_metrics = res
+
+    # Freeze best DEV params and evaluate once on held-out TEST split
+    test_metrics = evaluate_benchmark(
+        alpha=best_alpha,
+        top_k=best_top_k,
+        tau=best_tau,
+        precomputed=test_precomputed,
+        rerank_cache=rerank_cache,
+        resolved_gold_ids=resolved_gold,
     )
 
-    def objective(trial: optuna.Trial) -> float:
-        alpha = trial.suggest_float("alpha", 0.0, 1.0, step=0.05)
-        top_k = trial.suggest_int("top_k", 10, 35, step=5)
-        tau = trial.suggest_float("tau", 0.40, 0.85, step=0.05)
-
-        res = evaluate_benchmark(
-            alpha=alpha,
-            top_k=top_k,
-            tau=tau,
-            precomputed=precomputed,
-            rerank_cache=rerank_cache,
-        )
-        trial.set_user_attr("hit_at_k", res["hit_at_k"])
-        trial.set_user_attr("mrr_at_k", res["mrr_at_k"])
-        trial.set_user_attr("mean_recall", res["mean_recall"])
-        trial.set_user_attr("mean_precision", res["mean_precision"])
-        return res["f1_score"]
-
-    logger.info("Starting live Qdrant Optuna calibration study (%d trials)...", n_trials)
-    study.optimize(objective, n_trials=n_trials)
-
-    best_trial = study.best_trial
     result_payload = {
-        "evaluation_mode": "live_qdrant",
+        "evaluation_mode": "live_qdrant_dev_test_split_rbac",
+        "sampler": sampler_used,
+        "warning": "Small 4-dev / 4-test calibration check; do not quote as full retrieval benchmark (use evals/).",
         "best_params": {
-            "alpha": round(float(best_trial.params["alpha"]), 3),
-            "top_k": int(best_trial.params["top_k"]),
-            "tau": round(float(best_trial.params["tau"]), 3),
+            "alpha": best_alpha,
+            "top_k": best_top_k,
+            "tau": best_tau,
         },
-        "best_f1_score": round(float(best_trial.value), 4),
-        "hit_at_k": best_trial.user_attrs.get("hit_at_k"),
-        "mrr_at_k": best_trial.user_attrs.get("mrr_at_k"),
-        "mean_recall": best_trial.user_attrs.get("mean_recall"),
-        "mean_precision": best_trial.user_attrs.get("mean_precision"),
+        "dev_best_metrics": dev_best_metrics,
+        "test_holdout_metrics": test_metrics,
         "total_trials": n_trials,
-        "study_name": study.study_name,
+        "study_name": study_name,
     }
 
     if output_path:
@@ -308,13 +453,13 @@ def run_optuna_calibration(
         out_file.parent.mkdir(parents=True, exist_ok=True)
         with open(out_file, "w", encoding="utf-8") as f:
             json.dump(result_payload, f, indent=2)
-        logger.info("Saved live Qdrant calibration telemetry to %s", out_file)
+        logger.info("Saved live Qdrant DEV/TEST calibration telemetry to %s", out_file)
 
     return result_payload
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Calibrate Cortex retrieval hyperparameters against live Qdrant.")
+    parser = argparse.ArgumentParser(description="Calibrate Cortex retrieval hyperparameters on DEV split with RBAC and score on TEST.")
     parser.add_argument("--n-trials", type=int, default=30, help="Number of Optuna trials")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for sampler")
     parser.add_argument("--output", type=str, default="scripts/evals/calibration_results.json", help="Path to save results")
@@ -322,7 +467,7 @@ def main() -> None:
 
     results = run_optuna_calibration(n_trials=args.n_trials, seed=args.seed, output_path=args.output)
     print("\n" + "=" * 60)
-    print("CORTEX LIVE QDRANT RETRIEVAL CALIBRATION COMPLETE")
+    print("CORTEX LIVE QDRANT DEV/TEST RETRIEVAL CALIBRATION COMPLETE")
     print("=" * 60)
     print(json.dumps(results, indent=2))
 
