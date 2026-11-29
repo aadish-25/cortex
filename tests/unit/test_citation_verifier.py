@@ -1,5 +1,5 @@
 """
-Unit tests for Citation Entailment Verifier (Task 15).
+Unit tests for Citation Lexical & Factual Grounding Verifier (Task 15).
 """
 from backend.services.retrieval.citation_verifier import (
     sanitize_out_of_range_citations,

@@ -933,7 +933,7 @@ class ChatService:
             )
             yield format_sse_frame("suggestions", {"suggestions": suggestions}, event_id=eid)
 
-        # 10. Post-synthesis Citation Entailment Verification
+        # 10. Post-synthesis Citation Lexical & Factual Grounding Verification
         verification_summary = None
         if full_assistant_text and (orch_res.evidence_chunks or orch_res.citation_map):
             valid_anchors = {
