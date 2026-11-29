@@ -23,6 +23,12 @@ if str(BASE_DIR) not in sys.path:
 from backend.models.enums import ClearanceLevel, Role
 from backend.models.user import User
 from backend.services.retrieval.citation_verifier import verify_citations
+
+LEGACY_DO_NOT_CITE = True
+LEGACY_EVAL_DISCLAIMER = (
+    "LEGACY 8-CASE SMOKE CHECK — DO NOT CITE AS BENCHMARK METRICS. "
+    "Use evals/EVAL_PLAN.md (DEV/TEST split, real LLM outputs + independent judge) for calibrated numbers."
+)
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 
@@ -107,7 +113,7 @@ EVAL_DATASET: List[RetrievalEvalCase] = [
 
 FAITHFULNESS_SAMPLES: List[Dict[str, Any]] = [
     {
-        "answer": "Traveling engineers receive ₹2,500 per day for meals [1] and ₹6,500 per night for Tier-1 lodging [2].",
+        "answer": "Traveling engineers receive ₹2,500 per day for meals [1]. Tier-1 hotel lodging ceiling is ₹6,500 per night [2].",
         "evidence": [
             {"anchor": 1, "citation": "[Travel Policy]", "section": "Meals", "text": "Daily meal allowance for traveling engineers is ₹2,500 per day."},
             {"anchor": 2, "citation": "[Travel Policy]", "section": "Hotels", "text": "Tier-1 hotel lodging ceiling is ₹6,500 per night."},
@@ -118,6 +124,20 @@ FAITHFULNESS_SAMPLES: List[Dict[str, Any]] = [
         "answer": "All full-time employees automatically receive unlimited helicopter commuting vouchers [1].",
         "evidence": [
             {"anchor": 1, "citation": "[Travel Policy]", "section": "Commute", "text": "Uber for Business and Ola Corporate may be used for airport transfers."},
+        ],
+        "expected_faithful": False,
+    },
+    {
+        "answer": "Traveling engineers receive ₹4,500 per day for meals under the reimbursement policy [1].",
+        "evidence": [
+            {"anchor": 1, "citation": "[Travel Policy]", "section": "Meals", "text": "Daily meal allowance for traveling engineers is ₹2,500 per day."},
+        ],
+        "expected_faithful": False,
+    },
+    {
+        "answer": "Production services run on Microsoft Azure Kubernetes clusters across all environments [1].",
+        "evidence": [
+            {"anchor": 1, "citation": "[Infra Policy]", "section": "Hosting", "text": "Production services run on Amazon Web Services EKS clusters across regions."},
         ],
         "expected_faithful": False,
     },
@@ -149,7 +169,6 @@ async def run_live_retrieval_and_abstention_eval() -> Dict[str, Any]:
     recall_total = 0
     abstention_correct = 0
     abstention_total = 0
-    faithfulness_scores: List[float] = []
 
     for case in EVAL_DATASET:
         user = User(
@@ -171,29 +190,15 @@ async def run_live_retrieval_and_abstention_eval() -> Dict[str, Any]:
             combined = "\n".join(c.text for c in res.chunks).lower()
             if res.chunks and all(kw.lower() in combined for kw in case.expected_keywords):
                 recall_hits += 1
-            if res.chunks:
-                evidence = [
-                    {"anchor": idx, "citation": c.citation, "section": c.section, "text": c.text}
-                    for idx, c in enumerate(res.chunks, start=1)
-                ]
-                matched_anchor = next(
-                    (
-                        item["anchor"]
-                        for item in evidence
-                        if any(kw.lower() in item["text"].lower() for kw in case.expected_keywords)
-                    ),
-                    1,
-                )
-                synthetic_claim = f"Verified policy excerpt covers {' '.join(case.expected_keywords)} [{matched_anchor}]."
-                faithfulness_scores.append(verify_citations(synthetic_claim, evidence).faithfulness_score)
+            # Do NOT synthesize fake keyword-stuffed claims from expected_keywords.
+            # Faithfulness must only be measured on real generated answers or explicit labeled samples.
 
     faith_eval = evaluate_faithfulness_benchmark()
     return {
+        "legacy_do_not_cite": LEGACY_DO_NOT_CITE,
+        "disclaimer": LEGACY_EVAL_DISCLAIMER,
         "recall_at_5": round(recall_hits / max(1, recall_total), 4),
         "abstention_accuracy": round(abstention_correct / max(1, abstention_total), 4),
-        "mean_retrieved_citation_faithfulness": round(
-            sum(faithfulness_scores) / max(1, len(faithfulness_scores)), 4
-        ) if faithfulness_scores else 0.0,
         "faithfulness_detector": faith_eval,
         "cases_evaluated": len(EVAL_DATASET),
     }
