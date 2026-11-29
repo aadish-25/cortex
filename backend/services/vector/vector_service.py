@@ -11,6 +11,7 @@ from backend.services.ingestion.chunking_service import DocumentChunk
 from backend.services.vector.embedding_service import (
     generate_dense_embeddings,
     generate_sparse_embeddings,
+    generate_sparse_query_embeddings,
 )
 
 logger = logging.getLogger(__name__)

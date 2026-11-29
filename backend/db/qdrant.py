@@ -76,10 +76,23 @@ def init_qdrant_collection(client: QdrantClient, collection_name: Optional[str] 
                 )
             },
             sparse_vectors_config={
-                "bm25": models.SparseVectorParams(),
+                "bm25": models.SparseVectorParams(modifier=models.Modifier.IDF),
             },
         )
-        logger.info("Created Qdrant collection: %s with Dense + Sparse vectors", target_collection)
+        logger.info("Created Qdrant collection: %s with Dense + Sparse BM25 (Modifier.IDF)", target_collection)
+    else:
+        try:
+            info = client.get_collection(target_collection)
+            sparse_cfgs = info.config.params.sparse_vectors or {}
+            bm25_cfg = sparse_cfgs.get("bm25")
+            if bm25_cfg is None or getattr(bm25_cfg, "modifier", None) != models.Modifier.IDF:
+                logger.warning(
+                    "Qdrant collection '%s' bm25 index lacks Modifier.IDF (%s); rebuild with scripts/rebuild_qdrant_idf.py.",
+                    target_collection,
+                    getattr(bm25_cfg, "modifier", None),
+                )
+        except Exception as exc:
+            logger.debug("Could not verify sparse IDF config for '%s': %s", target_collection, exc)
 
     # 3D RBAC payload field indexes for O(1) pre-filtering (Decision D3)
     indexes_to_create = [
@@ -124,3 +137,12 @@ def init_user_memories_collection(client: QdrantClient, collection_name: Optiona
             )
         except UnexpectedResponse:
             pass
+
+
+def recreate_qdrant_collection(client: QdrantClient, collection_name: Optional[str] = None) -> None:
+    """Drops and recreates the target document collection so schema/IDF changes apply cleanly."""
+    target_collection = collection_name or settings.QDRANT_COLLECTION
+    if client.collection_exists(target_collection):
+        client.delete_collection(target_collection)
+        logger.info("Deleted Qdrant collection '%s' prior to rebuild.", target_collection)
+    init_qdrant_collection(client, collection_name=target_collection)
