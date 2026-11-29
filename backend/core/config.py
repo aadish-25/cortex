@@ -105,10 +105,10 @@ class Settings(BaseSettings):
     QDRANT_USER_MEMORIES_COLLECTION: str = "cortex_user_memories"
     MAX_CONVERSATION_TOKENS: int = 8000
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
-    RERANKER_MODEL: str = "jinaai/jina-reranker-v2-base-multilingual"
+    RERANKER_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
-    RERANKER_CONFIDENCE_THRESHOLD: float = 0.70
-    RERANKER_FUZZY_THRESHOLD: float = 0.40
+    RERANKER_CONFIDENCE_THRESHOLD: float = 0.75
+    RERANKER_FUZZY_THRESHOLD: float = 0.25
     RETRIEVAL_ALPHA: float = 0.5
     RRF_K: int = 60
     DENSE_TOP_K: int = 25

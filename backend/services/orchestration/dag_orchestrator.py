@@ -37,6 +37,7 @@ class OrchestratorResponse:
     confidence: ConfidenceLevel = ConfidenceLevel.HIGH
     reranker_scores: List[float] = field(default_factory=list)
     top_reranker_score: Optional[float] = None
+    reranker_model: Optional[str] = None
     dag_trace: Optional[Dict[str, Any]] = None
 
 
@@ -802,6 +803,7 @@ def build_dag_trace(
         },
     }
 
+    trace_reranker_model: Optional[str] = None
     for task in plan.tasks:
         latency = round(float(task_latencies.get(task.id, 0.0)), 2)
         output = task_outputs.get(task.id)
@@ -809,6 +811,9 @@ def build_dag_trace(
             executed_nodes.add("internal_rag")
             executed_nodes.add("reranker")
             chunks_cnt = len(output.chunks) if isinstance(output, SearchResult) else 0
+            reranker_model = getattr(output, "reranker_model", None) if isinstance(output, SearchResult) else None
+            if reranker_model and not trace_reranker_model:
+                trace_reranker_model = reranker_model
             rerank_ms = round(
                 float(
                     spans.get(
@@ -827,7 +832,9 @@ def build_dag_trace(
                 ),
                 2,
             )
-            has_crag = isinstance(output, SearchResult) and output.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW)
+            has_crag = isinstance(output, SearchResult) and (
+                output.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW) or crag_ms > 0.0
+            )
             # task_latencies includes reranking + CRAG recovery spans; subtract so total_latency_ms is not double-counted
             retrieval_only_ms = round(max(0.0, latency - rerank_ms - (crag_ms if has_crag else 0.0)), 2)
             node_details["internal_rag"] = {
@@ -839,6 +846,7 @@ def build_dag_trace(
             node_details["reranker"] = {
                 "status": "completed",
                 "latency_ms": rerank_ms,
+                "model": reranker_model,
                 "input_summary": f"Reranking candidate chunks for: {task.query[:60]}",
                 "output_summary": f"Top score: {output.top_score if isinstance(output, SearchResult) else 'N/A'}",
             }
@@ -936,6 +944,7 @@ def build_dag_trace(
         "node_details": node_details,
         "total_latency_ms": round(total_latency, 2),
         "confidence": overall_confidence.value,
+        "reranker_model": trace_reranker_model,
     }
 
 
@@ -1051,5 +1060,6 @@ async def orchestrate_dag_execution(
         confidence=overall_confidence,
         reranker_scores=reranker_scores,
         top_reranker_score=max(reranker_scores) if reranker_scores else None,
+        reranker_model=dag_trace.get("reranker_model"),
         dag_trace=dag_trace,
     )

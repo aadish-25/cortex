@@ -19,14 +19,20 @@ from backend.db.qdrant import get_qdrant_client
 
 
 def test_classify_confidence_tiers():
-    """Verifies recalibrated confidence boundary mapping (HIGH >= 0.70, FUZZY >= 0.40)."""
-    assert classify_confidence(0.95) == ConfidenceLevel.HIGH
-    assert classify_confidence(0.70) == ConfidenceLevel.HIGH
-    assert classify_confidence(0.699) == ConfidenceLevel.FUZZY
-    assert classify_confidence(0.50) == ConfidenceLevel.FUZZY
-    assert classify_confidence(0.40) == ConfidenceLevel.FUZZY
-    assert classify_confidence(0.399) == ConfidenceLevel.LOW
-    assert classify_confidence(-0.5) == ConfidenceLevel.LOW
+    """Verifies per-model confidence boundary mapping for MiniLM (0.75/0.25) and Jina (0.70/0.40)."""
+    minilm = "Xenova/ms-marco-MiniLM-L-6-v2"
+    assert classify_confidence(0.95, model_id=minilm) == ConfidenceLevel.HIGH
+    assert classify_confidence(0.75, model_id=minilm) == ConfidenceLevel.HIGH
+    assert classify_confidence(0.749, model_id=minilm) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.25, model_id=minilm) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.249, model_id=minilm) == ConfidenceLevel.LOW
+    assert classify_confidence(-0.5, model_id=minilm) == ConfidenceLevel.LOW
+
+    jina = "jinaai/jina-reranker-v1-turbo-en"
+    assert classify_confidence(0.70, model_id=jina) == ConfidenceLevel.HIGH
+    assert classify_confidence(0.699, model_id=jina) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.40, model_id=jina) == ConfidenceLevel.FUZZY
+    assert classify_confidence(0.399, model_id=jina) == ConfidenceLevel.LOW
 
 
 def test_build_3d_rbac_filter_admin():

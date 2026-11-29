@@ -11,7 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.config import settings
 from backend.models.user import User
 from backend.services.orchestration.llm_service import llm_service
-from backend.services.retrieval.reranker_service import ConfidenceLevel, ScoredChunk, classify_confidence, rerank_chunks
+from backend.services.retrieval.reranker_service import (
+    ConfidenceLevel,
+    ScoredChunk,
+    classify_confidence,
+    get_active_reranker_model,
+    rerank_chunks,
+)
 from backend.services.retrieval.retrieval_service import (
     FALLBACK_STRING,
     SearchResult,
@@ -101,16 +107,18 @@ async def execute_crag_recovery(
     top_score_val: Optional[float] = None
     scores_val: list[float] = []
     rerank_latency_ms: float = 0.0
+    active_reranker: str = get_active_reranker_model()
 
     if candidates:
         # 3. Cross-encoder re-evaluation off the event loop
         rerank_t0 = time.perf_counter()
         reranked = await asyncio.to_thread(rerank_chunks, crag_query, candidates, top_k=top_k)
         rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
+        active_reranker = get_active_reranker_model()
         scores_val = [float(c.score) for c in reranked]
         top_score = scores_val[0] if scores_val else 0.0
         top_score_val = top_score if scores_val else None
-        confidence = classify_confidence(top_score)
+        confidence = classify_confidence(top_score, model_id=active_reranker)
 
         if confidence == ConfidenceLevel.HIGH:
             logger.info("CRAG recovery succeeded! Score upgraded to %.3f (HIGH)", top_score)
@@ -122,6 +130,7 @@ async def execute_crag_recovery(
                 top_score=top_score_val,
                 reranker_scores=scores_val,
                 rerank_latency_ms=rerank_latency_ms,
+                reranker_model=active_reranker,
             )
 
     # 4. If CRAG pass fails to reach HIGH confidence, run Decision D9 Updating Policy Probe
@@ -140,6 +149,7 @@ async def execute_crag_recovery(
             top_score=top_score_val,
             reranker_scores=scores_val,
             rerank_latency_ms=rerank_latency_ms,
+            reranker_model=active_reranker,
         )
 
     # 5. Safe uniform fallback
@@ -151,4 +161,5 @@ async def execute_crag_recovery(
         top_score=top_score_val,
         reranker_scores=scores_val,
         rerank_latency_ms=rerank_latency_ms,
+        reranker_model=active_reranker,
     )
