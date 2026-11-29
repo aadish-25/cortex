@@ -346,10 +346,13 @@ export function AdminDocuments() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 6,
-                fontSize: 13,
+                fontSize: 12,
+                fontWeight: 500,
                 cursor: 'pointer',
                 color: 'var(--muted)',
                 paddingLeft: 4,
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
               }}
             >
               <input
