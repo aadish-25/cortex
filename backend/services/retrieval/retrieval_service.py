@@ -19,6 +19,7 @@ from backend.services.retrieval.reranker_service import (
 from backend.services.vector.vector_service import (
     generate_dense_embeddings,
     generate_sparse_embeddings,
+    generate_sparse_query_embeddings,
 )
 
 FALLBACK_STRING = (
@@ -152,9 +153,9 @@ async def execute_hybrid_search(
     Generates query vectors and executes Dense + Sparse BM25 searches in parallel via asyncio.gather.
     Uses modern Qdrant client.query_points with named vector targets ('dense' and 'bm25').
     """
-    # 1. Embed query into Dense 384d float vector and Sparse BM25 token vector off the event loop
+    # 1. Embed query into Dense 384d float vector and Sparse BM25 query_embed token vector off the event loop
     query_dense = (await asyncio.to_thread(generate_dense_embeddings, [query]))[0]
-    query_sparse = (await asyncio.to_thread(generate_sparse_embeddings, [query]))[0]
+    query_sparse = (await asyncio.to_thread(generate_sparse_query_embeddings, [query]))[0]
 
     loop = asyncio.get_running_loop()
 

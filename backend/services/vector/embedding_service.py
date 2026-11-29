@@ -41,15 +41,7 @@ def generate_dense_embeddings(texts: List[str]) -> List[List[float]]:
     return [vec.tolist() for vec in embeddings]
 
 
-def generate_sparse_embeddings(texts: List[str]) -> List[models.SparseVector]:
-    """
-    Generates BM25 lexical sparse vectors using FastEmbed.
-    Encapsulates dictionary word indices and term weights for Qdrant keyword matching.
-    """
-    if not texts:
-        return []
-    model = get_sparse_model()
-    embeddings = list(model.embed(texts))
+def _to_qdrant_sparse_vectors(embeddings) -> List[models.SparseVector]:
     return [
         models.SparseVector(
             indices=vec.indices.tolist(),
@@ -57,3 +49,25 @@ def generate_sparse_embeddings(texts: List[str]) -> List[models.SparseVector]:
         )
         for vec in embeddings
     ]
+
+
+def generate_sparse_embeddings(texts: List[str]) -> List[models.SparseVector]:
+    """
+    Generates BM25 document sparse vectors using FastEmbed `model.embed` (document TF).
+    Pairs with Qdrant's `Modifier.IDF` index on collection creation.
+    """
+    if not texts:
+        return []
+    model = get_sparse_model()
+    return _to_qdrant_sparse_vectors(model.embed(texts))
+
+
+def generate_sparse_query_embeddings(queries: List[str]) -> List[models.SparseVector]:
+    """
+    Generates BM25 query sparse vectors using FastEmbed `model.query_embed`
+    (unit-weight stemmed query tokens matching Qdrant `Modifier.IDF`).
+    """
+    if not queries:
+        return []
+    model = get_sparse_model()
+    return _to_qdrant_sparse_vectors(model.query_embed(queries))
