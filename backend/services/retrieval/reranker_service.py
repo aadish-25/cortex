@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 import logging
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
@@ -9,7 +9,18 @@ from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MINILM_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+# Per-model sigmoid thresholds (HIGH_THRESHOLD, FUZZY_THRESHOLD) calibrated for each reranker family.
+RERANKER_MODEL_THRESHOLDS: Dict[str, Tuple[float, float]] = {
+    "Xenova/ms-marco-MiniLM-L-6-v2": (0.75, 0.25),
+    "jinaai/jina-reranker-v1-tiny-en": (0.70, 0.40),
+    "jinaai/jina-reranker-v1-turbo-en": (0.70, 0.40),
+    "jinaai/jina-reranker-v2-base-multilingual": (0.70, 0.40),
+}
+
 _reranker_instance: Optional[TextCrossEncoder] = None
+_active_reranker_model: Optional[str] = None
 
 
 class ConfidenceLevel(str, Enum):
@@ -40,16 +51,28 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
-def classify_confidence(top_score: float) -> ConfidenceLevel:
+def get_active_reranker_model() -> str:
+    """Returns the identifier of the cross-encoder model currently backing rerank calls."""
+    return _active_reranker_model or settings.RERANKER_MODEL
+
+
+def get_confidence_thresholds(model_id: Optional[str] = None) -> Tuple[float, float]:
+    """Returns (high_threshold, fuzzy_threshold) calibrated for the specified reranker model."""
+    target = (model_id or get_active_reranker_model()).strip()
+    if target in RERANKER_MODEL_THRESHOLDS:
+        return RERANKER_MODEL_THRESHOLDS[target]
+    return (settings.RERANKER_CONFIDENCE_THRESHOLD, settings.RERANKER_FUZZY_THRESHOLD)
+
+
+def classify_confidence(top_score: float, model_id: Optional[str] = None) -> ConfidenceLevel:
     """
-    Classifies sigmoid-calibrated [0, 1] top reranker score into deterministic confidence tiers:
-      - HIGH >= 0.70 (positive logit >= +0.85)
-      - FUZZY in [0.40, 0.70) (triggers single-pass CRAG recovery)
-      - LOW < 0.40 (rejects with fallback or updating probe)
+    Classifies sigmoid-calibrated [0, 1] top reranker score into deterministic confidence tiers
+    using thresholds calibrated for the active reranker model ID.
     """
-    if top_score >= settings.RERANKER_CONFIDENCE_THRESHOLD:
+    high_threshold, fuzzy_threshold = get_confidence_thresholds(model_id)
+    if top_score >= high_threshold:
         return ConfidenceLevel.HIGH
-    elif top_score >= settings.RERANKER_FUZZY_THRESHOLD:
+    elif top_score >= fuzzy_threshold:
         return ConfidenceLevel.FUZZY
     return ConfidenceLevel.LOW
 
@@ -57,30 +80,35 @@ def classify_confidence(top_score: float) -> ConfidenceLevel:
 def get_reranker() -> TextCrossEncoder:
     """
     Lazy-loaded singleton instance of FastEmbed Cross-Encoder.
-    Uses configured multilingual cross-encoder (Hinglish + multi-script support)
-    when locally cached, falling back immediately to already-cached local MiniLM
-    to avoid blocking live request paths on 1GB+ downloads.
+    Uses configured primary model when locally cached, falling back with a loud
+    alert and model-specific threshold adjustment to cached MiniLM when needed.
     """
-    global _reranker_instance
+    global _reranker_instance, _active_reranker_model
 
     if _reranker_instance is None:
         primary_model = settings.RERANKER_MODEL
-        fallback_model = "Xenova/ms-marco-MiniLM-L-6-v2"
-        # 1. Prefer already-cached primary multilingual model (non-blocking)
+        fallback_model = DEFAULT_MINILM_MODEL
+        # 1. Prefer already-cached primary model (non-blocking)
         try:
             _reranker_instance = TextCrossEncoder(model_name=primary_model, local_files_only=True)
+            _active_reranker_model = primary_model
             return _reranker_instance
         except Exception:
             pass
 
-        # 2. Use already-cached MiniLM immediately instead of blocking live HTTP turns on 1.1GB download
+        # 2. Fallback to already-cached lightweight English MiniLM cleanly with loud alert
         if primary_model != fallback_model:
             try:
                 _reranker_instance = TextCrossEncoder(model_name=fallback_model, local_files_only=True)
-                logger.warning(
-                    "Primary reranker '%s' is not cached locally yet; using cached '%s' to avoid blocking live requests.",
+                _active_reranker_model = fallback_model
+                fb_high, fb_fuzzy = get_confidence_thresholds(fallback_model)
+                logger.error(
+                    "ALERT: Primary reranker '%s' is not cached locally; falling back to '%s' "
+                    "and switching confidence cutoffs to HIGH>=%.2f, FUZZY>=%.2f.",
                     primary_model,
                     fallback_model,
+                    fb_high,
+                    fb_fuzzy,
                 )
                 return _reranker_instance
             except Exception:
@@ -89,14 +117,20 @@ def get_reranker() -> TextCrossEncoder:
         # 3. Cold machine with neither model cached: download primary, then fallback
         try:
             _reranker_instance = TextCrossEncoder(model_name=primary_model)
+            _active_reranker_model = primary_model
         except Exception as exc:
-            logger.warning(
-                "Could not load primary reranker '%s' (%s); falling back to %s",
+            fb_high, fb_fuzzy = get_confidence_thresholds(fallback_model)
+            logger.error(
+                "ALERT: Could not load primary reranker '%s' (%s); falling back to '%s' "
+                "(thresholds HIGH>=%.2f, FUZZY>=%.2f).",
                 primary_model,
                 exc,
                 fallback_model,
+                fb_high,
+                fb_fuzzy,
             )
             _reranker_instance = TextCrossEncoder(model_name=fallback_model)
+            _active_reranker_model = fallback_model
     return _reranker_instance
 
 

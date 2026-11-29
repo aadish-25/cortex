@@ -13,6 +13,7 @@ from backend.services.retrieval.reranker_service import (
     ConfidenceLevel,
     ScoredChunk,
     classify_confidence,
+    get_active_reranker_model,
     rerank_chunks,
 )
 from backend.services.vector.vector_service import (
@@ -88,6 +89,7 @@ class SearchResult:
     reranker_scores: List[float] = field(default_factory=list)
     rerank_latency_ms: float = 0.0
     crag_latency_ms: float = 0.0
+    reranker_model: Optional[str] = None
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:
@@ -273,9 +275,10 @@ async def internal_knowledge_search(
     rerank_t0 = time.perf_counter()
     reranked = await asyncio.to_thread(rerank_chunks, query, candidates, top_k=top_k)
     rerank_latency_ms = round((time.perf_counter() - rerank_t0) * 1000.0, 2)
+    active_reranker = get_active_reranker_model()
     scores = [float(c.score) for c in reranked]
     top_score = scores[0] if scores else 0.0
-    confidence = classify_confidence(top_score)
+    confidence = classify_confidence(top_score, model_id=active_reranker)
 
     # 5. Low confidence cutoff (reject with uniform fallback string, 0 tokens to LLM)
     if confidence == ConfidenceLevel.LOW:
@@ -287,6 +290,7 @@ async def internal_knowledge_search(
             top_score=top_score if scores else None,
             reranker_scores=scores,
             rerank_latency_ms=rerank_latency_ms,
+            reranker_model=active_reranker,
         )
 
     return SearchResult(
@@ -297,4 +301,5 @@ async def internal_knowledge_search(
         top_score=top_score if scores else None,
         reranker_scores=scores,
         rerank_latency_ms=rerank_latency_ms,
+        reranker_model=active_reranker,
     )

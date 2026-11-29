@@ -54,19 +54,25 @@ class TestSemanticChunkingAndReranking:
         assert len(chunks) >= 2
 
     def test_recalibrated_confidence_thresholds(self):
-        # Sigmoid(0) = 0.50 was previously misclassified as HIGH under 0.35!
-        assert classify_confidence(0.50) == ConfidenceLevel.FUZZY
-        assert classify_confidence(0.69) == ConfidenceLevel.FUZZY
-        assert classify_confidence(0.70) == ConfidenceLevel.HIGH
-        assert classify_confidence(0.40) == ConfidenceLevel.FUZZY
-        assert classify_confidence(0.39) == ConfidenceLevel.LOW
+        # Jina thresholds stay 0.70/0.40 while MiniLM uses calibrated 0.75/0.25
+        assert classify_confidence(0.50, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.FUZZY
+        assert classify_confidence(0.70, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.HIGH
+        assert classify_confidence(0.39, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.LOW
 
-    def test_multilingual_reranker_model_configured(self):
-        assert "multilingual" in settings.RERANKER_MODEL.lower() or "m3" in settings.RERANKER_MODEL.lower()
+        assert classify_confidence(0.75, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.HIGH
+        assert classify_confidence(0.74, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.FUZZY
+        assert classify_confidence(0.25, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.FUZZY
+        assert classify_confidence(0.24, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.LOW
+
+    def test_english_lightweight_reranker_model_configured(self):
+        assert settings.RERANKER_MODEL == "Xenova/ms-marco-MiniLM-L-6-v2"
         reranker_service._reranker_instance = None
+        reranker_service._active_reranker_model = None
         try:
             with patch("backend.services.retrieval.reranker_service.TextCrossEncoder", return_value=MagicMock()) as mock_enc:
                 reranker_service.get_reranker()
             mock_enc.assert_called_once_with(model_name=settings.RERANKER_MODEL, local_files_only=True)
+            assert reranker_service.get_active_reranker_model() == settings.RERANKER_MODEL
         finally:
             reranker_service._reranker_instance = None
+            reranker_service._active_reranker_model = None
