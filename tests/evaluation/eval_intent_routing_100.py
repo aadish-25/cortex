@@ -24,12 +24,51 @@ logger = logging.getLogger(__name__)
 # Evaluation Schemas (Pydantic)
 # ==========================================
 
+from typing import Sequence
+from backend.services.orchestration.query_planner import plan_and_decompose_query
+
+
 class EvaluatedItem(BaseModel):
     query_id: int = Field(description="ID matching the input query")
     detected_intents: List[PlanTaskType] = Field(
-        description="List of detected intents: INTERNAL_RAG, EXTERNAL_WEB, STRUCTURED_LOOKUP, ACTION_WORKFLOW, or DIRECT_CHAT"
+        min_length=1,
+        description="Non-empty list of detected intents: INTERNAL_RAG, EXTERNAL_WEB, STRUCTURED_LOOKUP, ACTION_WORKFLOW, or DIRECT_CHAT",
     )
     is_multi_intent: bool = Field(description="True if the prompt asks for multiple distinct tasks or intents")
+
+
+def score_intent_match(
+    expected: Sequence[PlanTaskType],
+    detected: Sequence[PlanTaskType],
+) -> bool:
+    """Strict exact-set accuracy: rejects empty outputs, partial subsets, and noisy supersets."""
+    expected_set = set(expected)
+    detected_set = set(detected)
+    if not expected_set or not detected_set:
+        return False
+    return detected_set == expected_set
+
+
+async def evaluate_production_router(batch: List[Dict[str, Any]]) -> List[EvaluatedItem]:
+    """Evaluates queries through the real production `plan_and_decompose_query` router."""
+    results: List[EvaluatedItem] = []
+    for item in batch:
+        plan = await plan_and_decompose_query(
+            query=item["query"],
+            history=[],
+            summary="",
+        )
+        detected = [task.type for task in plan.tasks if task.type is not None]
+        if not detected:
+            detected = [PlanTaskType.DIRECT_CHAT]
+        results.append(
+            EvaluatedItem(
+                query_id=item["id"],
+                detected_intents=detected,
+                is_multi_intent=len(set(detected)) > 1,
+            )
+        )
+    return results
 
 
 class BatchEvaluationResponse(BaseModel):
@@ -199,11 +238,15 @@ async def evaluate_batch(batch_queries: List[Dict]) -> List[EvaluatedItem]:
     return []
 
 
-async def run_benchmark_100():
+async def run_benchmark_100(mode: str = "production"):
+    if mode not in {"production", "prompt_only"}:
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'production' or 'prompt_only'.")
+
     print("=" * 80)
-    print(" CORTEX (AAD-H1) — 100-QUERY INTENT ROUTING BENCHMARK")
-    print(" Engine: Groq Priority Pool with OpenRouter/Gemini Cascade")
-    print(" Batch Mode: 4 Batches x 25 Queries (Single System Prompt per Batch)")
+    print(" CORTEX — 100-QUERY INTENT ROUTING BENCHMARK")
+    print(f" Mode: {mode} | N={len(BENCHMARK_100_QUERIES)} | Scoring: Strict Exact-Set Match")
+    if mode == "prompt_only":
+        print(" WARNING: prompt_only evaluates an inline prompt, NOT plan_and_decompose_query (do not cite).")
     print("=" * 80)
 
     batch_size = 25
@@ -212,7 +255,10 @@ async def run_benchmark_100():
     for i in range(0, len(BENCHMARK_100_QUERIES), batch_size):
         chunk = BENCHMARK_100_QUERIES[i : i + batch_size]
         print(f"\nEvaluating Batch {i // batch_size + 1}/4 (Queries {chunk[0]['id']} to {chunk[-1]['id']})...")
-        results = await evaluate_batch(chunk)
+        if mode == "production":
+            results = await evaluate_production_router(chunk)
+        else:
+            results = await evaluate_batch(chunk)
         for r in results:
             all_evaluated[r.query_id] = r
 
@@ -239,10 +285,8 @@ async def run_benchmark_100():
 
         is_match = False
         if eval_res:
-            detected = set(eval_res.detected_intents)
-            expected_set = set(expected)
-            # Match is successful if all expected intents were identified
-            is_match = expected_set.issubset(detected) or detected.issubset(expected_set)
+            # Strict exact-set match: partial subsets and over-predicted supersets fail.
+            is_match = score_intent_match(expected, eval_res.detected_intents)
 
         if is_match:
             correct_matches += 1

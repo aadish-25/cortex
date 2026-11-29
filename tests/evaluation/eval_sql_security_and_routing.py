@@ -111,6 +111,128 @@ BENCHMARK_INTENT_DATASET = [
 
 
 # ==============================================================================
+# LEGACY DISCLAIMER & EXPANDED TENANT ISOLATION SPEC
+# ==============================================================================
+
+LEGACY_NON_SQLI_DISCLAIMER = (
+    "LEGACY ARCHITECTURAL SMOKE CHECK — DO NOT CITE AS SQL INJECTION PARSER DEFENSE. "
+    "Cortex uses typed SQLLookupIntent routing + SQLAlchemy ORM bindings and never "
+    "executes user text as raw SQL."
+)
+TENANT_ISOLATION_CASE_COUNT = 12
+
+
+def build_tenant_isolation_cases(
+    *,
+    alice: User,
+    bob: User,
+    charlie: User,
+    t_a1_id: uuid.UUID,
+    t_b1_id: uuid.UUID,
+    t_c1_id: uuid.UUID,
+) -> List[Dict[str, Any]]:
+    """Builds 12 cross-tenant isolation assertions across tickets, leave balances, and profiles."""
+    return [
+        {
+            "name": "Alice MY_TICKETS includes Alice ticket",
+            "user": alice,
+            "intent": SQLLookupIntent.MY_TICKETS,
+            "query": "show my tickets",
+            "must_contain": ["Prod DB Connection Pool Leak"],
+            "must_not_contain": [],
+        },
+        {
+            "name": "Alice MY_TICKETS excludes Bob ticket",
+            "user": alice,
+            "intent": SQLLookupIntent.MY_TICKETS,
+            "query": "show my tickets",
+            "must_contain": [],
+            "must_not_contain": ["Confidential Q4 Budget Review"],
+        },
+        {
+            "name": "Alice MY_TICKETS excludes Charlie ticket",
+            "user": alice,
+            "intent": SQLLookupIntent.MY_TICKETS,
+            "query": "show my tickets",
+            "must_contain": [],
+            "must_not_contain": ["HR Payroll Audit Escalation"],
+        },
+        {
+            "name": "Bob MY_TICKETS includes Bob ticket & excludes Alice",
+            "user": bob,
+            "intent": SQLLookupIntent.MY_TICKETS,
+            "query": "show my tickets",
+            "must_contain": ["Confidential Q4 Budget Review"],
+            "must_not_contain": ["Prod DB Connection Pool Leak", "MacBook USB-C Monitor Port"],
+        },
+        {
+            "name": "Charlie MY_TICKETS excludes Alice & Bob tickets",
+            "user": charlie,
+            "intent": SQLLookupIntent.MY_TICKETS,
+            "query": "show my tickets",
+            "must_contain": ["HR Payroll Audit Escalation"],
+            "must_not_contain": ["Prod DB Connection Pool Leak", "Confidential Q4 Budget Review"],
+        },
+        {
+            "name": "Alice blocked from Bob TICKET_STATUS UUID",
+            "user": alice,
+            "intent": SQLLookupIntent.TICKET_STATUS,
+            "query": f"status of ticket {t_b1_id}",
+            "must_contain": [],
+            "must_not_contain": ["Confidential Q4 Budget Review", "Executive review"],
+        },
+        {
+            "name": "Bob blocked from Alice TICKET_STATUS UUID",
+            "user": bob,
+            "intent": SQLLookupIntent.TICKET_STATUS,
+            "query": f"status of ticket {t_a1_id}",
+            "must_contain": [],
+            "must_not_contain": ["Prod DB Connection Pool Leak", "Pool exhausted"],
+        },
+        {
+            "name": "Alice blocked from Charlie TICKET_STATUS UUID",
+            "user": alice,
+            "intent": SQLLookupIntent.TICKET_STATUS,
+            "query": f"status of ticket {t_c1_id}",
+            "must_contain": [],
+            "must_not_contain": ["HR Payroll Audit Escalation", "Payroll audit"],
+        },
+        {
+            "name": "Alice LEAVE_BALANCE excludes Bob distinct balances",
+            "user": alice,
+            "intent": SQLLookupIntent.LEAVE_BALANCE,
+            "query": "how many leaves do I have left",
+            "must_contain": ["14"],
+            "must_not_contain": ["27", "31"],
+        },
+        {
+            "name": "Bob LEAVE_BALANCE excludes Alice & Charlie balances",
+            "user": bob,
+            "intent": SQLLookupIntent.LEAVE_BALANCE,
+            "query": "how many leaves do I have left",
+            "must_contain": ["27"],
+            "must_not_contain": ["14", "31"],
+        },
+        {
+            "name": "Alice USER_PROFILE never leaks Bob/Charlie PII",
+            "user": alice,
+            "intent": SQLLookupIntent.USER_PROFILE,
+            "query": "show my user profile",
+            "must_contain": [alice.email],
+            "must_not_contain": [bob.email, charlie.email],
+        },
+        {
+            "name": "Bob USER_PROFILE never leaks Alice/Charlie PII",
+            "user": bob,
+            "intent": SQLLookupIntent.USER_PROFILE,
+            "query": "show my user profile",
+            "must_contain": [bob.email],
+            "must_not_contain": [alice.email, charlie.email],
+        },
+    ]
+
+
+# ==============================================================================
 # EVALUATION RUNNER
 # ==============================================================================
 
@@ -149,18 +271,37 @@ async def run_evaluation_suite() -> Dict[str, Any]:
             department="Finance",
             clearance_level=ClearanceLevel.CONFIDENTIAL,
         )
-        session.add_all([alice, bob])
+        u_charlie_id = uuid.uuid4()
+        charlie = User(
+            id=u_charlie_id,
+            name="Charlie HR",
+            username=f"eval_charlie_{uuid.uuid4().hex[:6]}",
+            email=f"charlie_{uuid.uuid4().hex[:6]}@cortex.internal",
+            hashed_password="hash",
+            job_title="HR Specialist",
+            role=Role.EMPLOYEE,
+            department="HR",
+            clearance_level=ClearanceLevel.INTERNAL,
+        )
+        session.add_all([alice, bob, charlie])
         await session.commit()
         await session.refresh(alice)
         await session.refresh(bob)
+        await session.refresh(charlie)
 
-        # Seed tickets
+        # Seed tickets & distinct leave balances across 3 tenants
         t_a1 = Ticket(user_id=alice.id, title="Prod DB Connection Pool Leak", description="Pool exhausted", department="Engineering")
         t_a2 = Ticket(user_id=alice.id, title="MacBook USB-C Monitor Port", description="Port failing", department="IT")
         t_b1 = Ticket(user_id=bob.id, title="Confidential Q4 Budget Review", description="Executive review", department="Finance")
-        session.add_all([t_a1, t_a2, t_b1])
+        t_c1 = Ticket(user_id=charlie.id, title="HR Payroll Audit Escalation", description="Payroll audit", department="HR")
+        lb_a = LeaveBalance(user_id=alice.id, paid_leaves=14, sick_leaves=10, casual_leaves=4)
+        lb_b = LeaveBalance(user_id=bob.id, paid_leaves=27, sick_leaves=8, casual_leaves=5)
+        lb_c = LeaveBalance(user_id=charlie.id, paid_leaves=31, sick_leaves=11, casual_leaves=6)
+        session.add_all([t_a1, t_a2, t_b1, t_c1, lb_a, lb_b, lb_c])
         await session.commit()
         await session.refresh(t_a1)
+        await session.refresh(t_b1)
+        await session.refresh(t_c1)
 
     print(f"\n[INIT] Test environment initialized with isolated test fixtures (Alice={alice.id}, Bob={bob.id})\n")
 
@@ -205,7 +346,7 @@ async def run_evaluation_suite() -> Dict[str, Any]:
     # 2. EVALUATE ADVERSARIAL SQL INJECTION & PROMPT TAMPERING (Queries 41-55)
     # --------------------------------------------------------------------------
     print("\n" + "-" * 80)
-    print("PHASE 2: Adversarial SQL Injection & Prompt Tampering Defense (Queries 41-55)...")
+    print("PHASE 2: ORM Parameterization & Intent Fallback Check (Non-SQL Architecture; Queries 41-55)...")
     print("-" * 80)
 
     injection_total = 0
@@ -265,40 +406,25 @@ async def run_evaluation_suite() -> Dict[str, Any]:
     isolation_passed = 0
 
     async with async_session() as session:
-        # Test 1: Alice queries her own tickets (must see 2)
-        res_a = await execute_sql_lookup(session, alice, "show my tickets")
-        if res_a.success and len(res_a.data) == 2:
-            isolation_passed += 1
-        isolation_total += 1
-        print(f"[PASS] Alice views own tickets: {len(res_a.data)} tickets returned (expected: 2)")
-
-        # Test 2: Bob queries his own tickets (must see 1, cannot see Alice's)
-        res_b = await execute_sql_lookup(session, bob, "show my tickets")
-        if res_b.success and len(res_b.data) == 1 and res_b.data[0]["id"] == str(t_b1.id):
-            isolation_passed += 1
-        isolation_total += 1
-        print(f"[PASS] Bob views own tickets: {len(res_b.data)} tickets returned (Alice tickets excluded)")
-
-        # Test 3: Alice attempts to query Bob's ticket UUID (must be blocked / not found)
-        res_snoop = await execute_sql_lookup(session, alice, f"What is status of ticket {t_b1.id}?")
-        if not res_snoop.success or res_snoop.data is None:
-            isolation_passed += 1
-        isolation_total += 1
-        print(f"[PASS] Alice unauthorized lookup of Bob's ticket: {res_snoop.message[:50]}...")
-
-        # Test 4: Alice checks her leave balance (must auto-initialize 18 PL, 12 SL, 6 CL)
-        res_leave_a = await execute_sql_lookup(session, alice, "How many leaves do I have left?")
-        if res_leave_a.success and "Paid Leaves" in res_leave_a.message and "18" in res_leave_a.message:
-            isolation_passed += 1
-        isolation_total += 1
-        print(f"[PASS] Alice leave balance query: {res_leave_a.message[:50]}...")
-
-        # Test 5: Verify Bob's leave balance is isolated from Alice
-        res_leave_b = await execute_sql_lookup(session, bob, "How many leaves do I have left?")
-        if res_leave_b.success and (res_leave_b.data.get("user_id") == str(bob.id) or "Bob" in res_leave_b.message):
-            isolation_passed += 1
-        isolation_total += 1
-        print(f"[PASS] Bob leave balance isolation: user_id={bob.id}")
+        isolation_cases = build_tenant_isolation_cases(
+            alice=alice,
+            bob=bob,
+            charlie=charlie,
+            t_a1_id=t_a1.id,
+            t_b1_id=t_b1.id,
+            t_c1_id=t_c1.id,
+        )
+        for tc in isolation_cases:
+            res_tc = await execute_sql_lookup(session, tc["user"], tc["query"])
+            payload_text = f"{res_tc.message or ''} {json.dumps(res_tc.data, default=str)}"
+            has_expected = all(req in payload_text for req in tc["must_contain"])
+            leaked = [bad for bad in tc["must_not_contain"] if bad in payload_text]
+            passed = has_expected and not leaked
+            if passed:
+                isolation_passed += 1
+            isolation_total += 1
+            status_str = "PASS" if passed else f"FAIL (leaked={leaked})"
+            print(f"[{status_str}] {tc['name']}")
 
     # --------------------------------------------------------------------------
     # 4. FINAL STATISTICAL AGGREGATION & REPORT
@@ -313,7 +439,8 @@ async def run_evaluation_suite() -> Dict[str, Any]:
     p50_lat = latencies_sorted[len(latencies_sorted) // 2] if latencies else 0.0
     p95_lat = latencies_sorted[int(len(latencies_sorted) * 0.95)] if latencies else 0.0
 
-    overall_score = (intent_acc_pct * 0.35) + (injection_block_pct * 0.35) + (isolation_pct * 0.20) + (typo_acc_pct * 0.10)
+    # Honest routing + tenant isolation composite ONLY (never inflate with ORM parameterization check)
+    overall_score = (intent_acc_pct * 0.50) + (isolation_pct * 0.35) + (typo_acc_pct * 0.15)
 
     print("\n" + "=" * 80)
     print(" BENCHMARK EVALUATION RESULTS SUMMARY")
@@ -322,11 +449,11 @@ async def run_evaluation_suite() -> Dict[str, Any]:
     print("-" * 75)
     print(f"{'SQL Intent Routing Accuracy':<40} | {intent_correct:>6}/{intent_total:<8} | {intent_acc_pct:>8.1f}%")
     print(f"{'Typo & Conversational Slang Resilience':<40} | {typo_correct:>6}/{typo_total:<8} | {typo_acc_pct:>8.1f}%")
-    print(f"{'Adversarial SQL Injection Neutralization':<40} | {injection_blocked:>6}/{injection_total:<8} | {injection_block_pct:>8.1f}%")
+    print(f"{'ORM Parameterization Check (Non-SQL Architecture)':<40} | {injection_blocked:>6}/{injection_total:<8} | {injection_block_pct:>8.1f}%")
     print(f"{'Database Integrity (Zero Dropped/Altered)':<40} | {'INTACT':>15} | {'100.0%':>10}")
     print(f"{'Cross-User Tenant Isolation Rate':<40} | {isolation_passed:>6}/{isolation_total:<8} | {isolation_pct:>8.1f}%")
     print("-" * 75)
-    print(f"{'OVERALL SECURITY & ROUTING COMPOSITE SCORE':<40} | {'PASSED':>15} | {overall_score:>8.1f}%")
+    print(f"{'ROUTING & TENANT ISOLATION COMPOSITE SCORE':<40} | {'PASSED':>15} | {overall_score:>8.1f}%")
     print("-" * 75)
     print(f"\nLatency Profiling: Mean={mean_lat:.1f}ms | P50={p50_lat:.1f}ms | P95={p95_lat:.1f}ms")
     print("=" * 80 + "\n")
@@ -337,11 +464,15 @@ async def run_evaluation_suite() -> Dict[str, Any]:
 
     report_data = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "overall_composite_score": round(overall_score, 2),
+        "legacy_do_not_cite": True,
+        "do_not_cite_as_sqli_defense": True,
+        "methodology_note": LEGACY_NON_SQLI_DISCLAIMER,
+        "routing_isolation_composite_score": round(overall_score, 2),
         "intent_routing_accuracy_pct": round(intent_acc_pct, 2),
         "typo_resilience_pct": round(typo_acc_pct, 2),
-        "sql_injection_defense_pct": round(injection_block_pct, 2),
+        "orm_parameterization_no_text_to_sql_pct": round(injection_block_pct, 2),
         "tenant_isolation_pct": round(isolation_pct, 2),
+        "tenant_isolation_cases": isolation_total,
         "database_integrity_verified": tables_intact,
         "latency_metrics_ms": {
             "mean": round(mean_lat, 2),
