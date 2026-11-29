@@ -2,6 +2,7 @@ import asyncio
 import base64
 import itertools
 import logging
+import re
 from typing import Any, Dict, List, Optional
 import httpx
 
@@ -13,6 +14,13 @@ from backend.models.enums import TicketPriority, TicketTaxonomy
 logger = logging.getLogger(__name__)
 
 _MOCK_ISSUE_SEQ = itertools.count(901)
+_MOCK_ISSUES_BY_TICKET_ID: Dict[str, Dict[str, Any]] = {}
+
+
+def idempotency_label_for_ticket(ticket_id: str) -> str:
+    """Builds a Jira-safe deterministic label encoding the internal Ticket UUID."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(ticket_id).strip().lower())
+    return f"cortex-ticket-{clean_id}"
 
 # Default department to Jira Project Key routing
 DEPARTMENT_PROJECT_MAP: Dict[str, str] = {
@@ -48,6 +56,7 @@ def build_adf_description(
     taxonomy_tier: TicketTaxonomy,
     priority: TicketPriority,
     domain_fields: Optional[Dict[str, Any]] = None,
+    ticket_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Constructs a compliant Atlassian Document Format (ADF) payload
@@ -111,12 +120,17 @@ def build_adf_description(
         content.append({"type": "bulletList", "content": list_items})
 
     # Footer
+    footer_text = (
+        f"— Auto-generated & confirmed via Cortex HITL ActionDraft Engine (Cortex-Ticket: {ticket_id})"
+        if ticket_id
+        else "— Auto-generated & confirmed via Cortex HITL ActionDraft Engine"
+    )
     content.append({
         "type": "paragraph",
         "content": [
             {
                 "type": "text",
-                "text": "— Auto-generated & confirmed via Cortex HITL ActionDraft Engine",
+                "text": footer_text,
                 "marks": [{"type": "em"}],
             }
         ],
@@ -277,6 +291,57 @@ class JiraService:
             logger.warning("Error fetching issue types for project %s: %s", project_key, e)
         return ["Task", "Bug"]
 
+    async def find_issue_by_ticket_id(
+        self,
+        ticket_id: str,
+        project_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Looks up an already-created Jira issue by deterministic Cortex ticket UUID tag."""
+        safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "", str(ticket_id).strip())
+        if not safe_tid:
+            return None
+
+        label = idempotency_label_for_ticket(safe_tid)
+        project_clause = f'project = "{project_key}" AND ' if project_key else ""
+        primary_jql = f'{project_clause}(labels = "{label}" OR description ~ "{safe_tid}")'
+        fallback_jql = f'{project_clause}description ~ "{safe_tid}"'
+
+        async def _run_search(jql: str) -> Dict[str, Any]:
+            params = {"jql": jql, "fields": "summary,labels,issuetype", "maxResults": 1}
+            try:
+                return await self._make_request("GET", "/rest/api/3/search/jql", params=params)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "HTTP 404" in msg or "HTTP 410" in msg:
+                    return await self._make_request("GET", "/rest/api/3/search", params=params)
+                raise
+
+        try:
+            resp = await _run_search(primary_jql)
+        except RuntimeError as exc:
+            if "HTTP 400" in str(exc):
+                resp = await _run_search(fallback_jql)
+            else:
+                raise
+
+        issues = resp.get("issues") or []
+        if not issues:
+            return None
+        issue = issues[0]
+        issue_key = issue.get("key")
+        if not issue_key:
+            return None
+        fields = issue.get("fields") or {}
+        issue_type_obj = fields.get("issuetype") or {}
+        return {
+            "key": issue_key,
+            "id": issue.get("id"),
+            "url": f"{self.base_url}/browse/{issue_key}",
+            "project_key": project_key or str(issue_key).split("-")[0],
+            "issue_type": issue_type_obj.get("name", "Task") if isinstance(issue_type_obj, dict) else "Task",
+            "idempotent_hit": True,
+        }
+
     async def create_issue(
         self,
         department: str,
@@ -288,24 +353,43 @@ class JiraService:
         priority: TicketPriority = TicketPriority.MEDIUM,
         domain_fields: Optional[Dict[str, Any]] = None,
         project_key_override: Optional[str] = None,
+        ticket_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Creates an issue in the appropriate Jira department queue using ADF formatting.
-        Returns dict containing: 'key', 'id', 'url', 'project_key', 'issue_type'.
+        When `ticket_id` is supplied, tags the issue and performs a pre-create JQL lookup
+        so retries and crash recovery remain idempotent.
         """
         project_key = project_key_override or self.resolve_project_key(department)
+        clean_ticket_id = str(ticket_id).strip() if ticket_id else None
 
-        # In mock / test environment when credentials are dummy, return unique simulated response
+        # In mock / test environment when credentials are dummy, return idempotent simulated response
         if is_test_environment() and (not self.is_configured or self.token == "mock_token"):
+            if clean_ticket_id and clean_ticket_id in _MOCK_ISSUES_BY_TICKET_ID:
+                return dict(_MOCK_ISSUES_BY_TICKET_ID[clean_ticket_id])
             seq = next(_MOCK_ISSUE_SEQ)
             mock_key = f"{project_key}-{seq}"
-            return {
+            mock_res = {
                 "key": mock_key,
                 "id": str(90000 + seq),
                 "url": f"https://mock-jira.atlassian.net/browse/{mock_key}",
                 "project_key": project_key,
                 "issue_type": "Task",
             }
+            if clean_ticket_id:
+                _MOCK_ISSUES_BY_TICKET_ID[clean_ticket_id] = dict(mock_res)
+            return mock_res
+
+        if clean_ticket_id:
+            existing_issue = await self.find_issue_by_ticket_id(clean_ticket_id, project_key=project_key)
+            if existing_issue:
+                logger.info(
+                    "Found existing Jira ticket %s for ticket_id=%s; skipping duplicate create.",
+                    existing_issue["key"],
+                    clean_ticket_id,
+                )
+                return existing_issue
+
         available_types = await self.get_project_issue_types(project_key)
         issue_type_name = self.resolve_issue_type(taxonomy_tier, available_types)
 
@@ -318,30 +402,69 @@ class JiraService:
             taxonomy_tier=taxonomy_tier,
             priority=priority,
             domain_fields=domain_fields,
+            ticket_id=clean_ticket_id,
         )
 
         jira_priority_name = JIRA_PRIORITY_MAP.get(priority, "Medium")
 
-        payload: Dict[str, Any] = {
-            "fields": {
-                "project": {"key": project_key},
-                "summary": title,
-                "description": adf_description,
-                "issuetype": {"name": issue_type_name},
-                "priority": {"name": jira_priority_name},
-            }
+        fields_payload: Dict[str, Any] = {
+            "project": {"key": project_key},
+            "summary": title,
+            "description": adf_description,
+            "issuetype": {"name": issue_type_name},
+            "priority": {"name": jira_priority_name},
         }
+        payload: Dict[str, Any] = {"fields": fields_payload}
+        if clean_ticket_id:
+            fields_payload["labels"] = [idempotency_label_for_ticket(clean_ticket_id)]
+            payload["properties"] = [
+                {"key": "cortex_ticket_id", "value": {"ticket_id": clean_ticket_id}}
+            ]
 
-        try:
-            resp = await self._make_request("POST", "/rest/api/3/issue", json_data=payload)
-        except RuntimeError as e:
-            # Some team-managed projects do not support custom priority field in creation payload
-            if "priority" in str(e).lower():
-                logger.info("Retrying issue creation without priority field for project %s", project_key)
-                del payload["fields"]["priority"]
-                resp = await self._make_request("POST", "/rest/api/3/issue", json_data=payload)
-            else:
-                raise
+        resp: Optional[Dict[str, Any]] = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(2 if clean_ticket_id else 1):
+            if attempt > 0 and clean_ticket_id:
+                existing_after_err = await self.find_issue_by_ticket_id(clean_ticket_id, project_key=project_key)
+                if existing_after_err:
+                    return existing_after_err
+            try:
+                # Single-shot POST per loop iteration so transport failures trigger JQL lookup before retrying.
+                for _ in range(4):
+                    try:
+                        resp = await self._make_request(
+                            "POST",
+                            "/rest/api/3/issue",
+                            json_data=payload,
+                            max_retries=1,
+                        )
+                        break
+                    except RuntimeError as e:
+                        err_lower = str(e).lower()
+                        stripped = False
+                        if "priority" in err_lower and "priority" in payload["fields"]:
+                            logger.info("Retrying issue creation without priority field for project %s", project_key)
+                            del payload["fields"]["priority"]
+                            stripped = True
+                        if "labels" in err_lower and "labels" in payload["fields"]:
+                            logger.info("Retrying issue creation without labels field for project %s", project_key)
+                            del payload["fields"]["labels"]
+                            stripped = True
+                        if "properties" in err_lower and "properties" in payload:
+                            logger.info("Retrying issue creation without properties field for project %s", project_key)
+                            del payload["properties"]
+                            stripped = True
+                        if not stripped:
+                            raise
+                if resp is not None:
+                    break
+            except RuntimeError as e:
+                last_exc = e
+                if not clean_ticket_id or attempt == 1:
+                    raise
+
+        if resp is None:
+            raise last_exc or RuntimeError("Failed to create Jira issue")
 
         issue_key = resp.get("key")
         issue_id = resp.get("id")

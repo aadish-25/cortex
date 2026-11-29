@@ -376,6 +376,7 @@ class ActionEngine:
                 priority=payload.priority,
                 domain_fields=payload.domain_fields,
                 project_key_override=payload.project_key,
+                ticket_id=str(ticket.id),
             )
             raw_key = jira_res.get("key")
             jira_url = jira_res.get("url")
@@ -390,7 +391,7 @@ class ActionEngine:
             jira_url = None
             ticket_status = TicketStatus.OUTBOX_PENDING
 
-        # 5. Finalize Ticket & Draft state in PostgreSQL
+        # 5. Finalize Ticket & Draft state atomically in PostgreSQL
         ticket.status = ticket_status
         ticket.jira_key = jira_key
         session.add(ticket)
@@ -419,7 +420,18 @@ class ActionEngine:
         )
         session.add(audit_log)
 
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            # Outbox worker may have concurrently completed this ticket via crash recovery.
+            existing_res = await session.execute(select(Ticket).where(Ticket.draft_id == draft_id))
+            existing_ticket = existing_res.scalar_one_or_none()
+            draft_res = await session.execute(select(ActionDraft).where(ActionDraft.id == draft_id))
+            refreshed_draft = draft_res.scalar_one_or_none()
+            if existing_ticket and refreshed_draft:
+                return existing_ticket, self._to_response(refreshed_draft)
+            raise
         await session.refresh(ticket)
         await session.refresh(draft)
 
