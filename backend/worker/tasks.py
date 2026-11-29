@@ -59,24 +59,57 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
                 source = read_stored_source_file(doc.storage_path)  # type: ignore[arg-type]
                 sections = parse_file(doc.filename, source)
                 await record_document_processing_log(session, doc.id, "parse", "COMPLETED", f"Parsed {len(sections)} source sections.")
+                client = get_qdrant_client()
+                doc_filter = models.Filter(
+                    must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc.id)))]
+                )
+                existing_points = []
+                scroll_offset = None
+                while True:
+                    page_points, scroll_offset = client.scroll(
+                        collection_name=settings.QDRANT_COLLECTION,
+                        scroll_filter=doc_filter,
+                        with_payload=["version", "is_live"],
+                        with_vectors=False,
+                        limit=256,
+                        offset=scroll_offset,
+                    )
+                    existing_points.extend(page_points)
+                    if not scroll_offset:
+                        break
+
+                has_live_vectors = any(bool((pt.payload or {}).get("is_live")) for pt in existing_points)
+                max_existing_version = max(
+                    (int((pt.payload or {}).get("version") or 0) for pt in existing_points if (pt.payload or {}).get("version") is not None),
+                    default=0,
+                )
+
+                # Stage into a strictly higher version whenever live vectors already exist
+                # so current is_live=True passages remain searchable until activation flips.
+                target_version = (
+                    max(doc.version, max_existing_version) + 1
+                    if (doc.is_live or has_live_vectors)
+                    else doc.version
+                )
                 chunks = chunk_sections(
                     sections=sections,
                     title=doc.title,
-                    version=doc.version,
+                    version=target_version,
                     department=doc.department,
                 )
                 if not chunks:
                     raise ValueError("Document parser produced no indexable content")
                 await record_document_processing_log(session, doc.id, "chunk", "COMPLETED", f"Prepared {len(chunks)} chunks for indexing.")
 
-                client = get_qdrant_client()
+                # Remove only non-live staged leftovers for target_version; never delete live vectors pre-activation.
                 client.delete(
                     collection_name=settings.QDRANT_COLLECTION,
                     points_selector=models.FilterSelector(
                         filter=models.Filter(
                             must=[
                                 models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc.id))),
-                                models.FieldCondition(key="version", match=models.MatchValue(value=doc.version)),
+                                models.FieldCondition(key="version", match=models.MatchValue(value=target_version)),
+                                models.FieldCondition(key="is_live", match=models.MatchValue(value=False)),
                             ]
                         )
                     ),
@@ -84,7 +117,7 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
                 indexed = index_document_chunks(
                     client=client,
                     document_id=doc.id,
-                    version=doc.version,
+                    version=target_version,
                     department=doc.department,
                     clearance_level=doc.clearance_level,
                     chunks=chunks,
@@ -93,13 +126,17 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
                 if indexed <= 0:
                     raise ValueError("No document chunks were indexed")
                 await record_document_processing_log(session, doc.id, "vector_index", "COMPLETED", f"Indexed {indexed} chunks into Qdrant.")
-                activate_document_version(client, doc.id, doc.version)
+                activate_document_version(client, doc.id, target_version)
+                if target_version != doc.version:
+                    doc.version = target_version
+                    session.add(doc)
+                    await session.commit()
                 await finalize_document_activation(session, doc.id, qdrant_client=client)
                 await record_document_processing_log(session, doc.id, "activation", "COMPLETED", "Document version is active and prior vectors are inactive.")
                 return {
                     "status": "COMPLETED",
                     "doc_id": doc_id_str,
-                    "version": doc.version,
+                    "version": target_version,
                     "chunks_indexed": indexed,
                 }
             except Exception as exc:

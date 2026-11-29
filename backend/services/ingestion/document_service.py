@@ -226,22 +226,36 @@ async def mark_document_failed(
     res = await session.execute(stmt)
     doc = res.scalars().first()
     if doc:
+        was_live = bool(doc.is_live)
         doc.status = DocumentStatus.UPDATE_FAILED
-        doc.is_live = False
+        doc.is_live = was_live
         doc.updated_at = datetime.now(timezone.utc)
         session.add(doc)
         await session.commit()
-        # SQL failure state alone is insufficient: Qdrant applies its own is_live filter.
+        # Preserve already-live vectors on reindex failure while cleaning any staged is_live=False chunks.
         try:
             from backend.db.qdrant import get_qdrant_client
             client = get_qdrant_client()
-            client.set_payload(
-                collection_name=settings.QDRANT_COLLECTION,
-                payload={"is_live": False},
-                points=models.Filter(
-                    must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc.id)))]
-                ),
-            )
+            if was_live:
+                client.delete(
+                    collection_name=settings.QDRANT_COLLECTION,
+                    points_selector=models.FilterSelector(
+                        filter=models.Filter(
+                            must=[
+                                models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc.id))),
+                                models.FieldCondition(key="is_live", match=models.MatchValue(value=False)),
+                            ]
+                        )
+                    ),
+                )
+            else:
+                client.set_payload(
+                    collection_name=settings.QDRANT_COLLECTION,
+                    payload={"is_live": False},
+                    points=models.Filter(
+                        must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc.id)))]
+                    ),
+                )
         except Exception:
             logger.exception("Could not quarantine failed document vectors document_id=%s", doc.id)
         safe_error = str(error_message)[:900]

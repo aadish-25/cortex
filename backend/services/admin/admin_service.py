@@ -302,31 +302,20 @@ async def trigger_document_reindex(
     if not has_stored_source_file(doc.storage_path):
         raise ValueError("Original file is unavailable; this document must be uploaded again before it can be reindexed.")
 
+    was_live = bool(doc.is_live)
     doc.status = DocumentStatus.UPDATING
-    doc.is_live = False
+    doc.is_live = was_live
     session.add(doc)
     await session.commit()
-    await record_document_processing_log(session, doc.id, "reindex", "QUEUED", "Administrator requested document reindexing.")
+    await record_document_processing_log(
+        session,
+        doc.id,
+        "reindex",
+        "QUEUED",
+        "Administrator requested zero-downtime document reindexing." if was_live else "Administrator requested document reindexing.",
+    )
 
-    # Quarantine existing vectors before rebuilding; never leave stale content searchable.
-    try:
-        from backend.db.qdrant import get_qdrant_client
-        from qdrant_client import models
-        get_qdrant_client().set_payload(
-            collection_name=settings.QDRANT_COLLECTION,
-            payload={"is_live": False},
-            points=models.Filter(
-                must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc_id)))]
-            ),
-        )
-    except Exception as exc:
-        logger.exception("Could not quarantine vectors before reindex")
-        doc.status = DocumentStatus.UPDATE_FAILED
-        session.add(doc)
-        await session.commit()
-        raise ValueError("Vector store could not quarantine the existing version; reindex was not queued") from exc
-
-    # Enqueue re-ingestion via Celery.
+    # Enqueue re-ingestion via Celery while keeping any existing live vectors searchable.
     try:
         from backend.worker.tasks import reindex_document_task
         reindex_document_task.delay(str(doc_id))
@@ -335,6 +324,7 @@ async def trigger_document_reindex(
         logger.warning("Celery reindex enqueue failed: %s", exc)
         queued = False
         doc.status = DocumentStatus.UPDATE_FAILED
+        doc.is_live = was_live
         session.add(doc)
         await session.commit()
         from backend.services.ingestion.document_service import record_document_processing_log

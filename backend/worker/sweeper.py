@@ -179,17 +179,20 @@ async def run_reconciliation_sweeper(
             await session.commit()
 
         # -------------------------------------------------------------------
-        # 2. Reverse Pass: Qdrant Vectors -> Active SQL Document Existence
-        #    Uses paginated scroll to avoid loading all points into memory at once.
+        # 2. Reverse Pass: Qdrant Vectors -> Live SQL Document Existence
+        #    Keep live vectors belonging to zero-downtime UPDATING docs protected.
         # -------------------------------------------------------------------
         try:
+            live_stmt = select(Document.id).where(Document.is_live == True)  # noqa: E712
+            live_res = await session.execute(live_stmt)
+            live_doc_ids: Set[str] = {str(did) for did in live_res.scalars().all()}
             all_points = await _scroll_all_points(qdrant_client, settings.QDRANT_COLLECTION)
 
             orphan_ids: List[str] = []
             for point in all_points:
                 payload = point.payload or {}
                 doc_id = payload.get("doc_id") or payload.get("document_id")
-                if doc_id and str(doc_id) not in active_doc_ids:
+                if doc_id and str(doc_id) not in live_doc_ids:
                     orphan_ids.append(str(point.id))
 
             if orphan_ids:
