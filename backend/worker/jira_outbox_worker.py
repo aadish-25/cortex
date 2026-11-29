@@ -113,25 +113,33 @@ async def drain_jira_outbox(
 
         jira_res: Optional[Dict[str, Any]] = None
         last_exc: Optional[Exception] = None
-        for attempt in range(max_retries):
-            try:
-                jira_res = await jira_service.create_issue(
-                    department=ticket.department,
-                    title=ticket.title,
-                    description=ticket.description,
-                    requester_name=requester_name,
-                    requester_email=requester_email,
-                    taxonomy_tier=taxonomy_tier,
-                    priority=priority,
-                    domain_fields=domain_fields,
-                    project_key_override=project_key_override,
-                )
-                break
-            except Exception as exc:
-                last_exc = exc
-                if attempt < max_retries - 1:
-                    delay = base_delay * (2 ** attempt)
-                    await asyncio.sleep(delay)
+        if ticket.jira_key:
+            raw_existing = ticket.jira_key.removeprefix("Jira-")
+            jira_res = {
+                "key": raw_existing,
+                "url": f"{jira_service.base_url}/browse/{raw_existing}" if jira_service.base_url else None,
+            }
+        else:
+            for attempt in range(max_retries):
+                try:
+                    jira_res = await jira_service.create_issue(
+                        department=ticket.department,
+                        title=ticket.title,
+                        description=ticket.description,
+                        requester_name=requester_name,
+                        requester_email=requester_email,
+                        taxonomy_tier=taxonomy_tier,
+                        priority=priority,
+                        domain_fields=domain_fields,
+                        project_key_override=project_key_override,
+                        ticket_id=str(ticket.id),
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < max_retries - 1:
+                        delay = base_delay * (2 ** attempt)
+                        await asyncio.sleep(delay)
 
         if jira_res and jira_res.get("key"):
             raw_key = str(jira_res["key"])
