@@ -57,7 +57,7 @@ class TestWeightedRRFAndCalibration:
 
         high_chunk = ScoredChunk(
             chunk_id="p1",
-            text="Meal allowance ₹2,500 and hotel up to ₹6,500 in Bengaluru.",
+            text="**Daily Meal Allowance:** **₹2,500 per day** and hotel up to ₹6,500 in Bengaluru.",
             citation="[Engineering Department Travel and Technical Offsite Policy]",
             section="Allowances",
             department="Engineering",
