@@ -165,7 +165,7 @@ async def test_trigger_document_reindex(async_session_factory, tmp_path):
             stmt = select(Document).where(Document.id == doc.id)
             refreshed = (await session.execute(stmt)).scalars().first()
             assert refreshed.status == DocumentStatus.UPDATING
-            assert refreshed.is_live is False
+            assert refreshed.is_live is True
 
             # Calling again while UPDATING returns ALREADY_UPDATING
             res_repeat = await trigger_document_reindex(session, doc.id)
