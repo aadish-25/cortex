@@ -1,14 +1,14 @@
 """
-Citation Entailment Verifier
+Citation Lexical & Factual Grounding Verifier
 
 Verifies post-synthesis that every inline citation anchor `[N]` in the assistant response
-references a valid retrieved evidence chunk and is substantiated by lexical/numeric
-overlap between the citing claim sentence and chunk `N`'s text.
+references a valid retrieved evidence chunk and is substantiated by lexical overlap plus
+numeric and named-entity grounding against chunk `N`'s passage text.
 """
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Set
 
 _STOPWORDS: Set[str] = {
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
@@ -21,7 +21,13 @@ _STOPWORDS: Set[str] = {
     "will", "with", "would", "you", "your",
 }
 
+_CURRENCY_ABBREV_WORDS: Set[str] = {"rs"}
 _CITATION_BRACKET_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_HEADER_PREFIX_RE = re.compile(r"^\[Document:[^\]]+\]\s*")
+_NUMBER_RE = re.compile(r"(?<![a-zA-Z0-9.])(\d+(?:\.\d+)?)(?=(?:[xX%]|st|nd|rd|th)?(?:\b|-)|$)")
+_ACRONYM_ENTITY_RE = re.compile(r"\b[A-Z][A-Z0-9-]{1,}\b")
+_CAMEL_CASE_RE = re.compile(r"^[A-Z][a-z]+[A-Z][a-zA-Z0-9]*$")
+_CAPITALIZED_WORD_RE = re.compile(r"\b[A-Z][a-zA-Z0-9'-]{1,}\b")
 
 
 @dataclass
@@ -42,13 +48,56 @@ class CitationVerificationResult:
         }
 
 
-def _tokenize_for_entailment(text: str) -> Set[str]:
+def _tokenize_for_grounding(text: str) -> Set[str]:
     """Extracts normalized lowercase content tokens, stripping numeric commas (e.g., 2,500 -> 2500)."""
     if not text:
         return set()
     normalized = re.sub(r"(?<=\d),(?=\d)", "", text.lower())
     raw_tokens = re.findall(r"[a-z0-9]+", normalized)
     return {tok for tok in raw_tokens if len(tok) >= 2 and tok not in _STOPWORDS}
+
+
+def _extract_normalized_numbers(text: str) -> Set[str]:
+    """Extracts canonical numeric values (e.g. '2,500.00' -> '2500', '1.5x' -> '1.5')."""
+    if not text:
+        return set()
+    normalized = re.sub(r"(?<=\d),(?=\d)", "", text)
+    nums: Set[str] = set()
+    for raw in _NUMBER_RE.findall(normalized):
+        val = raw.rstrip("0").rstrip(".") if "." in raw else raw
+        nums.add(val or "0")
+    return nums
+
+
+def _extract_named_entities(claim_text: str) -> Set[str]:
+    """Extracts acronyms, CamelCase terms, and mid-sentence capitalized proper entities."""
+    if not claim_text:
+        return set()
+    entities: Set[str] = set()
+    for acr in _ACRONYM_ENTITY_RE.findall(claim_text):
+        cleaned = acr.strip("-").lower()
+        if cleaned and cleaned not in _STOPWORDS and cleaned not in _CURRENCY_ABBREV_WORDS:
+            entities.add(cleaned)
+
+    for idx, match in enumerate(_CAPITALIZED_WORD_RE.finditer(claim_text)):
+        token = match.group(0).strip("-'")
+        lower = token.lower()
+        if lower in _STOPWORDS or lower in _CURRENCY_ABBREV_WORDS:
+            continue
+        is_sentence_start = idx == 0 and match.start() == 0
+        if is_sentence_start and not _CAMEL_CASE_RE.match(token) and not token.isupper():
+            continue
+        entities.add(lower)
+    return entities
+
+
+def _extract_chunk_body(chunk: Dict[str, Any]) -> str:
+    """Returns passage body text excluding structural `[Document: ...]` version headers."""
+    body = str(chunk.get("text") or "").strip()
+    if body:
+        return body
+    stamped = str(chunk.get("stamped_content") or "").strip()
+    return _HEADER_PREFIX_RE.sub("", stamped).strip()
 
 
 def _split_claims(answer_text: str) -> List[str]:
@@ -66,11 +115,13 @@ def _split_claims(answer_text: str) -> List[str]:
 def verify_citations(
     answer_text: str,
     evidence_chunks: List[Dict[str, Any]],
-    overlap_threshold: float = 0.20,
+    overlap_threshold: float = 0.35,
 ) -> CitationVerificationResult:
     """
-    Extracts every `[N]` citation anchor from claim sentences and checks token-level
-    support against `evidence_chunks[anchor == N]`.
+    Extracts every `[N]` citation anchor from claim sentences and checks:
+      1. Token containment >= `overlap_threshold`
+      2. Every number in the claim exists in chunk `N`'s passage body text
+      3. Every named entity/acronym in the claim exists in chunk `N`
     """
     if not answer_text or not answer_text.strip():
         return CitationVerificationResult(
@@ -100,7 +151,9 @@ def verify_citations(
             continue
 
         claim_clean = _CITATION_BRACKET_RE.sub("", claim).strip()
-        claim_tokens = _tokenize_for_entailment(claim_clean)
+        claim_tokens = _tokenize_for_grounding(claim_clean)
+        claim_numbers = _extract_normalized_numbers(claim_clean)
+        claim_entities = _extract_named_entities(claim_clean)
 
         referenced_anchors: List[int] = []
         for group in matches:
@@ -121,31 +174,57 @@ def verify_citations(
                 })
                 continue
 
-            chunk_source = " ".join(
-                str(chunk.get(k) or "")
-                for k in ("text", "stamped_content", "citation", "section")
+            chunk_body = _extract_chunk_body(chunk)
+            chunk_entity_source = " ".join(
+                part
+                for part in (chunk_body, str(chunk.get("citation") or ""), str(chunk.get("section") or ""))
+                if part
             )
-            chunk_tokens = _tokenize_for_entailment(chunk_source)
+            chunk_tokens = _tokenize_for_grounding(chunk_entity_source)
+            chunk_numbers = _extract_normalized_numbers(chunk_body)
+            chunk_lower = re.sub(r"\s+", " ", chunk_entity_source.lower())
 
             if not claim_tokens:
                 supported += 1
                 continue
 
-            intersection = claim_tokens & chunk_tokens
-            containment = len(intersection) / len(claim_tokens)
-            union = claim_tokens | chunk_tokens
-            jaccard = len(intersection) / len(union) if union else 0.0
-            score = max(containment, jaccard)
-
-            if containment >= overlap_threshold or score >= overlap_threshold:
-                supported += 1
-            else:
+            containment = len(claim_tokens & chunk_tokens) / len(claim_tokens)
+            if containment < overlap_threshold:
                 unsupported.append({
                     "anchor": anchor,
                     "reason": "insufficient_evidence_overlap",
                     "overlap": round(containment, 4),
                     "claim": claim_clean[:160],
                 })
+                continue
+
+            missing_numbers = sorted(n for n in claim_numbers if n not in chunk_numbers)
+            if missing_numbers:
+                unsupported.append({
+                    "anchor": anchor,
+                    "reason": "ungrounded_numeric_claim",
+                    "overlap": round(containment, 4),
+                    "missing_numbers": missing_numbers,
+                    "claim": claim_clean[:160],
+                })
+                continue
+
+            missing_entities = sorted(
+                ent
+                for ent in claim_entities
+                if not re.search(rf"(?<![a-z0-9]){re.escape(ent)}(?![a-z0-9])", chunk_lower)
+            )
+            if missing_entities:
+                unsupported.append({
+                    "anchor": anchor,
+                    "reason": "ungrounded_entity_claim",
+                    "overlap": round(containment, 4),
+                    "missing_entities": missing_entities,
+                    "claim": claim_clean[:160],
+                })
+                continue
+
+            supported += 1
 
     if total_checked == 0:
         return CitationVerificationResult(
