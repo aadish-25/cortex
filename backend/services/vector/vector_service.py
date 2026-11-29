@@ -129,9 +129,14 @@ def activate_document_version(
     collection_name: Optional[str] = None,
 ) -> None:
     """
-    Atomic version flip switchover (Decision D4):
-    1. Sets is_live = True for all chunks of active_version.
-    2. Purges (deletes) all older chunks for this document_id and any superseded_ids.
+    Ordered version flip switchover (Decision D4):
+    1. Sets is_live = True for all chunks of active_version (avoids zero-live gap).
+    2. Purges older version chunks sharing this document_id and any superseded_ids.
+
+    Residual behavior: Because Qdrant does not provide multi-RPC transactions across
+    separate Filter updates/deletes, a brief two-live window can exist between Step 1
+    and Step 2 (or longer if Step 2 fails). Retrieval-side `deduplicate_hits_by_highest_version`
+    in `reciprocal_rank_fusion` neutralizes stale-version leakage during that window.
     """
     target_collection = collection_name or settings.QDRANT_COLLECTION
     doc_id_str = str(document_id)

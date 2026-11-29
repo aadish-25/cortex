@@ -126,7 +126,13 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
                 if indexed <= 0:
                     raise ValueError("No document chunks were indexed")
                 await record_document_processing_log(session, doc.id, "vector_index", "COMPLETED", f"Indexed {indexed} chunks into Qdrant.")
-                activate_document_version(client, doc.id, target_version)
+                superseded_res = await session.execute(
+                    select(Document.id)
+                    .where(Document.filename == doc.filename, Document.department == doc.department)
+                    .where(Document.id != doc.id)
+                )
+                superseded_ids = list(superseded_res.scalars().all()) or None
+                activate_document_version(client, doc.id, target_version, superseded_ids=superseded_ids)
                 if target_version != doc.version:
                     doc.version = target_version
                     session.add(doc)
