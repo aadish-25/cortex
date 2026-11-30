@@ -38,18 +38,16 @@ def infer_metadata_from_filename(filename: str) -> dict:
     """Fallback metadata inference if file is not in manifest.json."""
     upper = filename.upper()
     dept = "General"
-    if upper.startswith("ENG_") or "ENGINEERING" in upper:
+    if upper.startswith("ENG_") or "ENGINEERING" in upper or upper.startswith("SEC_"):
         dept = "Engineering"
-    elif upper.startswith("HR_"):
+    elif upper.startswith("HR_") or upper.startswith("LEGAL_"):
         dept = "HR"
     elif upper.startswith("FIN_") or "FINANCE" in upper:
         dept = "Finance"
 
     clearance = ClearanceLevel.INTERNAL
-    if "CONFIDENTIAL" in upper or "VAULT" in upper or "SECURITY" in upper:
+    if "CONFIDENTIAL" in upper or "RESTRICTED" in upper or "VAULT" in upper or "SECURITY" in upper:
         clearance = ClearanceLevel.CONFIDENTIAL
-    elif "RESTRICTED" in upper:
-        clearance = ClearanceLevel.RESTRICTED
     elif "PUBLIC" in upper:
         clearance = ClearanceLevel.PUBLIC
 
