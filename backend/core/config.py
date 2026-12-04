@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     RERANKER_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
     RERANKER_CONFIDENCE_THRESHOLD: float = 0.75
+    CRAG_RECOVERY_THRESHOLD: float = 0.50
     RERANKER_FUZZY_THRESHOLD: float = 0.25
     RETRIEVAL_ALPHA: float = 0.5
     RRF_K: int = 60
