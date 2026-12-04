@@ -14,7 +14,6 @@ from backend.services.orchestration.llm_service import llm_service
 from backend.services.retrieval.reranker_service import (
     ConfidenceLevel,
     ScoredChunk,
-    classify_confidence,
     get_active_reranker_model,
     rerank_chunks,
 )
@@ -87,11 +86,11 @@ async def execute_crag_recovery(
 ) -> SearchResult:
     """
     Single-Pass Corrective RAG (CRAG) Engine (PRD 6.3):
-    1. Condition: Called when top reranker score is in fuzzy zone (0.40 <= score < 0.70).
+    1. Condition: Called when initial reranker score falls below `RERANKER_CONFIDENCE_THRESHOLD`.
     2. Strips conversational fluff to generate keyword-focused query.
     3. Runs a second hybrid search + weighted RRF + Cross-Encoder pass.
-    4. If new score >= 0.70, upgrades to HIGH confidence.
-    5. If still < 0.70, routes to Decision D9 Updating Policy Probe or safe fallback.
+    4. If new score >= `CRAG_RECOVERY_THRESHOLD` (0.50), upgrades to HIGH confidence.
+    5. Otherwise routes to Decision D9 Updating Policy Probe or safe fallback.
     6. Strictly single-pass (no loops).
     """
     logger.info("Executing single-pass CRAG recovery for a fuzzy query")
@@ -118,10 +117,14 @@ async def execute_crag_recovery(
         scores_val = [float(c.score) for c in reranked]
         top_score = scores_val[0] if scores_val else 0.0
         top_score_val = top_score if scores_val else None
-        confidence = classify_confidence(top_score, model_id=active_reranker)
+        recovery_threshold = float(settings.CRAG_RECOVERY_THRESHOLD)
 
-        if confidence == ConfidenceLevel.HIGH:
-            logger.info("CRAG recovery succeeded! Score upgraded to %.3f (HIGH)", top_score)
+        if top_score >= recovery_threshold:
+            logger.info(
+                "CRAG recovery succeeded! Score upgraded to %.3f (>= crag_recovery_threshold=%.2f)",
+                top_score,
+                recovery_threshold,
+            )
             return SearchResult(
                 query=original_query,
                 confidence=ConfidenceLevel.HIGH,
