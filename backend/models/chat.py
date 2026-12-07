@@ -138,6 +138,8 @@ class ExecutionPlan(BaseModel):
     rewritten_query: Optional[str] = None
     was_rewritten: bool = False
     is_memory_command: bool = False
+    rounds_executed: int = 1
+    reflection_notes: List[str] = Field(default_factory=list)
     should_save_memory: bool = False
     memory_fact: Optional[str] = None
     memory_category: Optional[str] = None

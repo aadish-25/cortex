@@ -186,3 +186,45 @@ async def test_action_workflow_first_turn_immediacy():
     assert len(plan.tasks) >= 1
     # Must immediately plan ACTION_WORKFLOW
     assert plan.tasks[0].type == PlanTaskType.ACTION_WORKFLOW
+
+
+@pytest.mark.asyncio
+async def test_plan_followup_round_proposes_new_tasks_and_deduplicates():
+    """Follow-up planner emits deduplicated, RBAC/injection-safe tasks chained onto Round 1 IDs."""
+    from unittest.mock import AsyncMock, patch
+    from backend.models.chat import PlanTask, PlanTaskType, ToolAction
+    from backend.services.orchestration.query_planner import LLMFollowupPlan, LLMPlanTask, plan_followup_round
+
+    completed = [PlanTask(id=1, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_LIST_ISSUES, query="auth bug")]
+    seen = {("GITHUB_SEARCH", "github_list_issues", "auth bug")}
+    mock_plan = LLMFollowupPlan(
+        is_sufficient=False,
+        reasoning="Found issue #42 mentioning auth_service.py; read file before answering.",
+        next_tasks=[
+            LLMPlanTask(id=99, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_LIST_ISSUES, query="auth bug"),
+            LLMPlanTask(
+                id=100,
+                type=PlanTaskType.GITHUB_SEARCH,
+                tool_action=ToolAction.GITHUB_READ_FILE,
+                query="backend/services/auth/auth_service.py",
+                depends_on=[1],
+            ),
+            LLMPlanTask(id=101, type=PlanTaskType.ACTION_WORKFLOW, query="raise jira ticket"),
+        ],
+    )
+    with patch("backend.services.orchestration.query_planner.llm_service.is_configured", return_value=True), \
+         patch("backend.services.orchestration.query_planner.llm_service.generate_structured", new=AsyncMock(return_value=mock_plan)):
+        new_tasks, note = await plan_followup_round(
+            query="Where is the auth bug defined in our repo?",
+            completed_tasks=completed,
+            observations_summary="<tool_observation>Issue #42 touches backend/services/auth/auth_service.py</tool_observation>",
+            next_task_id=2,
+            user_role="Employee",
+            seen_signatures=seen,
+        )
+
+    assert len(new_tasks) == 1
+    assert new_tasks[0].id == 2
+    assert new_tasks[0].tool_action == ToolAction.GITHUB_READ_FILE
+    assert new_tasks[0].depends_on == [1]
+    assert "auth_service.py" in (note or "")

@@ -622,18 +622,36 @@ class ChatService:
         memory_latency_ms = round((time.perf_counter() - mem_t0) * 1000.0, 2)
         input_latency_ms = round(max(0.0, ((time.perf_counter() - turn_t0) * 1000.0) - memory_latency_ms), 2)
 
-        # 7. Execute Multi-Node DAG Orchestration
+        # 7. Execute Bounded Iterative Plan-Execute-Reflect DAG Orchestration
         try:
-            orch_res = await orchestrate_dag_execution(
-                client=client,
-                session=session,
-                user=user,
-                query=effective_query,
-                history=chat_history,
-                retrieval_top_k=7 if parent_message_id else 5,
-                input_latency_ms=input_latency_ms,
-                memory_latency_ms=memory_latency_ms,
+            step_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+            async def _emit_runtime_step(payload: Dict[str, Any]) -> None:
+                await step_queue.put(payload)
+
+            orch_task = asyncio.create_task(
+                orchestrate_dag_execution(
+                    client=client,
+                    session=session,
+                    user=user,
+                    query=effective_query,
+                    history=chat_history,
+                    retrieval_top_k=7 if parent_message_id else 5,
+                    input_latency_ms=input_latency_ms,
+                    memory_latency_ms=memory_latency_ms,
+                    on_step=_emit_runtime_step,
+                )
             )
+            orch_task.add_done_callback(lambda _: step_queue.put_nowait(None))
+
+            while True:
+                live_step = await step_queue.get()
+                if live_step is None:
+                    break
+                eid = await redis_manager.append_stream_event(stream_key, "step", json.dumps(live_step))
+                yield format_sse_frame("step", live_step, event_id=eid)
+
+            orch_res = await orch_task
         except Exception as e:
             logger.error("DAG Orchestration failed: %s", e, exc_info=True)
             err_payload = {"error": f"Orchestration failure: {str(e)}"}

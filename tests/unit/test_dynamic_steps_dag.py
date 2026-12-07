@@ -111,3 +111,140 @@ def test_build_dag_trace_internal_rag_and_crag():
     assert "reranker" in executed
     assert "crag_recovery" in executed
     assert trace["node_details"]["crag_recovery"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_high_confidence_rag_skips_reflection_with_zero_extra_calls():
+    """HIGH-confidence INTERNAL_RAG with >=2 chunks short-circuits with 0 reflection calls."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+    from backend.services.retrieval.reranker_service import ScoredChunk
+    from backend.services.retrieval.retrieval_service import SearchResult
+
+    user = User(
+        username="u_fast",
+        email="aadishpcs@gmail.com",
+        hashed_password="x",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+    )
+    chunks = [
+        ScoredChunk(chunk_id="c1", score=0.91, text="Meal allowance is ₹2,500.", citation="Travel v1", section="Meals", department="Engineering", clearance_level="Internal", payload={}),
+        ScoredChunk(chunk_id="c2", score=0.84, text="Receipts required for team dinners.", citation="Travel v1", section="Dinners", department="Engineering", clearance_level="Internal", payload={}),
+    ]
+    initial_plan = ExecutionPlan(
+        original_query="What is the meal allowance?",
+        tasks=[PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query="meal allowance")],
+    )
+    reflect_spy = AsyncMock()
+    with patch("backend.services.orchestration.dag_orchestrator.plan_and_decompose_query", new=AsyncMock(return_value=initial_plan)), \
+         patch("backend.services.orchestration.dag_orchestrator.execute_task", new=AsyncMock(return_value=(SearchResult(query="meal allowance", chunks=chunks, confidence=ConfidenceLevel.HIGH, top_score=0.91), ["Travel v1"]))), \
+         patch("backend.services.orchestration.dag_orchestrator.plan_followup_round", reflect_spy):
+        resp = await orchestrate_dag_execution(client=MagicMock(), session=AsyncMock(), user=user, query="What is the meal allowance?")
+
+    reflect_spy.assert_not_awaited()
+    assert resp.plan.rounds_executed == 1
+    assert len(resp.plan.tasks) == 1
+    assert resp.dag_trace["rounds_executed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_followup_round_runs_when_initial_tool_needs_more_context():
+    """Round 2 executes chained follow-up tasks using Round 1 upstream outputs and sequential citations."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+    from backend.services.retrieval.reranker_service import ScoredChunk
+    from backend.services.retrieval.retrieval_service import SearchResult
+
+    user = User(
+        username="u_loop",
+        email="aadishpcs@gmail.com",
+        hashed_password="x",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+    )
+    initial_plan = ExecutionPlan(
+        original_query="Check my latest ticket and its policy rules",
+        tasks=[PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, query="my latest ticket")],
+    )
+    followup_task = PlanTask(id=2, type=PlanTaskType.INTERNAL_RAG, query="travel expense dispute policy", depends_on=[1])
+    seen_upstream = {}
+
+    async def fake_execute(task, client, session, user, upstream, **kwargs):
+        seen_upstream[task.id] = upstream
+        if task.id == 1:
+            return {"status": "SUCCESS", "data": [{"id": "t-1", "title": "Expense dispute"}], "message": "1 ticket found"}, []
+        c = ScoredChunk(chunk_id="c9", score=0.88, text="Disputes must be filed within 14 days.", citation="Expense Policy", section="Disputes", department="Finance", clearance_level="Internal", payload={})
+        return SearchResult(query=task.query, chunks=[c], confidence=ConfidenceLevel.HIGH, top_score=0.88), ["Expense Policy"]
+
+    reflect_mock = AsyncMock(
+        side_effect=[
+            ([followup_task], "Ticket involves expense disputes; fetching expense dispute policy."),
+            ([], "Evidence is sufficient."),
+        ]
+    )
+    step_events = []
+
+    async def capture_step(payload):
+        step_events.append(payload)
+
+    with patch("backend.services.orchestration.dag_orchestrator.plan_and_decompose_query", new=AsyncMock(return_value=initial_plan)), \
+         patch("backend.services.orchestration.dag_orchestrator.execute_task", side_effect=fake_execute), \
+         patch("backend.services.orchestration.dag_orchestrator.plan_followup_round", reflect_mock):
+        resp = await orchestrate_dag_execution(
+            client=MagicMock(),
+            session=AsyncMock(),
+            user=user,
+            query="Check my latest ticket and its policy rules",
+            on_step=capture_step,
+        )
+
+    assert resp.plan.rounds_executed == 2
+    assert len(resp.plan.tasks) == 2
+    assert 1 in seen_upstream[2]
+    assert resp.citation_map == {1: "Expense Policy"}
+    assert resp.dag_trace["rounds_executed"] == 2
+    assert any("expense disputes" in note for note in resp.dag_trace["reflection_notes"])
+    assert any(ev.get("stage") == "reflecting" for ev in step_events)
+
+
+@pytest.mark.asyncio
+async def test_round_cap_stops_at_max_dag_rounds():
+    """Iterative loop strictly halts at MAX_DAG_ROUNDS even if reflection keeps proposing new tasks."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import MAX_DAG_ROUNDS, orchestrate_dag_execution
+
+    user = User(
+        username="u_cap",
+        email="aadishpcs@gmail.com",
+        hashed_password="x",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+    )
+    initial_plan = ExecutionPlan(
+        original_query="Inspect all related tickets",
+        tasks=[PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, query="q1")],
+    )
+    counter = {"n": 1}
+
+    async def endless_followup(**kwargs):
+        counter["n"] += 1
+        return [PlanTask(id=counter["n"], type=PlanTaskType.STRUCTURED_LOOKUP, query=f"q{counter['n']}", depends_on=[1])], "more"
+
+    with patch("backend.services.orchestration.dag_orchestrator.plan_and_decompose_query", new=AsyncMock(return_value=initial_plan)), \
+         patch("backend.services.orchestration.dag_orchestrator.execute_task", new=AsyncMock(return_value=({"status": "SUCCESS", "data": []}, []))), \
+         patch("backend.services.orchestration.dag_orchestrator.plan_followup_round", side_effect=endless_followup):
+        resp = await orchestrate_dag_execution(client=MagicMock(), session=AsyncMock(), user=user, query="Inspect all related tickets")
+
+    assert MAX_DAG_ROUNDS == 3
+    assert resp.plan.rounds_executed == MAX_DAG_ROUNDS
+    assert len(resp.plan.tasks) == MAX_DAG_ROUNDS
