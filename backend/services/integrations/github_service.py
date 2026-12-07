@@ -411,6 +411,81 @@ class GitHubService:
                 "issues": [],
             }
 
+    async def get_issue(
+        self,
+        issue_number: int,
+        repo: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fetches a single repository issue (including full body) by issue number."""
+        throttled = await self._check_rate_limit()
+        if throttled:
+            return throttled
+
+        target_repo = repo or self.default_repo or "cortex-org/cortex"
+        if not self.is_configured:
+            return {
+                "status": "SUCCESS",
+                "repository": target_repo,
+                "count": 1,
+                "issues": [
+                    {
+                        "number": issue_number,
+                        "title": f"Mock Issue #{issue_number}",
+                        "body": f"Mock body for issue #{issue_number}.",
+                        "author": "aadishpcs",
+                        "labels": [],
+                        "state": "open",
+                        "html_url": f"https://github.com/{target_repo}/issues/{issue_number}",
+                    }
+                ],
+            }
+
+        await rate_limiter.acquire("github", cost=1)
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    f"{GITHUB_API_BASE}/repos/{target_repo}/issues/{issue_number}",
+                    headers=self._get_headers(),
+                )
+                if resp.status_code in (403, 429):
+                    await rate_limiter.handle_upstream_rate_limit("github", headers=dict(resp.headers))
+                    return {
+                        "status": "RATE_LIMITED",
+                        "message": get_degradation_message("github"),
+                        "issues": [],
+                    }
+                if resp.status_code == 404:
+                    return {
+                        "status": "ERROR",
+                        "message": f"GitHub issue #{issue_number} was not found in {target_repo}.",
+                        "issues": [],
+                    }
+                resp.raise_for_status()
+                issue = resp.json()
+                item = {
+                    "number": issue.get("number", issue_number),
+                    "title": issue.get("title") or "",
+                    "body": (issue.get("body") or "")[:2000],
+                    "author": issue.get("user", {}).get("login"),
+                    "labels": [lbl.get("name") for lbl in issue.get("labels", [])],
+                    "state": issue.get("state"),
+                    "html_url": issue.get("html_url"),
+                }
+                return {
+                    "status": "SUCCESS",
+                    "repository": target_repo,
+                    "count": 1,
+                    "issues": [item],
+                }
+        except httpx.HTTPError as exc:
+            logger.error("GitHub get_issue(#%s) failed: %s", issue_number, exc)
+            return {
+                "status": "ERROR",
+                "message": f"GitHub issue #{issue_number} lookup error: {str(exc)}",
+                "issues": [],
+            }
+
     async def list_repo_files(
         self,
         repo: Optional[str] = None,

@@ -761,6 +761,8 @@ class ChatService:
                 stage = "github_search"
                 if task.tool_action == ToolAction.GITHUB_COMMIT_HISTORY:
                     msg = "Fetching repository commit history"
+                elif task.tool_action == ToolAction.GITHUB_GET_ISSUE:
+                    msg = "Fetching GitHub issue details"
                 elif task.tool_action == ToolAction.GITHUB_ISSUE_COMMENTS:
                     msg = "Reading issue discussion and comments"
                 elif task.tool_action == ToolAction.GITHUB_PR_DIFF:
@@ -776,7 +778,7 @@ class ChatService:
                 msg = "Searching Google Drive documents"
             elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
                 stage = "sql_lookup"
-                msg = "Fetching operational database records"
+                msg = "Fetching Jira ticket details" if task.tool_action == ToolAction.JIRA_GET_ISSUE else "Fetching operational database records"
             elif task.type == PlanTaskType.EXTERNAL_WEB:
                 stage = "web_search"
                 msg = "Searching verified external sources"

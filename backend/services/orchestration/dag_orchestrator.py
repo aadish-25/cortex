@@ -257,8 +257,43 @@ async def execute_task(
             "Respond naturally, directly, and helpfully to the user's message."
         ), []
 
-    # 4. Structured SQL Lookup (Phase 4.1 Bounded Parameterized Queries)
+    # 4. Structured SQL / Ticket Lookup (Phase 4.1 Bounded Parameterized Queries + Jira Read)
     elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
+        jira_key_match = re.search(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", task.query or "")
+        if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and jira_key_match):
+            from backend.models.enums import Role
+            from backend.services.integrations.jira_service import jira_service
+            jira_key = jira_key_match.group(1) if jira_key_match else (task.query or "").strip()
+            details = await jira_service.get_issue_details(jira_key)
+            if details.get("status") != "SUCCESS":
+                return {
+                    "status": "ERROR",
+                    "message": details.get("message", f"Could not fetch Jira ticket {jira_key}."),
+                }, []
+            ticket_dept = details.get("department")
+            if (
+                user.role != Role.ADMIN
+                and ticket_dept
+                and (user.department or "").strip().lower() != ticket_dept.lower()
+            ):
+                return {
+                    "status": "ACCESS_DENIED",
+                    "message": f"You do not have permission to view Jira ticket {details['key']} ({ticket_dept}).",
+                }, []
+            safe_summary = escape_external_untrusted_content(details.get("summary") or "")
+            safe_desc = escape_external_untrusted_content(details.get("description") or "")
+            msg = f"Jira ticket {details['key']} ({details.get('issue_status', 'Unknown')}): {safe_summary}"
+            if safe_desc:
+                msg += f"\nDetails: {safe_desc}"
+            citations = [details["url"]] if details.get("url") else []
+            return {
+                "status": "LOOKUP_RESOLVED",
+                "message": msg,
+                "data": details,
+                "intent": "JIRA_ISSUE",
+                "records_count": 1,
+            }, citations
+
         lookup_result = await execute_sql_lookup(
             session=session,
             user=user,
@@ -338,6 +373,8 @@ async def execute_task(
             q_lower = task.query.lower()
             if any(w in q_lower for w in ["pull request", "pr ", "prs"]):
                 action = ToolAction.GITHUB_LIST_PRS
+            elif re.search(r"\bissue\s*#?\d+|#\d+", q_lower):
+                action = ToolAction.GITHUB_GET_ISSUE
             elif any(w in q_lower for w in ["issue", "issues", "bug", "bugs"]):
                 action = (
                     ToolAction.GITHUB_ISSUES_WITH_FILES
@@ -350,6 +387,16 @@ async def execute_task(
         if action == ToolAction.GITHUB_LIST_PRS:
             gh_result = await github_service.list_pull_requests()
             citations = [pr.get("html_url") for pr in gh_result.get("pull_requests", []) if pr.get("html_url")]
+        elif action == ToolAction.GITHUB_GET_ISSUE:
+            issue_match = re.search(r"#?(\d+)", task.query)
+            if issue_match:
+                issue_num = int(issue_match.group(1))
+                gh_result = await github_service.get_issue(issue_number=issue_num)
+            elif upstream_ctx.issue_numbers:
+                gh_result = await github_service.get_issue(issue_number=upstream_ctx.issue_numbers[0])
+            else:
+                gh_result = await github_service.list_issues(per_page=10)
+            citations = [iss.get("html_url") for iss in gh_result.get("issues", []) if iss.get("html_url")]
         elif action in (ToolAction.GITHUB_LIST_ISSUES, ToolAction.GITHUB_ISSUES_WITH_FILES):
             gh_result = await github_service.list_issues(per_page=10)
             citations = [iss.get("html_url") for iss in gh_result.get("issues", []) if iss.get("html_url")]
@@ -833,9 +880,9 @@ def _format_observations_for_reflection(plan: ExecutionPlan, task_outputs: Dict[
             if ctx.drive_file_names:
                 meta_parts.append(f"drive_files={ctx.drive_file_names[:10]}")
             if ctx.summaries:
-                meta_parts.append("summaries=" + " | ".join(s[:220] for s in ctx.summaries[:3]))
+                meta_parts.append("summaries=" + " | ".join(s[:600] for s in ctx.summaries[:3]))
             if not meta_parts:
-                meta_parts.append(str(output)[:400])
+                meta_parts.append(str(output)[:600])
             summary = "; ".join(meta_parts)
         elif output is not None:
             summary = str(output)[:400]
