@@ -40,6 +40,8 @@ The bottom-left account control opens a profile menu containing the signed-in us
 - Reconnect attempts reuse the same assistant message ID and send `Last-Event-ID`; the UI does not submit a second user turn for a replay.
 - Inline citations open the right-side temporary Sources drawer and use client-side evidence caching (`fetchEvidenceContext` + latest-request sequence guard) so repeated or rapid citation clicks render immediately without stale overwrites. The three-dot answer menu also contains **View sources** and **Regenerate answer**.
 - Assistant messages display end-to-end turn latency (`latency_ms`) and persist thumbs-up / thumbs-down feedback state across tab switches and conversation reloads.
+- The composer microphone button uses `useSpeechRecognition` (browser-native `SpeechRecognition` / `webkitSpeechRecognition`) for continuous dictation with live interim transcript preview, cancels cleanly on submit/manual edit/conversation switch, and gracefully disables when the browser lacks speech recognition support.
+- The DAG execution trace modal (`DagVisualizerModal`) highlights multi-round badge counts (`rounds_executed`) and planner reflection notes when iterative tool rounds run.
 - The drawer lists all anchored citations. Internal citations load the cited chunk plus its preceding and succeeding chunks; external references open their cited URL in a new tab.
 - Regenerated variants are grouped under the originating user turn and can be switched between.
 - Partial responses remain visibly marked as interrupted after reloading history.
@@ -51,6 +53,7 @@ The bottom-left account control opens a profile menu containing the signed-in us
 frontend/src/
   api/          typed API client, error handling, evidence cache, SSE parser, shared types
   auth/         cookie-session auth provider
+  hooks/        reusable browser hooks (e.g. Web Speech recognition)
   layouts/      AppShell, fixed Sidebar, account/profile menu
   components/   route guards, pagination, modal, citation renderer, source drawer
   chat/         chat history, SSE state, variants, citations, feedback, action cards

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowUp, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, ExternalLink, FileSearch, FileText, GitBranch, LoaderCircle, Mic, MoreHorizontal, Pencil, Plus, RefreshCw, Search, ShieldAlert, Square, ThumbsDown, ThumbsUp, X } from 'lucide-react'
+import { joinTranscriptSegments, useSpeechRecognition } from '../hooks/useSpeechRecognition'
 import { api, streamChat, type StreamEvent } from '../api/client'
 import type { ChatMessage, CitationData, Conversation, Page } from '../api/types'
 import { useAuth } from '../auth/AuthContext'
@@ -882,6 +883,21 @@ export function ChatPage() {
   const [sourceNumber, setSourceNumber] = useState<number | null>(null)
   const [sourceData, setSourceData] = useState<CitationData | null>(null)
   const [toast, setToast] = useState('')
+  const speech = useSpeechRecognition({
+    onFinalTranscript: (transcript) => {
+      setInput((prev) => joinTranscriptSegments(prev, transcript))
+    },
+    onError: (message) => {
+      setToast(message)
+    },
+  })
+  const composerValue = speech.isListening && speech.interimTranscript
+    ? joinTranscriptSegments(input, speech.interimTranscript)
+    : input
+
+  useEffect(() => {
+    speech.cancelListening()
+  }, [conversationId, speech.cancelListening])
   useEffect(() => {
     if (toast) {
       const timer = setTimeout(() => setToast(''), 3500)
@@ -1179,7 +1195,7 @@ export function ChatPage() {
     }
   }
 
-  async function sendMessage(text = input) {
+  async function sendMessage(text = composerValue) {
     const clean = text.trim()
     if (!clean || isStreaming) return
     const now = new Date().toISOString()
@@ -1209,6 +1225,9 @@ export function ChatPage() {
     }
     setMessages((current) => [...current, userMessage, assistantMessage])
     setBranchChoices((prev) => ({ ...prev, [parentKey]: userId, [userId]: assistantId }))
+    if (speech.isListening) {
+      speech.cancelListening()
+    }
     setEditingUserId(null)
     setInput('')
     await startStream(
@@ -1545,7 +1564,7 @@ export function ChatPage() {
       </div>}
     </div>
 
-    <div className="composer-area"><form className="composer" onSubmit={submit}><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder="Ask about a policy, process, or anything in your workspace…" rows={2} /><div className="composer-footer"><div className="composer-footer-left"><div className="model-picker-wrap"><button type="button" className="model-picker" onClick={() => setShowModelPicker((value) => !value)}><span className="model-indicator" />{models.find((item) => item.id === selectedModel)?.name || 'Default model'}<ChevronDown size={14} /></button>{showModelPicker && <><button type="button" className="menu-dismiss" onClick={() => setShowModelPicker(false)} aria-label="Close model picker" /><div className="model-menu composer-model-menu">{models.map((model) => <button type="button" key={model.id} className={selectedModel === model.id ? 'selected' : ''} onClick={() => { setSelectedModel(model.id); setShowModelPicker(false) }}><span><strong>{model.name}</strong><small>{model.provider} · {model.badge}</small></span>{selectedModel === model.id && <Check size={15} />}</button>)}</div></>}</div><span className="composer-hint">Answers are grounded in sources you can access.</span></div><div className="composer-actions"><span className="keyboard-hint">Shift + Enter for a new line</span><button type="button" className="mic-button" disabled title="Voice input (Coming soon)" aria-label="Voice input (Coming soon)"><Mic size={16} /></button>{isStreaming ? <button type="button" className="stop-button" onClick={stopGeneration} title="Stop response" aria-label="Stop AI response"><Square size={12} fill="currentColor" /></button> : <button className="send-button" type="submit" disabled={!input.trim()} aria-label="Send message"><ArrowUp size={18} /></button>}</div></div></form><p className="composer-disclaimer">Cortex can make mistakes. Check the cited source before acting on important information.</p></div>
+    <div className="composer-area"><form className="composer" onSubmit={submit}><textarea value={composerValue} onChange={(event) => { if (speech.isListening) { speech.cancelListening() } setInput(event.target.value) }} onKeyDown={handleKeyDown} placeholder={speech.isListening ? 'Listening… speak your question' : 'Ask about a policy, process, or anything in your workspace…'} rows={2} /><div className="composer-footer"><div className="composer-footer-left"><div className="model-picker-wrap"><button type="button" className="model-picker" onClick={() => setShowModelPicker((value) => !value)}><span className="model-indicator" />{models.find((item) => item.id === selectedModel)?.name || 'Default model'}<ChevronDown size={14} /></button>{showModelPicker && <><button type="button" className="menu-dismiss" onClick={() => setShowModelPicker(false)} aria-label="Close model picker" /><div className="model-menu composer-model-menu">{models.map((model) => <button type="button" key={model.id} className={selectedModel === model.id ? 'selected' : ''} onClick={() => { setSelectedModel(model.id); setShowModelPicker(false) }}><span><strong>{model.name}</strong><small>{model.provider} · {model.badge}</small></span>{selectedModel === model.id && <Check size={15} />}</button>)}</div></>}</div><span className="composer-hint">Answers are grounded in sources you can access.</span></div><div className="composer-actions"><span className="keyboard-hint">Shift + Enter for a new line</span><button type="button" className={`mic-button${speech.isListening ? ' listening' : ''}`} disabled={!speech.isSupported} onClick={speech.toggleListening} aria-pressed={speech.isListening} title={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'} aria-label={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'}><Mic size={16} /></button>{isStreaming ? <button type="button" className="stop-button" onClick={stopGeneration} title="Stop response" aria-label="Stop AI response"><Square size={12} fill="currentColor" /></button> : <button className="send-button" type="submit" disabled={!composerValue.trim()} aria-label="Send message"><ArrowUp size={18} /></button>}</div></div></form><p className="composer-disclaimer">Cortex can make mistakes. Check the cited source before acting on important information.</p></div>
 
     {sourceMessage && <SourcesDrawer open={Boolean(sourceMessage)} onClose={() => { setSourceMessage(null); setSourceNumber(null); setSourceData(null) }} citationValue={sourceData || resolveMessageCitations(sourceMessage, messages)} focusNumber={sourceNumber} />}
     {inspectingDag && <DagVisualizerModal dagTrace={inspectingDag} onClose={() => setInspectingDag(null)} />}

@@ -442,3 +442,12 @@ External Jira issue creation uses database locking (`with_for_update`), tagged i
 - **Startup Prewarming**: FastAPI lifespan prewarms local FastEmbed dense/BM25/MiniLM ONNX models and HTTP client pools at boot rather than penalizing the first user query.
 - **Adaptive LLM Pool & JSON Fallback**: Failed keys demote to the back with per-key cooldowns while keeping healthy keys prioritized; transient upstream `json_validate_failed` glitches retry once on the same key with explicit schema instructions in `json_object` mode without penalizing healthy keys or triggering provider-wide locks while other org keys remain ready.
 - **Semantic Memory Routing**: Explicit memory handling replaces brittle op-guessing regexes with a fuzzy topic gate (`SequenceMatcher`), unprejudiced LLM command classification (`ExplicitMemoryCommandPlan`), and a `query_planner` `is_memory_command` semantic catch-all.
+
+---
+
+## D44 — Bounded Iterative Plan–Execute–Reflect DAG
+
+- **Bounded Multi-Round Execution**: `dag_orchestrator.py` upgrades single-shot DAG execution to a bounded iterative loop (`MAX_DAG_ROUNDS = 3`, `MAX_TOTAL_TASKS = 8`). After running a round's topological layers, completed observations are formatted into `<tool_observation>` envelopes and evaluated before moving to synthesis.
+- **Zero-Cost Fast Path**: `_should_reflect_after_round` short-circuits with zero extra LLM calls on `DIRECT_CHAT`, `ADMIN_OPERATION`, `ACTION_DRAFT_PENDING`, or `HIGH`-confidence `INTERNAL_RAG` responses with `>= 2` grounded chunks.
+- **Planner Reflection & Safety Guards**: `plan_followup_round` in `query_planner.py` proposes follow-up tasks (`LLMFollowupPlan`), remaps `depends_on` references, deduplicates calls via `task_signature`, filters out unpermitted tools via RBAC, and blocks late `ACTION_WORKFLOW` injection.
+- **Live Streaming & Trace Visibility**: `chat_service.py` streams step updates live over an `asyncio.Queue` via `on_step`, while `build_dag_trace` and `DagVisualizerModal.tsx` surface `rounds_executed` and `reflection_notes`.
