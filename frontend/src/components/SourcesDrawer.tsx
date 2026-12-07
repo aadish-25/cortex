@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, ChevronRight, FileText, LoaderCircle, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { CitationData, EvidenceRef } from '../api/types'
@@ -36,27 +36,150 @@ function normalizeCitationData(value?: CitationData | string[] | null): Citation
   }
 }
 
+const MAX_EVIDENCE_CACHE_ENTRIES = 300
+const evidenceCache = new Map<string, EvidenceContext>()
+const inFlightEvidence = new Map<string, Promise<EvidenceContext>>()
+
+function getEvidenceCacheKey(evidenceId?: string | null): string {
+  if (!evidenceId) return ''
+  const encoded = evidenceId.split('.', 1)[0]
+  if (!encoded) return evidenceId
+  try {
+    const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+    const parsed = JSON.parse(atob(padded)) as { u?: string; p?: string }
+    if (parsed?.u && parsed?.p) return `${parsed.u}:${parsed.p}`
+  } catch {
+    // Non-standard token format falls back to raw identifier
+  }
+  return evidenceId
+}
+
+export function getCachedEvidence(evidenceId?: string | null): EvidenceContext | undefined {
+  const key = getEvidenceCacheKey(evidenceId)
+  if (!key) return undefined
+  const hit = evidenceCache.get(key)
+  if (hit !== undefined) {
+    evidenceCache.delete(key)
+    evidenceCache.set(key, hit)
+  }
+  return hit
+}
+
+function setCachedEvidence(evidenceId: string, context: EvidenceContext): void {
+  const key = getEvidenceCacheKey(evidenceId)
+  if (!key) return
+  if (evidenceCache.has(key)) evidenceCache.delete(key)
+  evidenceCache.set(key, context)
+  while (evidenceCache.size > MAX_EVIDENCE_CACHE_ENTRIES) {
+    const oldestKey = evidenceCache.keys().next().value
+    if (oldestKey === undefined) break
+    evidenceCache.delete(oldestKey)
+  }
+}
+
+export function clearEvidenceCache(): void {
+  evidenceCache.clear()
+  inFlightEvidence.clear()
+}
+
+async function fetchEvidenceOnce(evidenceId: string): Promise<EvidenceContext> {
+  const cached = getCachedEvidence(evidenceId)
+  if (cached) return cached
+
+  const key = getEvidenceCacheKey(evidenceId)
+  const pending = key ? inFlightEvidence.get(key) : undefined
+  if (pending) return pending
+
+  const req = api<EvidenceContext>(
+    `/api/v1/chat/evidence/${encodeURIComponent(evidenceId)}`,
+  )
+    .then((result) => {
+      setCachedEvidence(evidenceId, result)
+      return result
+    })
+    .finally(() => {
+      if (key) inFlightEvidence.delete(key)
+    })
+
+  if (key) inFlightEvidence.set(key, req)
+  return req
+}
+
+export async function prefetchEvidenceChunks(chunks?: EvidenceRef[] | null): Promise<void> {
+  if (!chunks?.length) return
+  const seenKeys = new Set<string>()
+  const tasks: Promise<unknown>[] = []
+  for (const chunk of chunks) {
+    const eid = chunk?.evidence_id
+    if (!eid) continue
+    const key = getEvidenceCacheKey(eid)
+    if (!key || seenKeys.has(key) || evidenceCache.has(key) || inFlightEvidence.has(key)) continue
+    seenKeys.add(key)
+    tasks.push(fetchEvidenceOnce(eid))
+  }
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks)
+  }
+}
+
 export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { open: boolean; onClose: () => void; citationValue?: CitationData | string[] | null; focusNumber?: number | null }) {
   const data = useMemo(() => normalizeCitationData(citationValue), [citationValue])
   const [selected, setSelected] = useState<EvidenceRef | null>(null)
   const [context, setContext] = useState<EvidenceContext | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const requestSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!open) { setSelected(null); setContext(null); setError(''); return }
+    if (!open) {
+      requestSeqRef.current += 1
+      setSelected(null); setContext(null); setError(''); setLoading(false)
+      return
+    }
+    void prefetchEvidenceChunks(data.evidence_chunks)
     const match = focusNumber
       ? data.evidence_chunks.find((item) => item.anchor === focusNumber)
       : data.evidence_chunks[0]
     if (match) void selectEvidence(match)
+    return () => {
+      requestSeqRef.current += 1
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, focusNumber, data])
 
   async function selectEvidence(item: EvidenceRef) {
-    setSelected(item); setContext(null); setError(''); setLoading(true)
-    try { setContext(await api<EvidenceContext>(`/api/v1/chat/evidence/${encodeURIComponent(item.evidence_id)}`)) }
-    catch (err) { setError(err instanceof Error ? err.message : 'Could not load source context.') }
-    finally { setLoading(false) }
+    const seq = ++requestSeqRef.current
+    setSelected(item)
+    setError('')
+
+    const cached = getCachedEvidence(item.evidence_id)
+    if (cached) {
+      setContext(cached)
+      setLoading(false)
+      return
+    }
+
+    if (!item.evidence_id) {
+      setContext(null)
+      setLoading(false)
+      return
+    }
+
+    setContext(null)
+    setLoading(true)
+    try {
+      const result = await fetchEvidenceOnce(item.evidence_id)
+      if (seq !== requestSeqRef.current) return
+      setContext(result)
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return
+      setError(err instanceof Error ? err.message : 'Could not load source context.')
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setLoading(false)
+      }
+    }
   }
 
   if (!open) return null
@@ -76,7 +199,11 @@ export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { o
           <span className="source-number">{entry.number}</span><span className="source-entry-copy"><strong>{entry.citation || `Source ${entry.number}`}</strong><small>External reference · Opens in a new tab</small></span><ChevronRight size={16} />
         </a> : <button key={entry.number} className={`source-entry ${selected?.anchor === entry.number ? 'selected' : ''}`} onClick={() => {
           if (entry.evidence) void selectEvidence(entry.evidence)
-          else setSelected({ anchor: entry.number, evidence_id: '', citation: entry.citation, section: 'Reference cited in conversation' })
+          else {
+            requestSeqRef.current += 1
+            setContext(null); setError(''); setLoading(false)
+            setSelected({ anchor: entry.number, evidence_id: '', citation: entry.citation, section: 'Reference cited in conversation' })
+          }
         }}>
           <span className="source-number">{entry.number}</span><span className="source-entry-copy"><strong>{entry.citation || `Source ${entry.number}`}</strong><small>{entry.evidence?.section || 'Reference cited in conversation'}</small></span><ChevronRight size={16} />
         </button>)}</div>

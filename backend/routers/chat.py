@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import json
 import logging
@@ -86,6 +87,12 @@ class ConversationUpdate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class UserMessageFeedback(BaseModel):
+    is_thumbs_up: bool
+    category: Optional[FeedbackCategory] = None
+    comment: Optional[str] = None
+
+
 class MessageRead(BaseModel):
     id: uuid.UUID
     conversation_id: uuid.UUID
@@ -95,6 +102,8 @@ class MessageRead(BaseModel):
     variant_index: int
     parent_message_id: Optional[uuid.UUID] = None
     is_complete: bool = True
+    latency_ms: Optional[float] = None
+    user_feedback: Optional[UserMessageFeedback] = None
     created_at: datetime
 
 
@@ -300,6 +309,18 @@ async def get_conversation_messages(
     res = await db_session.execute(stmt)
     messages = list(reversed(res.scalars().all()))
 
+    feedback_by_msg: Dict[uuid.UUID, MessageFeedback] = {}
+    msg_ids = [m.id for m in messages]
+    if msg_ids:
+        fb_res = await db_session.execute(
+            select(MessageFeedback).where(
+                col(MessageFeedback.message_id).in_(msg_ids),
+                MessageFeedback.user_id == current_user.id,
+            )
+        )
+        for fb in fb_res.scalars().all():
+            feedback_by_msg[fb.message_id] = fb
+
     results: List[MessageRead] = []
     for m in messages:
         cites: Optional[List[str]] = None
@@ -308,6 +329,7 @@ async def get_conversation_messages(
                 cites = json.loads(m.citations)
             except Exception:
                 cites = [m.citations]
+        fb_row = feedback_by_msg.get(m.id)
         results.append(MessageRead(
             id=m.id,
             conversation_id=m.conversation_id,
@@ -317,6 +339,12 @@ async def get_conversation_messages(
             variant_index=m.variant_index,
             parent_message_id=m.parent_message_id,
             is_complete=m.is_complete,
+            latency_ms=m.latency_ms,
+            user_feedback=UserMessageFeedback(
+                is_thumbs_up=fb_row.is_thumbs_up,
+                category=fb_row.category,
+                comment=fb_row.comment,
+            ) if fb_row else None,
             created_at=m.created_at,
         ))
     return PaginatedResponse[MessageRead](
@@ -619,7 +647,8 @@ async def get_evidence_context(
 
     client = get_qdrant_client()
     try:
-        points = client.retrieve(
+        points = await asyncio.to_thread(
+            client.retrieve,
             collection_name=cfg.QDRANT_COLLECTION,
             ids=[point_id],
             with_payload=True,
@@ -673,7 +702,8 @@ async def get_evidence_context(
     if document_id is not None and isinstance(chunk_index, int):
         for offset, direction in ((-1, "preceding"), (1, "succeeding")):
             try:
-                scroll_res = client.scroll(
+                scroll_res = await asyncio.to_thread(
+                    client.scroll,
                     collection_name=cfg.QDRANT_COLLECTION,
                     scroll_filter=qdrant_models.Filter(
                         must=[

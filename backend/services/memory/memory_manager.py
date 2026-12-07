@@ -43,6 +43,7 @@ class MemoryManagerService:
         recent_user_message: Optional[str] = None,
         conversation_id: Optional[uuid.UUID] = None,
         message_id: Optional[uuid.UUID] = None,
+        bypass_gate: bool = False,
     ) -> MemoryCommandResult:
         return await execute_explicit_command(
             store=self.store,
@@ -54,6 +55,7 @@ class MemoryManagerService:
             recent_user_message=recent_user_message,
             conversation_id=conversation_id,
             message_id=message_id,
+            bypass_gate=bypass_gate,
         )
 
     async def retrieve_relevant_memories(

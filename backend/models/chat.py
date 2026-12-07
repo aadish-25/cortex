@@ -45,6 +45,7 @@ class Message(SQLModel, table=True):
     )
     variant_index: int = Field(default=1, description="Variant version number, e.g. 1, 2")
     is_complete: bool = Field(default=True, description="False when generation was interrupted and the saved answer is partial")
+    latency_ms: Optional[float] = Field(default=None, nullable=True, description="End-to-end backend response generation time in milliseconds")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -136,6 +137,7 @@ class ExecutionPlan(BaseModel):
     original_query: str
     rewritten_query: Optional[str] = None
     was_rewritten: bool = False
+    is_memory_command: bool = False
     should_save_memory: bool = False
     memory_fact: Optional[str] = None
     memory_category: Optional[str] = None

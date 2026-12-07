@@ -47,6 +47,12 @@ export interface CitationData {
   evidence_chunks: EvidenceRef[]
 }
 
+export interface UserMessageFeedback {
+  is_thumbs_up: boolean
+  category?: string | null
+  comment?: string | null
+}
+
 export interface ChatMessage {
   id: string
   conversation_id: string
@@ -56,6 +62,8 @@ export interface ChatMessage {
   variant_index: number
   parent_message_id?: string | null
   is_complete?: boolean
+  latency_ms?: number | null
+  user_feedback?: UserMessageFeedback | null
   created_at: string
 }
 

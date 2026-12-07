@@ -15,7 +15,10 @@ from backend.models.memory import (
 )
 from backend.models.user import User
 from backend.services.memory.command_detector import detect_explicit_memory_command
-from backend.services.memory.manager.fallback_parser import build_deterministic_command_plan
+from backend.services.memory.manager.fallback_parser import (
+    build_deterministic_command_plan,
+    infer_category_from_text,
+)
 from backend.services.memory.manager.types import (
     EXACT_DUPLICATE_THRESHOLD,
     MemoryCommandResult,
@@ -45,11 +48,13 @@ async def execute_explicit_command(
     recent_user_message: Optional[str] = None,
     conversation_id: Optional[uuid.UUID] = None,
     message_id: Optional[uuid.UUID] = None,
+    bypass_gate: bool = False,
 ) -> MemoryCommandResult:
     """Detects and executes explicit user-directed memory commands strictly scoped to `user.id`."""
-    signal = detect_explicit_memory_command(user_message)
-    if not signal.is_explicit:
-        return MemoryCommandResult(handled=False)
+    if not bypass_gate:
+        signal = detect_explicit_memory_command(user_message)
+        if not signal.is_explicit:
+            return MemoryCommandResult(handled=False)
 
     active_memories, _ = await store.list_memories(
         session=session,
@@ -63,7 +68,6 @@ async def execute_explicit_command(
     plan: Optional[ExplicitMemoryCommandPlan] = None
     if llm_gateway.is_configured():
         prompt = (
-            f"Detected Explicit Command Hints: {', '.join(signal.hinted_ops)}\n"
             f"Previous User Message: {recent_user_message or '(none)'}\n\n"
             f"Existing User Memories:\n{format_existing_memories(active_memories)}\n\n"
             f"Current User Message: {user_message}"
@@ -81,7 +85,7 @@ async def execute_explicit_command(
         except Exception as exc:
             logger.warning("Explicit memory command LLM parser failed (%s); using deterministic fallback", exc)
 
-    if plan is None or not plan.operations:
+    if plan is None:
         plan = await build_deterministic_command_plan(
             store=store,
             session=session,
@@ -89,7 +93,6 @@ async def execute_explicit_command(
             user=user,
             user_message=user_message,
             recent_user_message=recent_user_message,
-            hinted_ops=signal.hinted_ops,
             active_memories=active_memories,
         )
 
@@ -209,12 +212,18 @@ async def _execute_single_op(
             result.already_existed.append(existing_hits[0][0].content)
             return
 
+        resolved_cat = normalize_memory_category(op.category)
+        if resolved_cat == MemoryCategory.GENERAL.value:
+            inferred_cat = infer_category_from_text(validation.sanitized_content)
+            if inferred_cat:
+                resolved_cat = inferred_cat
+
         created = await store.create_memory(
             session=session,
             client=client,
             user_id=user.id,
             content=validation.sanitized_content,
-            category=op.category or MemoryCategory.GENERAL.value,
+            category=resolved_cat,
             source_type=MemorySourceType.EXPLICIT_CHAT.value,
             confidence=1.0,
             source_conversation_id=conversation_id,
@@ -290,12 +299,18 @@ async def _execute_single_op(
                     result.updated.append(serialized)
                     return
 
+        resolved_cat = normalize_memory_category(op.category)
+        if resolved_cat == MemoryCategory.GENERAL.value:
+            inferred_cat = infer_category_from_text(validation.sanitized_content)
+            if inferred_cat:
+                resolved_cat = inferred_cat
+
         created = await store.create_memory(
             session=session,
             client=client,
             user_id=user.id,
             content=validation.sanitized_content,
-            category=op.category or MemoryCategory.GENERAL.value,
+            category=resolved_cat,
             source_type=MemorySourceType.EXPLICIT_CHAT.value,
             confidence=1.0,
             source_conversation_id=conversation_id,

@@ -52,6 +52,7 @@ def escape_external_untrusted_content(text: str, strip_web_tags: bool = True) ->
     if not text:
         return ""
     cleaned = PROMPT_INJECTION_PATTERN.sub("[REDACTED_UNTRUSTED_INJECTION]", text)
+    cleaned = re.sub(r"<!--[\s\S]*?-->", "[REDACTED_HTML_COMMENT]", cleaned)
     cleaned = PROMPT_DELIMITER_TAG_PATTERN.sub("[ESCAPED_DELIMITER]", cleaned)
     if strip_web_tags:
         cleaned = re.sub(
@@ -60,7 +61,11 @@ def escape_external_untrusted_content(text: str, strip_web_tags: bool = True) ->
             cleaned,
             flags=re.IGNORECASE,
         )
-    cleaned = re.sub(r"(?im)^\s*(?:###\s*system|\[system\])\s*:?", "[ESCAPED_SYSTEM_HEADER]:", cleaned)
+    cleaned = re.sub(
+        r"(?im)^\s*(?:###\s*system|\[system\]|<\|im_start\|>|<\|im_end\|>|\[/?INST\])\s*:?",
+        "[ESCAPED_SYSTEM_HEADER]:",
+        cleaned,
+    )
     return cleaned
 
 

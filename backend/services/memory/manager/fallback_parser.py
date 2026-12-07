@@ -17,7 +17,25 @@ from backend.services.memory.store.repository import MemoryStore
 
 def infer_category_from_text(text: str) -> Optional[str]:
     lower = text.lower()
-    if any(k in lower for k in ("coding preference", "preference", "formatting", "concise", "style", "explanation")):
+    if any(
+        k in lower
+        for k in (
+            "coding preference",
+            "preference",
+            "formatting",
+            "concise",
+            "style",
+            "explanation",
+            "bullet",
+            "diagram",
+            "graph",
+            "detailed",
+            "prefer",
+            "answer",
+            "answers",
+            "format",
+        )
+    ):
         return MemoryCategory.PREFERENCE.value
     if any(k in lower for k in ("tech stack", "technology", "database", "framework", "language", "stack")):
         return MemoryCategory.TECH_STACK.value
@@ -34,6 +52,26 @@ def infer_category_from_text(text: str) -> Optional[str]:
     return None
 
 
+def _infer_offline_ops(user_message: str) -> List[str]:
+    """Minimal keyword classification used strictly when all LLM providers are offline."""
+    lower = user_message.lower().strip()
+    ops: List[str] = []
+    if re.search(r"\b(?:forget|delete|remove|erase|wipe|clear)\b", lower):
+        ops.append("DELETE")
+    if re.search(r"\b(?:update|change|modify|correct|edit|switched|moved|no longer)\b", lower):
+        ops.append("UPDATE")
+    if (
+        re.match(r"^\s*(?:why\s+)?(?:did|didn'?t|didnt|do|don'?t|dont|have|haven'?t|havent|has|hasn'?t|hasnt|what|which|show|list|view|display|check|is|are|was|were)\b", lower)
+        or lower.endswith("?")
+    ) and not re.match(r"^\s*(?:can|could|would|please|pls)\s+(?:you\s+)?(?:add|save|store|remember|note)\b", lower):
+        ops.append("RETRIEVE")
+    if re.search(r"\b(?:remember|add+|save|store|note|keep in mind|call me)\b", lower) and "RETRIEVE" not in ops:
+        ops.append("ADD")
+    if not ops:
+        ops.append("RETRIEVE" if lower.endswith("?") else "ADD")
+    return ops
+
+
 async def build_deterministic_command_plan(
     store: MemoryStore,
     session: AsyncSession,
@@ -41,10 +79,12 @@ async def build_deterministic_command_plan(
     user: User,
     user_message: str,
     recent_user_message: Optional[str],
-    hinted_ops: List[str],
     active_memories: List[UserMemory],
+    hinted_ops: Optional[List[str]] = None,
 ) -> ExplicitMemoryCommandPlan:
     """Offline/fallback explicit command parser when LLM is unavailable or fails."""
+    resolved_ops = list(hinted_ops) if hinted_ops else _infer_offline_ops(user_message)
+    hinted_ops = resolved_ops
     lower = user_message.lower().strip()
     ops: List[PlannedMemoryOperation] = []
 
@@ -129,22 +169,59 @@ async def build_deterministic_command_plan(
 
     if "ADD" in hinted_ops and "UPDATE" not in hinted_ops:
         primary_text = sentences[0] if sentences else user_message
-        cleaned = re.sub(
-            r"[,.;!\s]*\b(?:please\s+|pls\s+)?(?:add+\s+(?:this\s+|that\s+|it\s+)?to\s+(?:my\s+)?(?:long[- ]term\s+)?(?:memo?r(?:y|ies)|(?:[\w-]+\s+)?preferences?)|save\s+(?:this\s+|that\s+|it\s+)?(?:to|in|as)\s+(?:my\s+|a\s+)?(?:long[- ]term\s+)?(?:memo?r(?:y|ies)|(?:[\w-]+\s+)?preferences?)|remember\s+(?:that|this)|note\s+that|store\s+(?:this|that)\s+in\s+(?:my\s+)?memo?r(?:y|ies))\b[:,.;!\s]*",
-            " ",
-            primary_text,
-            flags=re.IGNORECASE,
-        ).strip()
-        if len(cleaned) < 6 and recent_user_message:
-            cleaned = recent_user_message.strip()
-        if cleaned:
-            ops.append(
-                PlannedMemoryOperation(
-                    op=MemoryOpType.ADD,
-                    content=cleaned,
-                    category=infer_category_from_text(cleaned) or MemoryCategory.PREFERENCE.value,
-                )
+        is_verification_question = bool(
+            re.match(
+                r"^\s*(?:why\s+)?(?:did|didn'?t|didnt|do|don'?t|dont|have|haven'?t|havent|has|hasn'?t|hasnt|is|was|were|are)\s+(?:you|u|it|that)\b",
+                primary_text,
+                re.IGNORECASE,
             )
+            or re.search(
+                r"\b(?:check|verify|confirm)\s+(?:if|whether)\s+(?:you|u)\s+(?:add|added|save|saved|store|stored|remember|remembered)\b",
+                primary_text,
+                re.IGNORECASE,
+            )
+        )
+        if not is_verification_question:
+            stripped = re.sub(
+                r"^(?:(?:i\s+(?:already\s+)?(?:told|asked)\s+(?:you|u|it)(?:\s+to)?|can\s+(?:you|u)|could\s+(?:you|u)|would\s+(?:you|u)|will\s+(?:you|u)|please|pls|just)\s+)+",
+                "",
+                primary_text.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            ref_add = re.search(
+                r"\b(?:add+|save|store)\s+(?:(?P<obj>.+?)\s+)?(?:to|in|into|as)\s+(?:my\s+|your\s+|a\s+)?(?:long[- ]term\s+)?(?:mem[oe]*r(?:y|ies|i)?|(?:[\w-]+\s+)?preferences?)\b",
+                stripped,
+                flags=re.IGNORECASE,
+            )
+            if ref_add:
+                before = stripped[: ref_add.start()].strip(" ,.;:!?")
+                obj = (ref_add.group("obj") or "").strip(" ,.;:!?")
+                after = stripped[ref_add.end() :].strip(" ,.;:!?")
+                if obj.lower() in {"", "this", "that", "it"}:
+                    cleaned = " ".join(part for part in (before, after) if part).strip()
+                else:
+                    cleaned = " ".join(part for part in (before, obj, after) if part).strip()
+            else:
+                cleaned = re.sub(
+                    r"[,.;!\s]*\b(?:please\s+|pls\s+)?(?:remember\s+(?:that|this)|note\s+that)\b[:,.;!\s]*",
+                    " ",
+                    stripped,
+                    flags=re.IGNORECASE,
+                ).strip(" ,.;:!?")
+            if (len(cleaned) < 6 or cleaned.lower() in {"it", "that", "this"}) and recent_user_message:
+                cleaned = recent_user_message.strip()
+            if cleaned and not re.match(
+                r"^\s*(?:why\s+)?(?:did|didn'?t|didnt|do|don'?t|dont|have|haven'?t|havent|has|hasn'?t|hasnt|was|were)\s+(?:you|u)\b",
+                cleaned,
+                re.IGNORECASE,
+            ):
+                ops.append(
+                    PlannedMemoryOperation(
+                        op=MemoryOpType.ADD,
+                        content=cleaned,
+                        category=infer_category_from_text(cleaned) or MemoryCategory.PREFERENCE.value,
+                    )
+                )
 
     if "RETRIEVE" in hinted_ops:
         inferred_cat = None

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastembed.rerank.cross_encoder import TextCrossEncoder
@@ -10,13 +11,13 @@ from backend.core.config import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_MINILM_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+# Cap ORT threads (max 4) and disable spin-waiting to cut CPU contention under concurrent load
+_DEFAULT_ONNX_THREADS: int = max(2, min(4, (os.cpu_count() or 4) // 2))
+_DEFAULT_ORT_SESSION_OPTIONS: Dict[str, str] = {"session.intra_op.allow_spinning": "0"}
 
-# Per-model sigmoid thresholds (HIGH_THRESHOLD, FUZZY_THRESHOLD) calibrated for each reranker family.
+# Per-model sigmoid thresholds (HIGH_THRESHOLD, FUZZY_THRESHOLD) calibrated for MiniLM.
 RERANKER_MODEL_THRESHOLDS: Dict[str, Tuple[float, float]] = {
     "Xenova/ms-marco-MiniLM-L-6-v2": (0.75, 0.25),
-    "jinaai/jina-reranker-v1-tiny-en": (0.70, 0.40),
-    "jinaai/jina-reranker-v1-turbo-en": (0.70, 0.40),
-    "jinaai/jina-reranker-v2-base-multilingual": (0.70, 0.40),
 }
 
 _reranker_instance: Optional[TextCrossEncoder] = None
@@ -90,7 +91,12 @@ def get_reranker() -> TextCrossEncoder:
         fallback_model = DEFAULT_MINILM_MODEL
         # 1. Prefer already-cached primary model (non-blocking)
         try:
-            _reranker_instance = TextCrossEncoder(model_name=primary_model, local_files_only=True)
+            _reranker_instance = TextCrossEncoder(
+                model_name=primary_model,
+                local_files_only=True,
+                threads=_DEFAULT_ONNX_THREADS,
+                extra_session_options=_DEFAULT_ORT_SESSION_OPTIONS,
+            )
             _active_reranker_model = primary_model
             return _reranker_instance
         except Exception:
@@ -99,7 +105,12 @@ def get_reranker() -> TextCrossEncoder:
         # 2. Fallback to already-cached lightweight English MiniLM cleanly with loud alert
         if primary_model != fallback_model:
             try:
-                _reranker_instance = TextCrossEncoder(model_name=fallback_model, local_files_only=True)
+                _reranker_instance = TextCrossEncoder(
+                    model_name=fallback_model,
+                    local_files_only=True,
+                    threads=_DEFAULT_ONNX_THREADS,
+                    extra_session_options=_DEFAULT_ORT_SESSION_OPTIONS,
+                )
                 _active_reranker_model = fallback_model
                 fb_high, fb_fuzzy = get_confidence_thresholds(fallback_model)
                 logger.error(
@@ -116,7 +127,11 @@ def get_reranker() -> TextCrossEncoder:
 
         # 3. Cold machine with neither model cached: download primary, then fallback
         try:
-            _reranker_instance = TextCrossEncoder(model_name=primary_model)
+            _reranker_instance = TextCrossEncoder(
+                model_name=primary_model,
+                threads=_DEFAULT_ONNX_THREADS,
+                extra_session_options=_DEFAULT_ORT_SESSION_OPTIONS,
+            )
             _active_reranker_model = primary_model
         except Exception as exc:
             fb_high, fb_fuzzy = get_confidence_thresholds(fallback_model)
@@ -129,7 +144,11 @@ def get_reranker() -> TextCrossEncoder:
                 fb_high,
                 fb_fuzzy,
             )
-            _reranker_instance = TextCrossEncoder(model_name=fallback_model)
+            _reranker_instance = TextCrossEncoder(
+                model_name=fallback_model,
+                threads=_DEFAULT_ONNX_THREADS,
+                extra_session_options=_DEFAULT_ORT_SESSION_OPTIONS,
+            )
             _active_reranker_model = fallback_model
     return _reranker_instance
 
@@ -172,3 +191,14 @@ def rerank_chunks(
     # Sort descending by neural score
     scored_list.sort(key=lambda x: x.score, reverse=True)
     return scored_list[:top_k]
+
+
+def warmup_reranker() -> None:
+    """Preloads cross-encoder ONNX weights and pre-allocates batch inference buffers at boot."""
+    reranker = get_reranker()
+    sample_passage = (
+        "[Document: Corporate Policy | Department: Enterprise | Section: Guidelines] "
+        "Authorized personnel receive per-diem allowances and expense reimbursements subject to audit verification. "
+        * 4
+    )
+    list(reranker.rerank("policy allowance guidelines for personnel", [sample_passage] * 12))
