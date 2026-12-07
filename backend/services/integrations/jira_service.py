@@ -497,6 +497,67 @@ class JiraService:
             }
         return await self._make_request("GET", f"/rest/api/3/issue/{issue_key_or_id}")
 
+    async def get_issue_details(self, issue_key_or_id: str) -> Dict[str, Any]:
+        """Retrieves normalized summary, plain-text description, status, and project metadata for a Jira key."""
+        clean_key = (issue_key_or_id or "").strip().upper()
+        if not clean_key:
+            return {"status": "ERROR", "message": "Missing Jira ticket key."}
+
+        project_dept_map = {"ENG": "Engineering", "HRSD": "HR", "FNA": "Finance"}
+        if not self.is_configured:
+            if is_test_environment():
+                raw = await self.get_issue(clean_key)
+            else:
+                return {"status": "ERROR", "message": "Jira Cloud credentials are not configured."}
+        else:
+            try:
+                raw = await self.get_issue(clean_key)
+            except Exception as exc:
+                logger.warning("Jira get_issue_details(%s) failed: %s", clean_key, exc)
+                return {
+                    "status": "ERROR",
+                    "message": f"Jira ticket {clean_key} could not be retrieved ({str(exc)}).",
+                }
+
+        fields = raw.get("fields") or {}
+        summary = str(fields.get("summary") or "").strip()
+        desc_text = extract_adf_text(fields.get("description"))
+        status_name = str((fields.get("status") or {}).get("name") or "Unknown").strip()
+        key = str(raw.get("key") or clean_key).strip().upper()
+        project_key = str((fields.get("project") or {}).get("key") or key.split("-", 1)[0]).strip().upper()
+        return {
+            "status": "SUCCESS",
+            "key": key,
+            "summary": summary,
+            "description": desc_text,
+            "issue_status": status_name,
+            "project_key": project_key,
+            "department": project_dept_map.get(project_key),
+            "url": f"{self.base_url}/browse/{key}" if self.base_url else "",
+        }
+
+
+def extract_adf_text(node: Any) -> str:
+    """Recursively converts a Jira Atlassian Document Format (ADF) payload or string into plain text."""
+    if not node:
+        return ""
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, list):
+        parts = [extract_adf_text(item) for item in node]
+        return "\n".join(p for p in parts if p)
+    if isinstance(node, dict):
+        node_type = node.get("type")
+        if node_type == "text":
+            return str(node.get("text") or "")
+        if node_type == "hardBreak":
+            return "\n"
+        children = [extract_adf_text(child) for child in (node.get("content") or [])]
+        sep = "" if node_type == "paragraph" else "\n"
+        joined = sep.join(c for c in children if c)
+        return joined.strip()
+    return str(node).strip()
+
 
 # Global singleton instance
 jira_service = JiraService()

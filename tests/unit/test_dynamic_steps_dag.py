@@ -248,3 +248,121 @@ async def test_round_cap_stops_at_max_dag_rounds():
     assert MAX_DAG_ROUNDS == 3
     assert resp.plan.rounds_executed == MAX_DAG_ROUNDS
     assert len(resp.plan.tasks) == MAX_DAG_ROUNDS
+
+
+@pytest.mark.asyncio
+async def test_execute_task_github_get_issue_and_jira_get_issue_three_hop():
+    """Real execute_task handlers traverse GitHub #A -> Jira ENG-9 -> GitHub #B in 3 rounds."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.chat import ToolAction
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+
+    user = User(
+        username="u_admin",
+        email="aadishpcs@gmail.com",
+        hashed_password="x",
+        role=Role.ADMIN,
+        department="Engineering",
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    initial_plan = ExecutionPlan(
+        original_query="Tell me about GitHub issue #101",
+        tasks=[PlanTask(id=1, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_GET_ISSUE, query="GitHub issue #101")],
+    )
+    round2_task = PlanTask(id=2, type=PlanTaskType.STRUCTURED_LOOKUP, tool_action=ToolAction.JIRA_GET_ISSUE, query="ENG-9", depends_on=[1])
+    round3_task = PlanTask(id=3, type=PlanTaskType.GITHUB_SEARCH, tool_action=ToolAction.GITHUB_GET_ISSUE, query="GitHub issue #102", depends_on=[2])
+
+    async def fake_gh_get_issue(issue_number: int, repo=None):
+        if issue_number == 101:
+            return {
+                "status": "SUCCESS",
+                "repository": "aadish-25/cortex-testing",
+                "count": 1,
+                "issues": [{"number": 101, "title": "Ref", "body": "Refer to Jira ticket ENG-9.", "author": "aadish-25", "labels": [], "state": "open", "html_url": "https://github.com/aadish-25/cortex-testing/issues/101"}],
+            }
+        return {
+            "status": "SUCCESS",
+            "repository": "aadish-25/cortex-testing",
+            "count": 1,
+            "issues": [{"number": 102, "title": "Enterprise Claim", "body": "Cloud Code purchase for the entire enterprise. Please verify your payment before claiming it.", "author": "aadish-25", "labels": [], "state": "open", "html_url": "https://github.com/aadish-25/cortex-testing/issues/102"}],
+        }
+
+    fake_jira_raw = {
+        "key": "ENG-9",
+        "fields": {
+            "summary": "Cloud Code Max Plan",
+            "status": {"name": "To Do"},
+            "project": {"key": "ENG"},
+            "description": {
+                "type": "doc",
+                "version": 1,
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Cloud Code Max plan successfully purchased. Refer to GitHub issue #102."}]}],
+            },
+        },
+    }
+
+    reflect_mock = AsyncMock(
+        side_effect=[
+            ([round2_task], "Issue #101 references Jira ENG-9."),
+            ([round3_task], "Jira ENG-9 references GitHub #102."),
+        ]
+    )
+
+    with patch("backend.services.orchestration.dag_orchestrator.plan_and_decompose_query", new=AsyncMock(return_value=initial_plan)), \
+         patch("backend.services.orchestration.dag_orchestrator.plan_followup_round", reflect_mock), \
+         patch("backend.services.integrations.github_service.github_service.get_issue", side_effect=fake_gh_get_issue), \
+         patch("backend.services.integrations.github_service.github_service.authorize_access", return_value=(True, "")), \
+         patch("backend.services.integrations.jira_service.jira_service.token", "tok"), \
+         patch("backend.services.integrations.jira_service.jira_service.email", "aadishpcs@gmail.com"), \
+         patch("backend.services.integrations.jira_service.jira_service.base_url", "https://weareinterns.atlassian.net"), \
+         patch("backend.services.integrations.jira_service.jira_service.get_issue", new=AsyncMock(return_value=fake_jira_raw)):
+        resp = await orchestrate_dag_execution(
+            client=MagicMock(),
+            session=AsyncMock(),
+            user=user,
+            query="Tell me about GitHub issue #101",
+        )
+
+    assert resp.plan.rounds_executed == 3
+    assert len(resp.plan.tasks) == 3
+    assert "ENG-9" in resp.final_response
+    assert "Cloud Code Max plan successfully purchased" in resp.final_response
+    assert "Please verify your payment before claiming it" in resp.final_response
+    assert resp.dag_trace["rounds_executed"] == 3
+
+
+@pytest.mark.asyncio
+async def test_jira_get_issue_enforces_department_rbac():
+    """Non-admin users cannot inspect Jira tickets mapped to another department."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.chat import ToolAction
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import execute_task
+
+    eng_user = User(
+        username="u_eng",
+        email="eng@cortex.dev",
+        hashed_password="x",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+    )
+    fake_details = {
+        "status": "SUCCESS",
+        "key": "FNA-12",
+        "summary": "Executive Payroll",
+        "description": "Confidential payroll adjustment",
+        "issue_status": "Open",
+        "project_key": "FNA",
+        "department": "Finance",
+        "url": "https://weareinterns.atlassian.net/browse/FNA-12",
+    }
+    task = PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, tool_action=ToolAction.JIRA_GET_ISSUE, query="FNA-12")
+    with patch("backend.services.integrations.jira_service.jira_service.get_issue_details", new=AsyncMock(return_value=fake_details)):
+        out, cites = await execute_task(task, MagicMock(), AsyncMock(), eng_user, {})
+
+    assert out["status"] == "ACCESS_DENIED"
+    assert cites == []
