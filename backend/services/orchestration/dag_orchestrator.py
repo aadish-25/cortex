@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +11,11 @@ from backend.db.database import async_session
 
 from backend.models.chat import ChatMessage, ExecutionPlan, PlanTask, PlanTaskType, ToolAction, UpstreamContext
 from backend.models.user import User
-from backend.services.orchestration.query_planner import plan_and_decompose_query
+from backend.services.orchestration.query_planner import (
+    plan_and_decompose_query,
+    plan_followup_round,
+    task_signature,
+)
 from backend.services.orchestration.sql_lookup_service import execute_sql_lookup
 from backend.services.orchestration.web_search_service import (
     WebSearchResult,
@@ -766,6 +770,108 @@ SYSTEM_DAG_EDGES = [
 ]
 
 
+MAX_DAG_ROUNDS = 3
+MAX_TOTAL_TASKS = 8
+
+
+def _should_reflect_after_round(
+    plan: ExecutionPlan,
+    task_outputs: Dict[int, Any],
+    round_idx: int,
+) -> bool:
+    """
+    Zero-cost short-circuit gate for iterative DAG reflection.
+    Skips extra LLM calls when results are already strong or conversational/action-terminal.
+    """
+    if round_idx >= MAX_DAG_ROUNDS or not plan.tasks or len(plan.tasks) >= MAX_TOTAL_TASKS:
+        return False
+
+    for output in task_outputs.values():
+        if isinstance(output, dict) and output.get("status") == "ACTION_DRAFT_PENDING":
+            return False
+
+    terminal_types = {PlanTaskType.DIRECT_CHAT, PlanTaskType.ADMIN_OPERATION, PlanTaskType.ACTION_WORKFLOW}
+    if all(t.type in terminal_types for t in plan.tasks):
+        return False
+
+    if all(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks):
+        all_strong = all(
+            isinstance(task_outputs.get(t.id), SearchResult)
+            and task_outputs[t.id].confidence == ConfidenceLevel.HIGH
+            and len(task_outputs[t.id].chunks) >= 2
+            for t in plan.tasks
+        )
+        if all_strong:
+            return False
+
+    return True
+
+
+def _format_observations_for_reflection(plan: ExecutionPlan, task_outputs: Dict[int, Any]) -> str:
+    """Formats completed task outputs inside untrusted XML observation boundaries for reflection."""
+    blocks: List[str] = []
+    for task in plan.tasks:
+        output = task_outputs.get(task.id)
+        summary = "(empty)"
+        if isinstance(output, SearchResult):
+            if output.chunks:
+                top_snippets = "; ".join(f"{c.citation}: {c.text[:160]}" for c in output.chunks[:3])
+                summary = f"confidence={output.confidence.value}, chunks={len(output.chunks)}, top=[{top_snippets}]"
+            else:
+                summary = f"confidence={output.confidence.value}, chunks=0, fallback={output.fallback_message or ''}"
+        elif isinstance(output, list):
+            summary = f"items={len(output)}, sample={str(output[:2])[:400]}"
+        elif isinstance(output, dict):
+            ctx = extract_upstream_context({task.id: output})
+            meta_parts: List[str] = []
+            if ctx.issue_numbers:
+                meta_parts.append(f"issues={ctx.issue_numbers[:10]}")
+            if ctx.pr_numbers:
+                meta_parts.append(f"prs={ctx.pr_numbers[:10]}")
+            if ctx.file_paths:
+                meta_parts.append(f"paths={ctx.file_paths[:10]}")
+            if ctx.drive_file_names:
+                meta_parts.append(f"drive_files={ctx.drive_file_names[:10]}")
+            if ctx.summaries:
+                meta_parts.append("summaries=" + " | ".join(s[:220] for s in ctx.summaries[:3]))
+            if not meta_parts:
+                meta_parts.append(str(output)[:400])
+            summary = "; ".join(meta_parts)
+        elif output is not None:
+            summary = str(output)[:400]
+
+        blocks.append(
+            f'<tool_observation task_id="{task.id}" type="{task.type.value}">\n'
+            f"{escape_external_untrusted_content(summary)}\n"
+            "</tool_observation>"
+        )
+    return "\n".join(blocks)
+
+
+def _record_node_detail(
+    node_details: Dict[str, Dict[str, Any]],
+    executed_nodes: set[str],
+    node_id: str,
+    latency: float,
+    input_summary: str,
+    output_summary: str,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Records or accumulates execution telemetry for a node across one or more DAG rounds."""
+    executed_nodes.add(node_id)
+    prev = node_details.get(node_id)
+    total_ms = round((float(prev.get("latency_ms", 0.0)) if prev else 0.0) + latency, 2)
+    entry: Dict[str, Any] = {
+        "status": "completed",
+        "latency_ms": total_ms,
+        "input_summary": input_summary,
+        "output_summary": output_summary,
+    }
+    if extra:
+        entry.update(extra)
+    node_details[node_id] = entry
+
+
 def build_dag_trace(
     query: str,
     plan: ExecutionPlan,
@@ -775,7 +881,13 @@ def build_dag_trace(
     stage_latencies: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     spans = stage_latencies or {}
+    rounds_executed = getattr(plan, "rounds_executed", 1) or 1
+    reflection_notes = list(getattr(plan, "reflection_notes", None) or [])
     executed_nodes: set[str] = {"user_query", "memory_context", "planner", "synthesis"}
+    planner_summary = f"Decomposed into {len(plan.tasks)} task(s)"
+    if rounds_executed > 1:
+        planner_summary += f" across {rounds_executed} round(s)"
+
     node_details: Dict[str, Dict[str, Any]] = {
         "user_query": {
             "status": "completed",
@@ -793,7 +905,9 @@ def build_dag_trace(
             "status": "completed",
             "latency_ms": round(float(spans.get("planner", 0.0)), 2),
             "input_summary": query[:120],
-            "output_summary": f"Decomposed into {len(plan.tasks)} task(s)",
+            "output_summary": planner_summary,
+            "rounds_executed": rounds_executed,
+            "reflection_notes": reflection_notes,
         },
         "synthesis": {
             "status": "completed",
@@ -808,115 +922,113 @@ def build_dag_trace(
         latency = round(float(task_latencies.get(task.id, 0.0)), 2)
         output = task_outputs.get(task.id)
         if task.type == PlanTaskType.INTERNAL_RAG:
-            executed_nodes.add("internal_rag")
-            executed_nodes.add("reranker")
             chunks_cnt = len(output.chunks) if isinstance(output, SearchResult) else 0
             reranker_model = getattr(output, "reranker_model", None) if isinstance(output, SearchResult) else None
             if reranker_model and not trace_reranker_model:
                 trace_reranker_model = reranker_model
             rerank_ms = round(
-                float(
-                    spans.get(
-                        "reranker",
-                        getattr(output, "rerank_latency_ms", 0.0) if isinstance(output, SearchResult) else 0.0,
-                    )
-                ),
+                float(getattr(output, "rerank_latency_ms", 0.0) if isinstance(output, SearchResult) else spans.get("reranker", 0.0)),
                 2,
             )
             crag_ms = round(
-                float(
-                    spans.get(
-                        "crag_recovery",
-                        getattr(output, "crag_latency_ms", 0.0) if isinstance(output, SearchResult) else 0.0,
-                    )
-                ),
+                float(getattr(output, "crag_latency_ms", 0.0) if isinstance(output, SearchResult) else spans.get("crag_recovery", 0.0)),
                 2,
             )
             has_crag = isinstance(output, SearchResult) and (
                 output.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW) or crag_ms > 0.0
             )
-            # task_latencies includes reranking + CRAG recovery spans; subtract so total_latency_ms is not double-counted
             retrieval_only_ms = round(max(0.0, latency - rerank_ms - (crag_ms if has_crag else 0.0)), 2)
-            node_details["internal_rag"] = {
-                "status": "completed",
-                "latency_ms": retrieval_only_ms,
-                "input_summary": f"Query: {task.query}",
-                "output_summary": f"Hybrid retrieved {chunks_cnt} chunk(s) (Confidence: {output.confidence.value if isinstance(output, SearchResult) else 'N/A'})",
-            }
-            node_details["reranker"] = {
-                "status": "completed",
-                "latency_ms": rerank_ms,
-                "model": reranker_model,
-                "input_summary": f"Reranking candidate chunks for: {task.query[:60]}",
-                "output_summary": f"Top score: {output.top_score if isinstance(output, SearchResult) else 'N/A'}",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "internal_rag",
+                retrieval_only_ms,
+                f"Query: {task.query}",
+                f"Hybrid retrieved {chunks_cnt} chunk(s) (Confidence: {output.confidence.value if isinstance(output, SearchResult) else 'N/A'})",
+            )
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "reranker",
+                rerank_ms,
+                f"Reranking candidate chunks for: {task.query[:60]}",
+                f"Top score: {output.top_score if isinstance(output, SearchResult) else 'N/A'}",
+                extra={"model": reranker_model},
+            )
             if has_crag:
-                executed_nodes.add("crag_recovery")
-                node_details["crag_recovery"] = {
-                    "status": "completed",
-                    "latency_ms": crag_ms,
-                    "input_summary": "Confidence low/fuzzy — CRAG single-pass recovery triggered",
-                    "output_summary": "Query reformulations and probe executed",
-                }
+                _record_node_detail(
+                    node_details,
+                    executed_nodes,
+                    "crag_recovery",
+                    crag_ms,
+                    "Confidence low/fuzzy — CRAG single-pass recovery triggered",
+                    "Query reformulations and probe executed",
+                )
         elif task.type == PlanTaskType.GITHUB_SEARCH:
-            executed_nodes.add("github_search")
             action_name = task.tool_action.value if task.tool_action else "search"
-            node_details["github_search"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Action: {action_name} | Query: {task.query}",
-                "output_summary": f"Status: {output.get('status', 'SUCCESS') if isinstance(output, dict) else 'SUCCESS'}",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "github_search",
+                latency,
+                f"Action: {action_name} | Query: {task.query}",
+                f"Status: {output.get('status', 'SUCCESS') if isinstance(output, dict) else 'SUCCESS'}",
+            )
         elif task.type == PlanTaskType.DRIVE_SEARCH:
-            executed_nodes.add("drive_search")
-            node_details["drive_search"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Query: {task.query}",
-                "output_summary": "Google Drive search and document inspection complete",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "drive_search",
+                latency,
+                f"Query: {task.query}",
+                "Google Drive search and document inspection complete",
+            )
         elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
-            executed_nodes.add("sql_lookup")
-            node_details["sql_lookup"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Query: {task.query}",
-                "output_summary": f"Records: {output.get('records_count', 0) if isinstance(output, dict) else 0}",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "sql_lookup",
+                latency,
+                f"Query: {task.query}",
+                f"Records: {output.get('records_count', 0) if isinstance(output, dict) else 0}",
+            )
         elif task.type == PlanTaskType.EXTERNAL_WEB:
-            executed_nodes.add("web_search")
-            node_details["web_search"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Query: {task.query}",
-                "output_summary": f"Retrieved {len(output) if isinstance(output, list) else 0} external result(s)",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "web_search",
+                latency,
+                f"Query: {task.query}",
+                f"Retrieved {len(output) if isinstance(output, list) else 0} external result(s)",
+            )
         elif task.type == PlanTaskType.ACTION_WORKFLOW:
-            executed_nodes.add("action_workflow")
-            node_details["action_workflow"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Action query: {task.query}",
-                "output_summary": "Provisioned structured ActionCard draft",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "action_workflow",
+                latency,
+                f"Action query: {task.query}",
+                "Provisioned structured ActionCard draft",
+            )
         elif task.type == PlanTaskType.ADMIN_OPERATION:
-            executed_nodes.add("admin_ops")
-            node_details["admin_ops"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Diagnostic: {task.tool_action.value if task.tool_action else 'ops'}",
-                "output_summary": "Admin telemetry collected",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "admin_ops",
+                latency,
+                f"Diagnostic: {task.tool_action.value if task.tool_action else 'ops'}",
+                "Admin telemetry collected",
+            )
         elif task.type == PlanTaskType.DIRECT_CHAT:
-            executed_nodes.add("direct_chat")
-            node_details["direct_chat"] = {
-                "status": "completed",
-                "latency_ms": latency,
-                "input_summary": f"Conversational query: {task.query[:80]}",
-                "output_summary": "Disambiguation or direct response generated",
-            }
+            _record_node_detail(
+                node_details,
+                executed_nodes,
+                "direct_chat",
+                latency,
+                f"Conversational query: {task.query[:80]}",
+                "Disambiguation or direct response generated",
+            )
 
-    # Populate skipped details for nodes not executed
     for n in SYSTEM_DAG_NODES:
         nid = n["id"]
         if nid not in executed_nodes:
@@ -945,6 +1057,8 @@ def build_dag_trace(
         "total_latency_ms": round(total_latency, 2),
         "confidence": overall_confidence.value,
         "reranker_model": trace_reranker_model,
+        "rounds_executed": rounds_executed,
+        "reflection_notes": reflection_notes,
     }
 
 
@@ -957,8 +1071,9 @@ async def orchestrate_dag_execution(
     retrieval_top_k: int = 5,
     input_latency_ms: float = 0.0,
     memory_latency_ms: float = 0.0,
+    on_step: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
 ) -> OrchestratorResponse:
-    """Plan and execute a validated DAG in concurrent topological layers.
+    """Plan and execute a bounded iterative Plan-Execute-Reflect DAG in concurrent topological layers.
 
     Each task in a concurrent layer receives its own AsyncSession because
     SQLAlchemy AsyncSession instances are not safe for concurrent use.
@@ -966,14 +1081,17 @@ async def orchestrate_dag_execution(
     t_plan0 = time.perf_counter()
     plan = await plan_and_decompose_query(query=query, history=history, user_role=user.role.value)
     planner_ms = (time.perf_counter() - t_plan0) * 1000.0
-    layers = _topological_layers(plan.tasks)
+    plan.rounds_executed = 1
+    plan.reflection_notes = []
+
     task_outputs: Dict[int, Any] = {}
     task_latencies: Dict[int, float] = {}
     all_citations: List[str] = []
+    seen_signatures = {task_signature(t) for t in plan.tasks}
 
     async def run_task(task: PlanTask, layer_size: int) -> tuple[int, Any, List[str], float]:
         t0 = time.perf_counter()
-        upstream = {dep_id: task_outputs[dep_id] for dep_id in task.depends_on}
+        upstream = {dep_id: task_outputs[dep_id] for dep_id in task.depends_on if dep_id in task_outputs}
         if layer_size > 1:
             async with async_session() as isolated_session:
                 out, cites = await execute_task(task, client, isolated_session, user, upstream, retrieval_top_k=retrieval_top_k, history=history)
@@ -982,17 +1100,79 @@ async def orchestrate_dag_execution(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return task.id, out, cites, elapsed_ms
 
-    for layer in layers:
-        # A task is marked complete only after its output has been produced.
-        results = await asyncio.gather(*(run_task(task, len(layer)) for task in layer))
-        for task_id, output, citations, elapsed_ms in results:
-            task_outputs[task_id] = output
-            task_latencies[task_id] = elapsed_ms
-            task = next(item for item in plan.tasks if item.id == task_id)
-            task.status = "COMPLETED"
-            task.output = output
-            task.citations = citations
-            all_citations.extend(citations)
+    async def _execute_batch(batch_tasks: List[PlanTask]) -> None:
+        if not batch_tasks:
+            return
+        # Run only the new batch's topological layers while allowing dependencies on already-completed tasks
+        batch_ids = {t.id for t in batch_tasks}
+        scoped = [
+            PlanTask(
+                id=t.id,
+                type=t.type,
+                query=t.query,
+                tool_action=t.tool_action,
+                depends_on=[dep for dep in t.depends_on if dep in batch_ids],
+            )
+            for t in batch_tasks
+        ]
+        for layer in _topological_layers(scoped):
+            results = await asyncio.gather(*(run_task(next(item for item in batch_tasks if item.id == task.id), len(layer)) for task in layer))
+            for task_id, output, citations, elapsed_ms in results:
+                task_outputs[task_id] = output
+                task_latencies[task_id] = elapsed_ms
+                task_obj = next(item for item in plan.tasks if item.id == task_id)
+                task_obj.status = "COMPLETED"
+                task_obj.output = output
+                task_obj.citations = citations
+                all_citations.extend(citations)
+
+    # Round 1 execution
+    await _execute_batch(list(plan.tasks))
+
+    # Bounded Plan-Execute-Reflect follow-up rounds (up to MAX_DAG_ROUNDS)
+    for round_idx in range(1, MAX_DAG_ROUNDS):
+        if not _should_reflect_after_round(plan, task_outputs, round_idx):
+            break
+        if on_step is not None:
+            await on_step({
+                "step": len(plan.tasks) + 1,
+                "total_steps": len(plan.tasks) + 3,
+                "stage": "reflecting",
+                "message": "Evaluating tool results for follow-up lookups",
+            })
+
+        t_ref0 = time.perf_counter()
+        observations = _format_observations_for_reflection(plan, task_outputs)
+        remaining_budget = min(3, MAX_TOTAL_TASKS - len(plan.tasks))
+        next_id = max((t.id for t in plan.tasks), default=0) + 1
+        new_tasks, note = await plan_followup_round(
+            query=query,
+            completed_tasks=list(plan.tasks),
+            observations_summary=observations,
+            next_task_id=next_id,
+            max_new_tasks=remaining_budget,
+            user_role=user.role.value,
+            seen_signatures=seen_signatures,
+        )
+        planner_ms += (time.perf_counter() - t_ref0) * 1000.0
+        if note:
+            plan.reflection_notes.append(f"Round {round_idx + 1}: {note}")
+        if not new_tasks:
+            break
+
+        for t in new_tasks:
+            seen_signatures.add(task_signature(t))
+        plan.tasks.extend(new_tasks)
+        plan.rounds_executed = round_idx + 1
+
+        if on_step is not None:
+            await on_step({
+                "step": len(plan.tasks),
+                "total_steps": len(plan.tasks) + 2,
+                "stage": "executing",
+                "message": f"Running follow-up lookup (round {plan.rounds_executed})",
+            })
+        await _execute_batch(new_tasks)
 
     t_join0 = time.perf_counter()
     final_text, citation_map, evidence_chunks = synthesis_join_node(plan, task_outputs, all_citations)

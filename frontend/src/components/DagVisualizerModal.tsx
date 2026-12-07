@@ -44,6 +44,8 @@ export interface DagTraceData {
   node_details: Record<string, DagNodeDetail>
   total_latency_ms: number
   confidence: string
+  rounds_executed?: number
+  reflection_notes?: string[]
 }
 
 interface DagVisualizerModalProps {
@@ -170,6 +172,21 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
               <strong style={{ color: 'var(--text-strong)' }}>
                 {dagTrace.executed_node_ids.length} of {dagTrace.nodes.length} nodes
               </strong>
+              {(dagTrace.rounds_executed ?? 1) > 1 && (
+                <span
+                  style={{
+                    marginLeft: 6,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    fontSize: 11,
+                    fontWeight: 600,
+                    background: 'var(--accent-soft, rgba(99, 102, 241, 0.14))',
+                    color: 'var(--accent, #6366f1)',
+                  }}
+                >
+                  {dagTrace.rounds_executed} rounds
+                </span>
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: 'var(--text)' }}>
@@ -416,6 +433,18 @@ export function DagVisualizerModal({ dagTrace, onClose }: DagVisualizerModalProp
                     {selectedDetail.output_summary || 'No output recorded.'}
                   </div>
                 </div>
+                {selectedNode.id === 'planner' && (dagTrace.reflection_notes?.length ?? 0) > 0 && (
+                  <div style={{ marginTop: 14 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted)', marginBottom: 6 }}>
+                      Reflection Rounds
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5, color: 'var(--text)', lineHeight: 1.45 }}>
+                      {dagTrace.reflection_notes!.map((note, idx) => (
+                        <li key={idx}>{note}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             ) : (
               <div style={{ textAlign: 'center', padding: '36px 0', color: 'var(--muted)', fontSize: 13 }}>
