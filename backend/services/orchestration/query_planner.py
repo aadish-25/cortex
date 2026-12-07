@@ -303,6 +303,10 @@ def classify_task_intent(
     ):
         return PlanTaskType.ACTION_WORKFLOW
 
+    # Explicit Jira issue key inspection (offline fallback; runs after ACTION_WORKFLOW so "raise ticket referencing ENG-1" stays ACTION_WORKFLOW)
+    if re.search(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", query_text):
+        return PlanTaskType.STRUCTURED_LOOKUP
+
     # Explicit GitHub keywords
     if any(k in q_lower for k in ["github", "pull request", "repo", "pr #", "git commit", "codebase", "branch"]):
         return PlanTaskType.GITHUB_SEARCH
