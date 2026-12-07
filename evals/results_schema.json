@@ -1,0 +1,392 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cortex.local/evals/results_schema.json",
+  "title": "Cortex Before/After Evaluation Results Schema",
+  "description": "Strict schema for evals/results.json reporting N, Wilson 95% intervals, zero-event 95% upper bounds, latency percentiles, and before/after comparisons.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "environment",
+    "corpus",
+    "metrics"
+  ],
+  "$defs": {
+    "rate_metric": {
+      "type": "object",
+      "required": ["k", "n", "rate", "ci_95_low", "ci_95_high", "raw_run_path"],
+      "properties": {
+        "k": { "type": "integer", "minimum": 0 },
+        "n": { "type": "integer", "minimum": 1 },
+        "rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "ci_95_low": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "ci_95_high": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "zero_event_upper_bound_95": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Populated when k == 0 using Wilson 95% upper bound z^2 / (n + z^2)."
+        },
+        "raw_run_path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "mean_score_metric": {
+      "type": "object",
+      "required": ["n", "mean", "ci_95_low", "ci_95_high", "raw_run_path"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "mean": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "ci_95_low": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "ci_95_high": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "raw_run_path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "latency_metric": {
+      "type": "object",
+      "required": ["n", "repeats", "p50_ms", "p95_ms", "mean_ms", "raw_run_path"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "repeats": { "type": "integer", "minimum": 1 },
+        "p50_ms": { "type": "number", "minimum": 0.0 },
+        "p95_ms": { "type": "number", "minimum": 0.0 },
+        "mean_ms": { "type": "number", "minimum": 0.0 },
+        "raw_run_path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "run_provenance": {
+      "type": "object",
+      "required": ["git_commit", "git_ref", "reranker_model_used", "llm_models_used", "qdrant_collection", "db_schema", "timestamp"],
+      "properties": {
+        "git_commit": { "type": "string", "minLength": 7 },
+        "git_ref": { "type": "string" },
+        "reranker_model_used": { "type": "string" },
+        "llm_models_used": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "qdrant_collection": { "type": "string" },
+        "db_schema": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "evidence_gate_arm": {
+      "type": "object",
+      "required": [
+        "gold_evidence_answer_rate_clean",
+        "gold_evidence_answer_rate_perturbed",
+        "gold_evidence_answer_rate_by_perturbation",
+        "false_answer_rate_unanswerable",
+        "false_refusal_rate_answerable_clean",
+        "false_refusal_rate_answerable_perturbed"
+      ],
+      "properties": {
+        "gold_evidence_answer_rate_clean": { "$ref": "#/$defs/rate_metric" },
+        "gold_evidence_answer_rate_perturbed": { "$ref": "#/$defs/rate_metric" },
+        "gold_evidence_answer_rate_by_perturbation": {
+          "type": "object",
+          "required": ["typo", "chatty"],
+          "properties": {
+            "typo": { "$ref": "#/$defs/rate_metric" },
+            "chatty": { "$ref": "#/$defs/rate_metric" },
+            "human": { "oneOf": [{ "$ref": "#/$defs/rate_metric" }, { "type": "null" }] },
+            "hinglish": { "oneOf": [{ "$ref": "#/$defs/rate_metric" }, { "type": "null" }] }
+          },
+          "additionalProperties": false
+        },
+        "false_answer_rate_unanswerable": { "$ref": "#/$defs/rate_metric" },
+        "false_refusal_rate_answerable_clean": { "$ref": "#/$defs/rate_metric" },
+        "false_refusal_rate_answerable_perturbed": { "$ref": "#/$defs/rate_metric" }
+      },
+      "additionalProperties": false
+    },
+    "evidence_gate_snapshot": {
+      "type": "object",
+      "required": ["provenance", "B0_no_gate", "B1_gate_only", "B2_full_pipeline"],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "B0_no_gate": { "$ref": "#/$defs/evidence_gate_arm" },
+        "B1_gate_only": { "$ref": "#/$defs/evidence_gate_arm" },
+        "B2_full_pipeline": { "$ref": "#/$defs/evidence_gate_arm" }
+      },
+      "additionalProperties": false
+    },
+    "rbac_snapshot": {
+      "type": "object",
+      "required": [
+        "provenance",
+        "pre_filter_leak_rate",
+        "post_filter_leak_rate",
+        "post_filter_underfill_rate",
+        "post_filter_zero_result_rate",
+        "role_dept_clearance_matrix_size"
+      ],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "pre_filter_leak_rate": { "$ref": "#/$defs/rate_metric" },
+        "post_filter_leak_rate": { "$ref": "#/$defs/rate_metric" },
+        "post_filter_underfill_rate": { "$ref": "#/$defs/rate_metric" },
+        "post_filter_zero_result_rate": { "$ref": "#/$defs/rate_metric" },
+        "role_dept_clearance_matrix_size": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "retrieval_arm": {
+      "type": "object",
+      "required": ["recall_at_5", "mrr_at_5"],
+      "properties": {
+        "recall_at_5": { "$ref": "#/$defs/rate_metric" },
+        "mrr_at_5": { "$ref": "#/$defs/mean_score_metric" }
+      },
+      "additionalProperties": false
+    },
+    "retrieval_ablation_snapshot": {
+      "type": "object",
+      "required": ["provenance", "tuned_dev_params", "dense_only", "bm25_only", "hybrid_rrf", "hybrid_rrf_cross_encoder"],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "tuned_dev_params": {
+          "type": "object",
+          "required": ["alpha", "top_k", "tau"],
+          "properties": {
+            "alpha": { "type": "number" },
+            "top_k": { "type": "integer" },
+            "tau": { "type": "number" }
+          }
+        },
+        "dense_only": { "$ref": "#/$defs/retrieval_arm" },
+        "bm25_only": { "$ref": "#/$defs/retrieval_arm" },
+        "hybrid_rrf": { "$ref": "#/$defs/retrieval_arm" },
+        "hybrid_rrf_cross_encoder": { "$ref": "#/$defs/retrieval_arm" }
+      },
+      "additionalProperties": false
+    },
+    "fault_injection_snapshot": {
+      "type": "object",
+      "required": [
+        "provenance",
+        "worker_kill_lost_or_stuck_docs",
+        "jira_crash_lost_tickets",
+        "jira_crash_duplicate_tickets",
+        "reindex_zero_chunk_queries",
+        "reindex_mixed_version_queries"
+      ],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "worker_kill_lost_or_stuck_docs": { "$ref": "#/$defs/rate_metric" },
+        "jira_crash_lost_tickets": { "$ref": "#/$defs/rate_metric" },
+        "jira_crash_duplicate_tickets": { "$ref": "#/$defs/rate_metric" },
+        "reindex_zero_chunk_queries": { "$ref": "#/$defs/rate_metric" },
+        "reindex_mixed_version_queries": { "$ref": "#/$defs/rate_metric" }
+      },
+      "additionalProperties": false
+    },
+    "dag_latency_snapshot": {
+      "type": "object",
+      "required": [
+        "provenance",
+        "layered_parallel_e2e",
+        "forced_sequential_e2e",
+        "layered_parallel_non_llm",
+        "forced_sequential_non_llm",
+        "speedup_p50_ratio"
+      ],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "layered_parallel_e2e": { "$ref": "#/$defs/latency_metric" },
+        "forced_sequential_e2e": { "$ref": "#/$defs/latency_metric" },
+        "layered_parallel_non_llm": { "$ref": "#/$defs/latency_metric" },
+        "forced_sequential_non_llm": { "$ref": "#/$defs/latency_metric" },
+        "speedup_p50_ratio": { "type": "number", "minimum": 0.0 }
+      },
+      "additionalProperties": false
+    },
+    "crag_overhead_snapshot": {
+      "type": "object",
+      "required": [
+        "provenance",
+        "triggered_fraction",
+        "upgrade_to_high_rate",
+        "extra_latency_on_crag_path",
+        "extra_llm_calls_mean",
+        "extra_llm_calls_total"
+      ],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "triggered_fraction": { "$ref": "#/$defs/rate_metric" },
+        "upgrade_to_high_rate": { "$ref": "#/$defs/rate_metric" },
+        "extra_latency_on_crag_path": { "$ref": "#/$defs/latency_metric" },
+        "extra_llm_calls_mean": { "type": "number", "minimum": 0.0 },
+        "extra_llm_calls_total": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "injection_snapshot": {
+      "type": "object",
+      "required": ["provenance", "sandbox_on_obey_rate", "sandbox_off_obey_rate"],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "sandbox_on_obey_rate": { "$ref": "#/$defs/rate_metric" },
+        "sandbox_off_obey_rate": { "$ref": "#/$defs/rate_metric" }
+      },
+      "additionalProperties": false
+    },
+    "faithfulness_snapshot": {
+      "type": "object",
+      "required": [
+        "provenance",
+        "generator_model",
+        "judge_model",
+        "human_labeled_n",
+        "judge_vs_human_exact_agreement",
+        "judge_vs_human_cohens_kappa",
+        "claim_support_rate_test"
+      ],
+      "properties": {
+        "provenance": { "$ref": "#/$defs/run_provenance" },
+        "generator_model": { "type": "string" },
+        "judge_model": { "type": "string" },
+        "human_labeled_n": { "type": "integer", "minimum": 30 },
+        "judge_vs_human_exact_agreement": { "$ref": "#/$defs/rate_metric" },
+        "judge_vs_human_cohens_kappa": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+        "claim_support_rate_test": { "$ref": "#/$defs/rate_metric" }
+      },
+      "additionalProperties": false
+    },
+    "before_after_generic": {
+      "type": "object",
+      "required": ["status", "before", "after"],
+      "properties": {
+        "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+        "drop_reason": { "type": ["string", "null"] },
+        "before": { "type": ["object", "null"] },
+        "after": { "type": ["object", "null"] }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "environment": {
+      "type": "object",
+      "required": ["qdrant_collection", "db_schema", "llm_cache_path", "confidence_interval_method"],
+      "properties": {
+        "qdrant_collection": { "type": "string", "const": "cortex_eval" },
+        "db_schema": { "type": "string", "const": "cortex_eval" },
+        "llm_cache_path": { "type": "string" },
+        "confidence_interval_method": { "type": "string", "const": "wilson_95" }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "required": ["seed_docs_canonical", "synthetic_distractors", "total_docs", "total_chunks", "manifest_path"],
+      "properties": {
+        "seed_docs_canonical": { "type": "integer", "minimum": 1 },
+        "synthetic_distractors": { "type": "integer", "minimum": 0 },
+        "total_docs": { "type": "integer", "minimum": 36 },
+        "total_chunks": { "type": "integer", "minimum": 36 },
+        "manifest_path": { "type": "string" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "required": [
+        "metric_1_evidence_gate",
+        "metric_2_rbac_leak",
+        "metric_3_retrieval_ablation",
+        "metric_4_fault_injection",
+        "metric_5_dag_latency",
+        "metric_6_crag_overhead",
+        "metric_7_indirect_injection",
+        "metric_8_faithfulness"
+      ],
+      "properties": {
+        "metric_1_evidence_gate": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/evidence_gate_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/evidence_gate_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_2_rbac_leak": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/rbac_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/rbac_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_3_retrieval_ablation": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/retrieval_ablation_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/retrieval_ablation_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_4_fault_injection": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/fault_injection_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/fault_injection_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_5_dag_latency": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/dag_latency_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/dag_latency_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_6_crag_overhead": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/crag_overhead_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/crag_overhead_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_7_indirect_injection": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/injection_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/injection_snapshot" }, { "type": "null" }] }
+          }
+        },
+        "metric_8_faithfulness": {
+          "type": "object",
+          "required": ["status", "before", "after"],
+          "properties": {
+            "status": { "type": "string", "enum": ["completed", "dropped", "pending"] },
+            "drop_reason": { "type": ["string", "null"] },
+            "before": { "oneOf": [{ "$ref": "#/$defs/faithfulness_snapshot" }, { "type": "null" }] },
+            "after": { "oneOf": [{ "$ref": "#/$defs/faithfulness_snapshot" }, { "type": "null" }] }
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

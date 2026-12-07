@@ -15,9 +15,26 @@ __pycache__/
 
 # Databases & local storage
 *.db
+*.sqlite
 *.sqlite3
 cortex.db
 celerybeat-schedule*
+
+# Evals local data, generated corpus, run logs, DB maps, caches & GPU venv
+evals/cache/
+evals/.venv_gpu/
+evals/runs/
+evals/corpus_map_*.json
+evals/docs/
+evals/data/
+evals/adjudication/
+evals/analysis/
+evals/labeling/
+evals/results.json
+evals/results_v2.json
+
+# Personal local checklist
+MUST_DO_THINGS.md
 
 
 # Frontend dependencies and builds
