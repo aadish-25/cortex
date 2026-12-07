@@ -259,11 +259,12 @@ async def execute_task(
 
     # 4. Structured SQL / Ticket Lookup (Phase 4.1 Bounded Parameterized Queries + Jira Read)
     elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
-        jira_key_match = re.search(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", task.query or "")
+        key_flags = re.IGNORECASE if task.tool_action == ToolAction.JIRA_GET_ISSUE else 0
+        jira_key_match = re.search(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", task.query or "", flags=key_flags)
         if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and jira_key_match):
             from backend.models.enums import Role
             from backend.services.integrations.jira_service import jira_service
-            jira_key = jira_key_match.group(1) if jira_key_match else (task.query or "").strip()
+            jira_key = (jira_key_match.group(1) if jira_key_match else (task.query or "")).strip().upper()
             details = await jira_service.get_issue_details(jira_key)
             if details.get("status") != "SUCCESS":
                 return {

@@ -366,3 +366,46 @@ async def test_jira_get_issue_enforces_department_rbac():
 
     assert out["status"] == "ACCESS_DENIED"
     assert cites == []
+
+
+@pytest.mark.asyncio
+async def test_jira_get_issue_normalizes_lowercase_key_and_offline_routing():
+    """Lowercase Jira keys resolve cleanly under JIRA_GET_ISSUE and uppercase keys route offline to STRUCTURED_LOOKUP."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.models.chat import ToolAction
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.orchestration.dag_orchestrator import execute_task
+    from backend.services.orchestration.query_planner import classify_task_intent
+
+    assert classify_task_intent("Tell me about ENG-148") == PlanTaskType.STRUCTURED_LOOKUP
+    assert classify_task_intent("Raise a Jira ticket for ENG-148") == PlanTaskType.ACTION_WORKFLOW
+
+    admin = User(
+        username="u_admin2",
+        email="aadishpcs@gmail.com",
+        hashed_password="x",
+        role=Role.ADMIN,
+        department="Engineering",
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    spy = AsyncMock(
+        return_value={
+            "status": "SUCCESS",
+            "key": "ENG-148",
+            "summary": "Cloud Code",
+            "description": "Purchased.",
+            "issue_status": "To Do",
+            "project_key": "ENG",
+            "department": "Engineering",
+            "url": "https://weareinterns.atlassian.net/browse/ENG-148",
+        }
+    )
+    task = PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, tool_action=ToolAction.JIRA_GET_ISSUE, query="check jira eng-148")
+    with patch("backend.services.integrations.jira_service.jira_service.get_issue_details", spy):
+        out, cites = await execute_task(task, MagicMock(), AsyncMock(), admin, {})
+
+    spy.assert_awaited_once_with("ENG-148")
+    assert out["status"] == "LOOKUP_RESOLVED"
+    assert out["intent"] == "JIRA_ISSUE"
+    assert cites == ["https://weareinterns.atlassian.net/browse/ENG-148"]
