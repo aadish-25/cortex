@@ -1,4 +1,4 @@
-# Cortex (AAD-H1) — Enterprise Autonomous RAG & Operational Intelligence
+# Cortex — Enterprise Autonomous RAG & Operational Intelligence
 
 ![Python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)
@@ -8,7 +8,6 @@
 ![Qdrant](https://img.shields.io/badge/Qdrant-v1.12-DC2626.svg)
 ![Redis](https://img.shields.io/badge/Redis-7-DC382D.svg)
 ![Celery](https://img.shields.io/badge/Celery-5.4-37814A.svg)
-![Tests](https://img.shields.io/badge/Tests-170%2F170%20Passing-brightgreen.svg)
 
 Cortex is an enterprise-grade Autonomous Retrieval-Augmented Generation (RAG) and operational intelligence assistant. Built with **FastAPI**, **React 18 / Vite**, **PostgreSQL**, **Qdrant**, **Redis**, and **Celery**, Cortex provides secure multi-turn enterprise conversations, dynamic DAG-based query planning, multi-vector hybrid knowledge retrieval, human-in-the-loop action workflows, and a fully decoupled **Intelligent Memory Management System**.
 
@@ -66,8 +65,8 @@ flowchart LR
     %% ===== COLUMN 2: MEMORY MANAGEMENT SYSTEM =====
     subgraph C2["2. Independent Memory Manager"]
         direction TB
-        DET["Deterministic Detector\ncommand_detector.py\n(~0.1ms pre-filter)"]
-        CMD["Explicit Command Executor\nADD · UPDATE · SUPERSEDE\nDELETE · RETRIEVE"]
+        DET["Fuzzy Topic Gate\ncommand_detector.py\n(binary trigger, 0ms)"]
+        CMD["Semantic Command Executor\nADD · UPDATE · SUPERSEDE\nDELETE · RETRIEVE"]
         GUARD["Privacy & Secret Guard\nBlocks API keys, JWTs,\npasswords, sensitive PII"]
         RET["Zero-LLM Hybrid Retrieval\n1. Redis Prefs (<3ms)\n2. Count Fast-Exit (<1ms)\n3. Local Qdrant (~25ms)\n4. Broad-Personal PG Fallback"]
         DET -->|Explicit cmd| CMD --> GUARD
@@ -239,10 +238,13 @@ python run.py
 1. **Environment Variables**:
    Open `.env` after first boot and supply your LLM API keys:
    ```ini
-   # Primary Model Context Protocol & LLM Configuration
-   FAST_LLM=gemini/gemini-2.5-flash
-   QUALITY_LLM=gemini/gemini-2.5-pro
-   GEMINI_API_KEY=your_gemini_api_key_here
+   # Primary Model & Multi-Key Pool Cascade (Groq -> OpenRouter -> Gemini)
+   DEFAULT_LLM_PROVIDER=groq
+   FAST_ROUTING_MODEL=groq/qwen/qwen3.8-27b
+   SYNTHESIS_MODEL=groq/qwen/qwen3.8-27b
+   GROQ_API_KEYS=your_groq_key_1,your_groq_key_2
+   OPENROUTER_API_KEYS=your_openrouter_key_1
+   GEMINI_API_KEYS=your_gemini_key_1
    ```
 2. **Security Keys**:
    Set a random 32+ character string for `JWT_SECRET_KEY` prior to any shared deployment.
@@ -273,6 +275,7 @@ The frontend is a modern React 18 single-page application built with Vite and Ta
 | `/admin/users` | User management and 3D RBAC permission controls | Admin |
 | `/admin/quality` | Evaluation benchmarks and LLM quality scoring | Admin |
 | `/admin/audit` | Security audit trail and immutable system logs | Admin |
+| `/admin/billing` | Token consumption and estimated commercial valuation analytics | Admin |
 
 ---
 
@@ -335,7 +338,7 @@ uv run pytest -k "rbac"
 
 By default, the entire test suite executes **100% offline** using deterministic fixtures and mocked LLM providers, ensuring rapid, reliable CI/CD runs without consuming API quotas:
 
-- **Offline Mode (Default)**: 170/170 tests passing. All query planner, memory extraction, and tool execution tests run deterministically.
+- **Offline Mode (Default)**: All unit and integration suites run deterministically offline without consuming external API quotas.
 - **Live LLM Mode (`--run-llm`)**:
   ```powershell
   uv run pytest tests/integration/test_e2e_flows.py --run-llm
@@ -353,19 +356,21 @@ cortex/
 │   ├── models/             # SQLModel schemas (User, Conversation, Message, UserMemory, Document)
 │   ├── routers/            # FastAPI route handlers (auth, chat, memories, documents, admin)
 │   ├── services/
-│   │   ├── memory/         # Decoupled Memory Manager (command detector, privacy guard, store)
+│   │   ├── memory/         # Decoupled Memory Manager (fuzzy gate, semantic executor, privacy guard, store)
 │   │   ├── orchestration/  # Chat orchestration, query planner, DAG executor, JSM action drafts
-│   │   └── rag/            # FastEmbed dense embeddings, BM25 sparse index, Reciprocal Rank Fusion
+│   │   └── retrieval/      # FastEmbed dense embeddings, BM25 IDF sparse index, MiniLM reranker, CRAG
 │   ├── worker/             # Celery application, tasks, and reconciliation sweeper
-│   └── main.py             # FastAPI application entry point and lifespan handlers
+│   └── main.py             # FastAPI application entry point and startup prewarm
 ├── frontend/
 │   ├── src/
+│   │   ├── api/            # Typed API clients, evidence cache, SSE parser, TypeScript interfaces
 │   │   ├── chat/           # ChatPage, message stream renderer, SSE handler, memory cards
-│   │   ├── components/     # UI primitives, memory modals, navigation sidebar, toolbars
-│   │   ├── pages/          # MemoriesPage, ProfilePage, Admin pages (Documents, Users, Audit)
-│   │   └── services/       # API clients and TypeScript interfaces
+│   │   ├── components/     # UI primitives, memory modals, source drawer, citation chips
+│   │   ├── admin/          # Admin overview, documents, users, quality, audit, and billing pages
+│   │   └── pages/          # LoginPage, RegisterPage, ProfilePage, MemoriesPage
 │   └── package.json        # Vite, React 18, and frontend tooling
-├── docs/                   # System design, PRDs, memory specs, and architectural diagrams
+├── docs/                   # System design, PRDs, ADRs, deployment, and memory specs ([docs/README.md](docs/README.md))
+├── evals/                  # Retrieval, RBAC, prompt-injection, and calibration evaluation suite
 ├── scripts/                # Database seeding, integration pings, and administrative utilities
 ├── storage/                # Persistent document originals and Celery Beat schedules
 ├── tests/

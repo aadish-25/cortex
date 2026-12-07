@@ -19,9 +19,9 @@ Memory management is now decoupled into an independent service package (`backend
 
 ```
 User Message
-  └─> Deterministic Explicit Command Detector (command_detector.py)
-        ├─ Explicit ADD / UPDATE / SUPERSEDE / DELETE / RETRIEVE?
-        │    ├─ MemoryManagerService parses structured ops (EXPLICIT_COMMAND_PROMPT_V1)
+  └─> Fuzzy Binary Topic Gate (command_detector.py — zero regex op-guessing)
+        ├─ Explicit memory/profile topic or semantic `is_memory_command` catch-all?
+        │    ├─ MemoryManagerService parses ops purely semantically (EXPLICIT_COMMAND_SYSTEM_PROMPT_V1)
         │    ├─ PrivacyGuard validates & sanitizes content
         │    ├─ MemoryStore commits PostgreSQL -> invalidates Redis -> syncs Qdrant
         │    ├─ Emits SSE `memory_event`
@@ -33,7 +33,7 @@ User Message
              │    2. Redis-cached active count fast-exit (<1ms when 0)
              │    3. Local ONNX FastEmbed + Qdrant search (~25ms, PG-verified active IDs)
              │    4. Broad-personal PG fallback (0 LLM calls) for indirect queries
-             ├─ Main Cortex Pipeline (Rewrite -> Planner -> DAG Tools -> Sandboxed Synthesis)
+             ├─ Main Cortex Pipeline (Rewrite -> Planner (with `is_memory_command` catch-all) -> DAG Tools -> Sandboxed Synthesis)
              └─ Async Post-Turn Background Extraction & Conflict Reconciliation (1 LLM call, pre-filtered)
 ```
 
@@ -43,11 +43,11 @@ User Message
 - **`backend/db/qdrant.py` & `backend/main.py`**: Added `user_id`, `category`, and `status` keyword payload indexes on `cortex_user_memories` and initialized the collection on FastAPI startup.
 - **`backend/services/memory/memory_store.py`** *(new)*: Canonical PostgreSQL + Qdrant + Redis repository with optimistic concurrency (`MemoryVersionConflictError`), `supersede_memory()`, soft-delete, bulk delete, PG-verified `semantic_search()`, Redis preference/count caching + invalidation, and `backfill_qdrant_to_pg()`.
 - **`backend/services/memory/privacy_guard.py`** *(new)*: Deterministic rejection of secrets/credentials (API keys, JWTs, passwords, DB credentials, payment cards) and sensitive personal categories (health, financial accounts, private children details, intimate info), plus XML prompt-boundary tag stripping.
-- **`backend/services/memory/command_detector.py`** *(new)*: Zero-latency deterministic pre-filter for explicit `ADD`/`UPDATE`/`DELETE`/`RETRIEVE` commands, trivial message skipping, broad-personal cues, and background extraction gating.
-- **`backend/services/memory/prompts.py`** *(new)*: Versioned (`v1`) prompts (`EXPLICIT_COMMAND_SYSTEM_PROMPT_V1`, `AUTO_RECONCILE_SYSTEM_PROMPT_V1`) with strict Pydantic schemas (`ExplicitMemoryCommandPlan`, `MemoryReconciliationPlan`).
-- **`backend/services/memory/memory_manager.py`** *(new)*: Independent `MemoryManagerService` coordinating explicit commands, zero-LLM hybrid retrieval, and background extraction + conflict resolution.
+- **`backend/services/memory/command_detector.py`**: Minimal fuzzy binary topic gate (`SequenceMatcher`-based typo tolerance with hardware RAM/CPU exclusions) plus background-extraction pre-filtering; does not bias the LLM with regex operation guesses (`hinted_ops` removed from LLM prompts). Offline keyword fallback lives strictly in `backend/services/memory/manager/fallback_parser.py`.
+- **`backend/services/memory/prompts.py`**: Versioned (`v1`) prompts (`EXPLICIT_COMMAND_SYSTEM_PROMPT_V1`, `AUTO_RECONCILE_SYSTEM_PROMPT_V1`) enforcing verification-question `RETRIEVE` behavior, 7-category preference typing (`preference`, `tech_stack`, `project_context`, `goal`, `workflow`, `location`, `general`), and strict Pydantic schemas (`ExplicitMemoryCommandPlan`, `MemoryReconciliationPlan`).
+- **`backend/services/memory/memory_manager.py`**: Independent `MemoryManagerService` coordinating explicit commands (`command_executor.py`), zero-LLM hybrid retrieval (`retriever.py`), and background extraction + category normalization/conflict resolution (`reconciler.py`).
 - **`backend/worker/sweeper.py`**: Added `reconcile_user_memories()` retrying `pending_upsert`/`pending_delete` rows and purging orphan Qdrant vectors.
-- **`backend/services/orchestration/query_planner.py`**: Removed memory extraction fields and instructions from `LLMExecutionPlan`.
+- **`backend/services/orchestration/query_planner.py`**: Exposes `is_memory_command` on `LLMExecutionPlan` as a semantic catch-all for paraphrased/Hinglish/typo memory commands without keywords, keeping memory execution decoupled inside `MemoryManagerService`.
 - **`backend/services/orchestration/chat_service.py`**: Removed blocking per-turn LLM retrieval classifier, wired `memory_manager` into `stream_chat_turn()`, emitted `memory_event` SSE frames, bypassed DAG on pure memory commands, hardened `build_sandboxed_prompt()` to sandbox `<user_preferences_and_context>`, and scheduled `extract_and_reconcile_background()`.
 - **`backend/services/orchestration/episodic_memory_service.py`**: Refactored into a thin compatibility facade over `memory_store` and `memory_manager` (single source of truth, no competing store).
 

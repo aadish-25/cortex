@@ -14,17 +14,13 @@ Running log of non-obvious bugs, environment issues, and their fixes.
 
 ---
 
-## 2. pytest cannot find `backend` module
+## 2. Running scripts/tests without package root on `sys.path`
 
-**Symptom:** `ModuleNotFoundError: No module named 'backend'` when running `pytest` from `d:\rankuno\cortex`.
+**Symptom:** `ModuleNotFoundError: No module named 'backend'` when invoking standalone files or `pytest` without an editable install or `python -m pytest`.
 
-**Cause:** `backend` is not an installed package. pytest adds the test file's directory to `sys.path` but not the project root.
+**Cause:** `backend` is resolved relative to the project root, which standalone scripts outside the root do not automatically add to `sys.path`.
 
-**Fix:** Add at the top of every test file:
-```python
-import sys, os
-sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
-```
+**Fix:** Run tests via `uv run pytest` / `.venv\Scripts\python.exe -m pytest` from `d:\rankuno\cortex`, and prepend the project root in standalone `scripts/*.py` helpers when executed directly.
 
 ---
 
@@ -88,7 +84,7 @@ __tablename__: ClassVar[str] = "users"
 
 **Cause:** Relative path `".env"` in `SettingsConfigDict` depends on process CWD.
 
-**Fix:** Compute `BASE_DIR = Path(__file__).resolve().parent.parent` in `backend/config.py` and set `env_file=ENV_FILE if ENV_FILE.exists() else ".env"`.
+**Fix:** Compute `BASE_DIR = Path(__file__).resolve().parent.parent.parent` in `backend/core/config.py` and set `env_file=ENV_FILE if ENV_FILE.exists() else ".env"`.
 
 ---
 
