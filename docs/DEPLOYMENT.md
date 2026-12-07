@@ -1,4 +1,4 @@
-# Production Deployment Guide — Cortex (AAD-H1)
+# Production Deployment Guide — Cortex
 
 This document outlines the production architecture, service topology, environment configurations, and deployment procedures for Cortex.
 
@@ -107,18 +107,30 @@ ACCESS_TOKEN_EXPIRE_MINUTES=1440
 CORTEX_BOOTSTRAP_ADMIN_PASSWORD=SetAStrongAdminPasswordHere123!
 ```
 
-### 3. LLM Gateway & Provider API Keys
+### 3. LLM Gateway, Provider API Keys & Retrieval Thresholds
 ```ini
 # Primary Model Configuration (LiteLLM compatible)
-DEFAULT_LLM_PROVIDER=gemini
-DEFAULT_LLM_MODEL=gemini/gemini-2.5-flash
-FAST_ROUTING_MODEL=gemini/gemini-2.5-flash
-SYNTHESIS_MODEL=gemini/gemini-2.5-flash
+DEFAULT_LLM_PROVIDER=groq
+DEFAULT_LLM_MODEL=groq/qwen/qwen3.8-27b
+FAST_ROUTING_MODEL=groq/qwen/qwen3.8-27b
+SYNTHESIS_MODEL=groq/qwen/qwen3.8-27b
 
-# Active Provider API Keys
-GEMINI_API_KEY=your_gemini_api_key
-GROQ_API_KEY=your_groq_api_key
-OPENROUTER_API_KEY=your_openrouter_api_key
+# Multi-Key Pool Cascade (Priority: Groq -> OpenRouter -> Gemini)
+GROQ_API_KEYS=your_groq_key_1,your_groq_key_2
+OPENROUTER_API_KEYS=your_openrouter_key_1
+GEMINI_API_KEYS=your_gemini_key_1
+
+# Single-Key Fallbacks (Optional)
+GROQ_API_KEY=
+OPENROUTER_API_KEY=
+GEMINI_API_KEY=
+
+# Local ONNX Models & Calibrated Thresholds
+EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+RERANKER_MODEL=Xenova/ms-marco-MiniLM-L-6-v2
+RERANKER_CONFIDENCE_THRESHOLD=0.75
+CRAG_RECOVERY_THRESHOLD=0.50
+RERANKER_FUZZY_THRESHOLD=0.25
 ```
 
 ### 4. Optional Integrations (Phase 6 Connectors & JSM)

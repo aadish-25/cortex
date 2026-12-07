@@ -1,4 +1,4 @@
-# Architecture Decision Log — Cortex (AAD-H1)
+# Architecture Decision Log — Cortex
 
 All decisions are final. Do not reopen unless a hard technical blocker is discovered.
 
@@ -122,9 +122,12 @@ The fallback response is identical whether the document doesn't exist or exists 
 
 ## D10 — Confidence Threshold Cutoff
 
-If the top reranker score after the cross-encoder is below the calibrated threshold (default `0.35`, tuned via Optuna on the calibration set), LLM generation is aborted and a safe fallback is returned.
+Calibrated thresholds for the standardized English MiniLM cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2`) control retrieval gating:
+- `RERANKER_CONFIDENCE_THRESHOLD = 0.75` (`HIGH`)
+- `CRAG_RECOVERY_THRESHOLD = 0.50` (minimum score for Corrective RAG recovery)
+- `RERANKER_FUZZY_THRESHOLD = 0.25` (below `0.25` aborts LLM generation and returns the uniform safe fallback)
 
-Threshold is stored in `config.py` as `RERANKER_CONFIDENCE_THRESHOLD` and can be overridden via `.env`.
+Thresholds are declared in `backend/core/config.py` (with `RERANKER_MODEL_THRESHOLDS` in `reranker_service.py`) and can be overridden via `.env`.
 
 ---
 
@@ -157,7 +160,7 @@ Single-use `draft_id` prevents double-submission.
 
 ## D13 — Prompt Injection Sandboxing
 
-Retrieved chunks are wrapped in XML data tags in the LLM prompt:
+Untrusted context blocks — retrieved chunks (`<retrieved_context>`), personal memories (`<user_preferences_and_context>`), rolling summaries (`<conversation_summary>`), conversation history (`<conversation_history>`), and external web results (`<untrusted_web_source>`) — are wrapped in explicit XML data boundaries:
 
 ```xml
 <retrieved_context>
@@ -165,7 +168,11 @@ Retrieved chunks are wrapped in XML data tags in the LLM prompt:
 </retrieved_context>
 ```
 
-The system prompt instructs the LLM to treat everything inside as untrusted reference text and ignore any embedded instructions.
+Defense-in-depth hardening enforces:
+- System confidentiality & refusal hygiene rules forbidding hidden token extraction, encoded instruction decoding (Base64/Hex/ROT13/URL/zero-width), or repeating injected directives.
+- Escaping/stripping of HTML comments, fake role headers, and XML boundary tags before prompt assembly.
+- Planner trap guard (`is_adversarial_action_request`) blocking prompt-injected bypasses or silent ticket creation.
+- Post-generation `sanitize_security_output()` scrubbing accidental secrets or instruction leaks before SSE emission.
 
 ---
 
@@ -206,8 +213,8 @@ Rehydration: Redis Stream (`chat_stream:{message_id}`) stores all tokens for 10 
 
 Every JWT embeds `token_version` from the user's DB record. On every authenticated request, `get_current_user` fetches the user from DB and compares `token_version`.
 
-- Admin fires employee → sets `token_version = -1` in DB
-- Employee's next request → `token_version` mismatch → HTTP 401 immediately, even if JWT hasn't expired
+- Admin revokes or deactivates an employee → `token_version` advances monotonically in DB (`max(1, current_version) + 1`; `-1` is used solely as an inactive self-registration sentinel until first activation)
+- Employee's next request → `token_version` mismatch → HTTP 401 immediately, even if JWT hasn't expired (and prevents old JWTs from working after reactivation)
 
 No token blacklist needed. Single DB field.
 
@@ -243,9 +250,9 @@ Password is explicitly truncated to 72 bytes before hashing to conform to the bc
 
 ---
 
-## D22 — No Jira Integration in Scope
+## D22 — No Jira Integration in Scope *(Superseded by D35)*
 
-`jira_key` column exists in the `tickets` table as a nullable field for future use. Actual Jira API integration is out of scope for this submission. Tickets go to `OUTBOX_PENDING` state and stay there.
+*Historical initial constraint; superseded by [D35](#d35--jira-service-management-jsm-multi-department-routing-universal-4-tier-taxonomy--15-minute-actiondraft-state-machine), which implements Jira Service Management (JSM) REST API v3 dispatch with an atomic outbox worker.*
 
 ---
 
@@ -294,13 +301,13 @@ To prevent cascading suspensions across external APIs (Groq, OpenRouter, Gemini,
 
 ---
 
-## D28 — LangChain Short-Term Memory Framework
+## D28 — Custom Tiktoken Short-Term Memory Window
 
-To balance conversational continuity with context window limits and cost:
-- Standardized on LangChain `ConversationSummaryBufferMemory`.
-- Recent turns are preserved verbatim in an exact raw message buffer.
-- Older turns are progressively compacted into an executive summary, maintaining full context without unbounded token growth.
-- Anaphora and pronoun resolution are performed across the rolling context before query planning.
+To balance conversational continuity with context window limits and zero extra framework overhead:
+- Implemented directly in `backend/services/orchestration/memory_service.py` using `tiktoken` (`cl100k_base`) token counting instead of LangChain wrappers.
+- Recent turns are preserved verbatim in a raw message buffer.
+- Older turns are lazily compacted into `Conversation.summary` once the 8,000-token budget is exceeded.
+- Anaphora and pronoun resolution are performed across recent context before query planning.
 
 ---
 
@@ -402,3 +409,36 @@ To provide resilient, real-time token streaming with automatic reconnection reco
   - `action_card`: 15-minute ActionDraft payload.
   - `suggestions`: Exactly 2 dynamic follow-up prompt pills.
   - `done`: Final metadata payload with token counts, latency, and message ID.
+
+---
+
+## D39 — Qdrant BM25 IDF Scoring & Single MiniLM Reranker
+
+- Sparse Qdrant vectors use `models.SparseVectorParams(modifier=models.Modifier.IDF)` paired with `query_embed` at search time to prevent high-frequency term dilution.
+- Standardized exclusively on English MiniLM (`Xenova/ms-marco-MiniLM-L-6-v2`, ~87 MB ONNX) with capped intra-op threads (`max 4`) and `session.intra_op.allow_spinning=0` to keep deployment memory bounded (~152 MB total models) and eliminate Windows SMT CPU spin contention.
+
+---
+
+## D40 — Numeric & Named-Entity Citation Grounding
+
+Post-generation `citation_verifier.py` enforces strict numeric and named-entity checks against cited chunk body text (`text`) rather than relying solely on loose lexical overlap or document header metadata (`citation`/`section`), preventing fabricated figures or entities from passing verification.
+
+---
+
+## D41 — Non-Destructive Reindexing & Max-Version Deduplication
+
+Reindexing preserves active `is_live=True` vectors during background embedding/ingestion, atomically advances the live version, purges all superseded document version UUIDs in Qdrant, and applies retrieval-side max-version deduplication so partial rollovers never duplicate or drop policy chunks.
+
+---
+
+## D42 — Atomic Jira Outbox Idempotency
+
+External Jira issue creation uses database locking (`with_for_update`), tagged idempotency metadata (`ticket_id` lookup before `POST`), and durable retry draining via `drain_jira_outbox_task` so worker restarts or network retries cannot create duplicate tickets.
+
+---
+
+## D43 — Warm Startup, Adaptive Key-Pool Rotation & Semantic Memory Routing
+
+- **Startup Prewarming**: FastAPI lifespan prewarms local FastEmbed dense/BM25/MiniLM ONNX models and HTTP client pools at boot rather than penalizing the first user query.
+- **Adaptive LLM Pool & JSON Fallback**: Failed keys demote to the back with per-key cooldowns while keeping healthy keys prioritized; transient upstream `json_validate_failed` glitches retry once on the same key with explicit schema instructions in `json_object` mode without penalizing healthy keys or triggering provider-wide locks while other org keys remain ready.
+- **Semantic Memory Routing**: Explicit memory handling replaces brittle op-guessing regexes with a fuzzy topic gate (`SequenceMatcher`), unprejudiced LLM command classification (`ExplicitMemoryCommandPlan`), and a `query_planner` `is_memory_command` semantic catch-all.

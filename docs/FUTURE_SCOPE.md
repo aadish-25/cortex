@@ -26,10 +26,11 @@ ChatGPT models conversations as a **Directed Acyclic Graph (DAG) / Tree of Nodes
   - The variant switcher `< 1 / 2 >` changes the `active_child_id` at that node.
   - When switching back from variant 2 to variant 1, the UI traverses the active child path of variant 1, instantly revealing Prompts A and B while hiding Prompts C and D.
 
-#### Proposed Implementation for Cortex
+#### Current Baseline & Proposed Completion for Cortex
+*Note: `messages.parent_message_id` and assistant variant regeneration (`variant_index`) are already implemented in the database and chat UI. Full multi-turn branch navigation (`active_child_id` subtree switching across deeper follow-up turns) remains future scope:*
 1. **Database Schema (`messages` table)**:
    ```sql
-   ALTER TABLE messages ADD COLUMN parent_message_id UUID REFERENCES messages(id);
+   -- Already present: parent_message_id UUID REFERENCES messages(id)
    ALTER TABLE messages ADD COLUMN active_child_id UUID REFERENCES messages(id);
    ```
 2. **Backend Chat Endpoint**:
@@ -190,7 +191,7 @@ Typing long, complex enterprise queries—such as detailed incident postmortems,
 ### 1.9 Semantic Score Threshold for Updating Policy Probe (`updating_policy_probe.py`)
 
 #### The Problem: False-Positive In-Progress Notices During Active Uploads
-Currently, when a user query fails confidence checks in the primary RAG and CRAG pipelines (top reranker score $< 0.35$), the system falls back to `probe_updating_policies()` (`backend/services/retrieval/updating_policy_probe.py`). 
+Currently, when a user query fails confidence checks in the primary RAG and CRAG pipelines (top reranker score $< 0.50$ / $< 0.25$ MiniLM fuzzy cutoff), the system falls back to `probe_updating_policies()` (`backend/services/retrieval/updating_policy_probe.py`). 
 This probe queries Qdrant for non-live chunks (`is_live == False`) matching the user's 3D RBAC filter using `limit = 3`, and checks if the matched document has `status == DocumentStatus.UPDATING` in PostgreSQL.
 
 However, `client.query_points()` does not currently pass an explicit `score_threshold`. Because vector search with `limit = 3` *always* returns the nearest 3 vectors regardless of how low the cosine similarity is:

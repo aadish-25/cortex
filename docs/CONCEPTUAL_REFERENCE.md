@@ -1,4 +1,4 @@
-# Conceptual Reference — Cortex (AAD-H1)
+# Conceptual Reference — Cortex
 
 Explains the why behind key technical concepts used in this project. Read this before reading code.
 
@@ -26,11 +26,11 @@ Both produce ranked lists. Reciprocal Rank Fusion (RRF) merges them: a chunk tha
 
 ## Cross-Encoder Reranker
 
-The initial retrieval returns top 25 candidates — a broad recall net. The cross-encoder is a second, slower model that reads the query and each candidate chunk together (not as separate vectors) and assigns a true relevance score from 0 to 1.
+The initial retrieval returns top 25 candidates — a broad recall net. The MiniLM cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2`) reads the query and each candidate chunk together (not as separate vectors) and assigns a calibrated relevance score from 0 to 1.
 
 The difference from embedding similarity: a cross-encoder sees both texts simultaneously and understands their relationship. An embedding model encodes them independently. Cross-encoders are more accurate but too slow to run on the entire corpus, so they only run on the small candidate pool from retrieval.
 
-After reranking, only the top 4–5 chunks proceed to the LLM.
+After reranking, only the top 5 chunks proceed to the LLM (with confidence tiers: `>= 0.75` HIGH, `>= 0.50` CRAG recovery cutoff, `>= 0.25` FUZZY, `< 0.25` LOW).
 
 ---
 

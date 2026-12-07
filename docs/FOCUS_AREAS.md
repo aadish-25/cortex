@@ -1,4 +1,4 @@
-# Strategic Focus Areas — Cortex (AAD-H1)
+# Strategic Focus Areas — Cortex
 
 This document highlights the core architectural pillars, engineering innovations, and creative technical decisions implemented in Cortex. It serves as the primary technical showcase for engineering leadership, system architects, and technical evaluations.
 
@@ -13,8 +13,8 @@ This document highlights the core architectural pillars, engineering innovations
 * **Sliding Window with Remainder Absorption**: Implements 500-character windows with 100-character overlap, automatically absorbing small trailing fragments (< 80 chars) to eliminate orphan stubs.
 * **Parallel Hybrid Retrieval**: Executes Dense vector search (FastEmbed `BAAI/bge-small-en-v1.5`, 384d) and Sparse lexical search (BM25) simultaneously via `asyncio.gather()`.
 * **Reciprocal Rank Fusion (RRF)**: Merges dense semantic hits and sparse keyword matches into a calibrated pool of ~25 candidate chunks.
-* **Cross-Encoder Re-Ranking**: Scores candidates jointly with the query using a cross-encoder model to surface the top 4–5 most relevant passages.
-* **Optuna-Calibrated Confidence Cutoff**: Aborts generation and returns safe fallbacks if the top reranker score is below the calibrated threshold (default 0.35).
+* **Cross-Encoder Re-Ranking**: Scores candidates jointly with the query using `Xenova/ms-marco-MiniLM-L-6-v2` (capped at 4 intra-op ONNX threads with spin-waiting disabled and prewarmed on startup) to surface the top 5 most relevant passages.
+* **Calibrated Confidence Cutoff & Grounding**: Aborts generation and returns safe fallbacks when top MiniLM score lands below the calibrated thresholds (`HIGH >= 0.75`, `CRAG_RECOVERY >= 0.50`, `FUZZY >= 0.25`), and runs post-generation numeric and named-entity citation verification (`citation_verifier.py`).
 * **Updating Policy Detection Probe (Decision D9)**: Distinguishes between nonexistent policies and policies locked in `UPDATING` state without leaking document existence.
 * **Prompt Injection XML Sandboxing (Decision D13)**: Wraps all retrieved passages in `<retrieved_context>` XML tags with explicit untrusted data instructions.
 * **Cross-Document Contradiction Presentation (Decision D14)**: Detects and presents conflicting active policies side-by-side with source timestamps instead of fabricating a synthetic compromise.
@@ -26,15 +26,15 @@ This document highlights the core architectural pillars, engineering innovations
 
 * **Zero-Latency Turn 1 Fast Path**: Skips query rewriting entirely on Turn 1 (0ms latency penalty).
 * **Targeted Anaphora & Coreference Rewriter (Turn 2+)**: Detects pronouns (*"it"*, *"those"*) and elliptical queries (*"What about Mumbai?"*), resolving them using a static 2-turn window (last 4 messages).
-* **Single-Pass Corrective RAG (CRAG)**: Automatically reformulates and re-searches queries only when initial reranker confidence lands in the marginal/fuzzy zone ($0.15 \le \text{score} < 0.39$).
+* **Single-Pass Corrective RAG (CRAG)**: Automatically reformulates and re-searches queries only when initial reranker confidence lands in the marginal/fuzzy zone ($0.25 \le \text{score} < 0.75$), promoting results above `CRAG_RECOVERY_THRESHOLD` (`0.50`).
 * **Live DAG Execution Trace**: Displays an animated, non-emoji status badge `[Step X/Y] {Stage}...` that expands on click and auto-collapses to `✓ Verified across authorized sources (Xms)`.
-* **3-Chunk Context Sandwich Evidence Drawer**: Clicking an inline citation chip slides open a drawer displaying the cited passage (highlighted) sandwiched between dimmed preceding and succeeding context chunks.
+* **3-Chunk Context Sandwich Evidence Drawer (with Client Cache)**: Clicking an inline citation chip slides open a drawer displaying the cited passage (highlighted) sandwiched between dimmed preceding and succeeding context chunks, cached client-side to prevent redundant API lookups on repeated clicks.
 * **In-Drawer Multi-Citation Scroll**: Smoothly scrolls within the active evidence drawer when jumping between citations from the same document.
-* **Strict Security Data Masking**: Prevents non-admin users from viewing raw reranker scores, vector distances, point IDs, or restricted document metadata.
+* **Strict Security Data Masking**: Prevents non-admin users from viewing raw reranker scores, vector distances, point IDs, or restricted document metadata, and scrubs leaked system-prompt or internal instructions via `sanitize_security_output()`.
 * **Built-in Rich Markdown & Table Rendering**: Fully supports native markdown tables, code syntax highlighting, and callout alerts.
-* **Short-Term Memory Compaction**: Uses LangChain's `ConversationSummaryBufferMemory` to maintain raw recent buffers while auto-summarizing older turns.
+* **Short-Term Memory Compaction**: Uses an 8,000-token `cl100k_base` rolling context window (`memory_service.py`) to keep recent turns raw while lazily summarizing older turns in `Conversation.summary`.
 * **Branched New Chat on Context Ceiling**: Prompts user to branch into a clean new session when token limits are reached, summarizing prior summaries and recent turns into a single master seed.
-* **Long-Term Cross-Session Personalization**: Uses Mem0 to extract and retrieve persistent user profile facts (base office, department role, communication preferences) across sessions.
+* **Long-Term Cross-Session Personalization**: Decoupled `MemoryManagerService` (`backend/services/memory/`) backed by PostgreSQL + Qdrant + Redis with a fuzzy binary topic gate, semantic LLM routing (`ExplicitMemoryCommandPlan` + `query_planner` fallback), privacy/secret guards, and background preference reconciliation across 7 categories.
 * **Dynamic Follow-Up Suggestions**: Generates exactly 2 clickable pill chips below responses that populate and submit on click.
 * **Server-Sent Events (SSE) with Token Rehydration (Decision D17)**: Streams tokens in real-time with Redis Stream replay cache (`chat_stream:{id}`) supporting network reconnection via `Last-Event-ID`.
 
@@ -45,7 +45,7 @@ This document highlights the core architectural pillars, engineering innovations
 
 * **Mathematical 3D RBAC Pre-Filtering (Decision D3)**: Enforces `Role` $\times$ `Department` $\times$ `ClearanceLevel` as a boolean filter inside Qdrant before vector similarity traversal, making bypass via prompt injection impossible.
 * **Uniform Fallback String Invariant**: Emits the byte-for-byte identical message (`"I couldn't find verified information in the documents you have access to."`) whether content is absent or restricted, eliminating enumeration attacks.
-* **Instant Session Revocation via Token Versioning (Decision D18)**: Setting `token_version = -1` in PostgreSQL immediately terminates active JWTs across API requests and open SSE streams without Redis blacklist lookups.
+* **Instant Session Revocation via Token Versioning (Decision D18)**: Monotonically advancing `token_version` (`max(1, current_version) + 1`) in PostgreSQL immediately terminates active JWTs across API requests and open SSE streams without Redis blacklist lookups or prior-token reuse on reactivation.
 * **Modular Administrative User Provisioning (Decision D23)**: Guards user creation and role escalation behind type-safe dependency sets (`USER_MANAGEMENT_ROLES = {Role.ADMIN}`).
 * **Dual Login Identifier Support**: Enables authentication via either unique `username` or corporate `email` with single-query DB resolution.
 * **Python 3.14 Safe Password Hashing**: Implements native direct `bcrypt` hashing with defensive 72-byte truncation, bypassing `passlib` compatibility bugs.
@@ -72,8 +72,8 @@ This document highlights the core architectural pillars, engineering innovations
 *Built on modern asynchronous Python principles with strict separation of concerns and end-to-end tracing.*
 
 * **FastAPI Modular Service Layer**: Decouples API endpoints (`routers/`), business rules (`services/`), database entities (`models/`), and validation contracts (`schemas/`).
-* **Single Source of Truth Configuration**: Strict separation between runtime secrets (`.env`) and immutable architectural constants (`backend/config.py`).
-* **Dual Database Engine Architecture**: Uses SQLModel with `aiosqlite` for rapid, zero-dependency local development and `asyncpg` for production PostgreSQL.
+* **Single Source of Truth Configuration**: Strict separation between runtime secrets (`.env`) and typed application settings (`backend/core/config.py`).
+* **PostgreSQL Persistence (`asyncpg` + `NullPool`)**: Standardized on PostgreSQL (`asyncpg` with `NullPool` on Windows for event-loop safety across async tests) with SQLite compatibility for isolated test fixtures.
 * **Zero-PII Compliance Audit Trail (Decision D21)**: Writes immutable append-only records (`user_id`, `event_tag`, `status_code`, `timestamp`) for all auth events, uploads, and queries without storing personal user queries.
 * **Bidirectional Vector-Relational Reconciliation Sweeper (Decision D8)**: Background Celery beat task guarded by Redis distributed locks (`reconcile_lock`) that purges orphaned Qdrant points and identifies un-indexed documents.
 * **LangSmith DAG Observability**: Implements lightweight `@traceable` decorators tracking end-to-end latency, token consumption, and intermediate step scores across every DAG node.

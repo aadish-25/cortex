@@ -1,11 +1,11 @@
-# Product Requirement Document (PRD) — Project Cortex (AAD-H1)
+# Product Requirement Document (PRD) — Project Cortex
 **Enterprise Multi-Dimensional RAG & Intelligent Operations Assistant**
 
 ---
 
 | Document Metadata | Value |
 |---|---|
-| **Project Code** | Cortex (AAD-H1) |
+| **Project Code** | Cortex |
 | **Document Version** | 2.7.0 (Two-Tier Long-Term Memory, 8,000-Token Rolling Compaction, Redis Stream Replay & Anti-Frivolous Feasibility Guard) |
 | **Status** | Approved & In Active Implementation |
 | **Lead Technical Product Architect** | Cortex Core Engineering Group |
@@ -43,15 +43,15 @@ Modern enterprise environments are plagued by "knowledge fragmentation." Critica
 6. **External Service Vulnerabilities & Rate Exhaustion**: Connecting to external code repositories, cloud drives, and search engines introduces indirect prompt injection vectors and brittle rate-limit crashes during operational spikes.
 
 ### 1.2 System Vision & Core Objectives
-**Project Cortex (AAD-H1)** is an enterprise-grade, role-aware, multi-dimensional Retrieval-Augmented Generation (RAG) and operational assistant platform. Operating as the central intelligence engine for Indian corporate enterprises, Cortex guarantees:
+**Project Cortex** is an enterprise-grade, role-aware, multi-dimensional Retrieval-Augmented Generation (RAG) and operational assistant platform. Operating as the central intelligence engine for Indian corporate enterprises, Cortex guarantees:
 - **Zero-Trust Multi-Dimensional Access Control (3D RBAC)**: Mathematical access enforcement directly in vector space along three simultaneous axes: Role, Department, and Clearance Level before vector distance calculations.
-- **Auditable Grounded Answers**: Strict inline citation binding with zero fake page numbers—linking directly to physical PDF page numbers or semantic document section headings.
-- **Evidence Drawer with 3-Chunk Context Sandwich**: Users can inspect the exact cited chunk flanked by dimmed preceding and succeeding context chunks, with seamless multi-citation in-drawer scrolling.
+- **Auditable Grounded Answers**: Strict inline citation binding with zero fake page numbers—linking directly to physical PDF page numbers or semantic document section headings, validated post-generation via numeric/named-entity citation verification (`citation_verifier.py`).
+- **Evidence Drawer with 3-Chunk Context Sandwich**: Users can inspect the exact cited chunk flanked by dimmed preceding and succeeding context chunks, with client-side evidence caching and seamless multi-citation in-drawer scrolling.
 - **DAG Execution Engine with Multi-Query Decomposition**: Dynamic query planning breaking compound requests into isolated sub-tasks with strict topological dependency resolution, preventing context pollution.
-- **Jira Service Management (JSM) Universal Ticketing**: Enterprise integration with JSM utilizing a 4-tier ticket taxonomy (`INCIDENT`, `SERVICE_REQUEST`, `INQUIRY`, `DISPUTE`) and feasibility guarding against frivolous requests.
+- **Jira Service Management (JSM) Universal Ticketing**: Enterprise integration with JSM utilizing a 4-tier ticket taxonomy (`INCIDENT`, `SERVICE_REQUEST`, `INQUIRY`, `DISPUTE`), feasibility guarding against frivolous requests, and idempotent outbox draining.
 - **Model Context Protocol (MCP) Integrations**: Standardized MCP clients for GitHub (code discovery, issue triaging) and Google Drive (enterprise shared drives) with user-scoped OAuth pass-through.
 - **Extensible Multi-Provider Rate Limiter**: Client-side token bucket rate limiter with modular dictionary configs, HTTP header priority (`Retry-After`, `X-RateLimit-Reset`), jittered exponential backoff, and graceful SSE degradation.
-- **Conversational Short-Term Memory Framework**: LangChain `ConversationSummaryBufferMemory` maintaining rolling conversation summaries and recent message buffers with automatic new chat branching upon reaching token limits.
+- **Short-Term & Long-Term Memory Architecture**: Custom `tiktoken` (`cl100k_base`) rolling conversation compaction (`memory_service.py`) combined with a decoupled `MemoryManagerService` (`backend/services/memory/`) featuring PostgreSQL + Qdrant + Redis sync and semantic LLM routing.
 - **Zero-Downtime Staged Document Lifecycle**: Atomic two-phase staged document flip ensuring active policies remain continuously searchable while new revisions are embedded and indexed.
 
 ### 1.3 High-Level System Architecture
@@ -63,12 +63,12 @@ flowchart TD
     subgraph SecurityLayer [Security & Governance Invariants]
         API --> AuthDep[get_current_user Dependency]
         AuthDep --> TokenVer{token_version == DB?}
-        TokenVer -->|Mismatch or -1| Revoked[401 Unauthorized Session Revocation]
+        TokenVer -->|Mismatch or -1 sentinel| Revoked[401 Unauthorized Session Revocation]
         TokenVer -->|Valid| Audit[Zero-PII Audit Service]
     end
 
     subgraph DAG [DAG Execution & Multi-Query Engine]
-        API --> Memory[LangChain ConversationSummaryBufferMemory]
+        API --> Memory[MemoryManagerService & Rolling Summary]
         Memory --> QPlanner[Query Planner & Decomposer]
         QPlanner -->|Compound Tasks| DepGraph[Topological Task Dependency Graph]
         DepGraph --> SubTask1[Sub-Task 1: Independent]
@@ -251,7 +251,7 @@ To eliminate the memory overhead and latency of maintaining distributed Redis to
 1. Every user row maintains `token_version: int = Field(default=1)`.
 2. The JWT embeds `token_version` at issue time.
 3. On every request, `get_current_user` extracts the JWT, decodes the version, and compares it to the database record.
-4. **Instant Revocation**: When an administrator deactivates a user or clicks "Revoke Sessions", the user's `token_version` is set to `-1` (or incremented). The user's next request instantly fails with `HTTP 401 Unauthorized`, immediately severing open SSE streams and API access.
+4. **Instant Revocation**: When an administrator deactivates a user or clicks "Revoke Sessions", the user's `token_version` advances monotonically (`max(1, current_version) + 1`). The user's next request instantly fails with `HTTP 401 Unauthorized`, immediately severing open SSE streams and API access while preventing older tokens from working after reactivation.
 
 ### 3.6 Modular Administrative User Provisioning (Decision D23)
 User provisioning, role reassignment, and clearance upgrades are strictly restricted to authorized administrative roles:
@@ -377,14 +377,15 @@ Retrieval executes as a two-stage parallel pipeline:
    $$\text{RRF\_Score}(d) = \sum_{m \in \{\text{dense}, \text{sparse}\}} \frac{1}{k + \text{rank}_m(d)}, \quad \text{where } k = 60$$
 
 ### 5.3 Cross-Encoder Reranking
-The RRF candidate pool is evaluated by a Cross-Encoder model (`cross-encoder/ms-marco-MiniLM-L-6-v2` or Jina Reranker). Unlike bi-encoder embeddings that encode query and document separately, the cross-encoder processes `(query, chunk_text)` pairs simultaneously with full self-attention, generating an absolute relevance score from `0.0` to `1.0`. The top **4 to 5** highest-scoring chunks are retained.
+The RRF candidate pool is evaluated by the standardized English MiniLM Cross-Encoder model (`Xenova/ms-marco-MiniLM-L-6-v2`, capped at 4 intra-op ONNX threads with spin-waiting disabled). Unlike bi-encoder embeddings that encode query and document separately, the cross-encoder processes `(query, chunk_text)` pairs simultaneously with full self-attention, generating an absolute relevance score from `0.0` to `1.0`. The top **5** highest-scoring chunks are retained.
 
 ### 5.4 Confidence Cutoff & Calibration (Decision D10)
-- **Cutoff Value**: Default `0.35` (stored as `RERANKER_CONFIDENCE_THRESHOLD` in `config.py`).
-- **Calibration Engine**: Tuned via **Optuna** on a 35-question calibration dataset, mathematically minimizing the objective:
-  $$\text{Loss} = \text{False Positive Rate} + \text{False Negative Rate}$$
-- If the top reranker score is below `0.15`, LLM generation is immediately aborted to prevent hallucinations.
-- If the score falls between `0.15` and `0.39`, it triggers Single-Pass CRAG (see Section 6.3).
+- **Calibrated Cutoffs (`backend/core/config.py`)**:
+  - `RERANKER_CONFIDENCE_THRESHOLD = 0.75` (`HIGH`)
+  - `CRAG_RECOVERY_THRESHOLD = 0.50` (minimum score required after CRAG recovery)
+  - `RERANKER_FUZZY_THRESHOLD = 0.25` (`FUZZY` floor)
+- If the top reranker score is below `0.25`, LLM generation is immediately aborted to prevent hallucinations.
+- If the score falls between `0.25` and `0.75`, it triggers Single-Pass CRAG (see Section 6.3).
 
 ### 5.5 ACL-Gated Detection Probe (Decision D9)
 When a query fails the confidence threshold, Cortex avoids returning a generic error immediately. Instead, it runs an internal ACL-gated probe:
@@ -717,8 +718,8 @@ To handle organization-specific Jira custom fields without hardcoded guesswork:
 
 ### 9.1 Architecture & Single Source of Truth
 - **Single Source of Truth**:
-  - `.env`: Strictly holds deployment-specific secrets and connection parameters (`DATABASE_URL`, `REDIS_URL`, `QDRANT_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM=HS256`, `GEMINI_API_KEY`, `JINA_API_KEY`, `ATLASSIAN_API_TOKEN`).
-  - `backend/config.py`: Loads `.env` via `pydantic-settings` and declares fixed pipeline constants (`EMBEDDING_MODEL`, `DENSE_TOP_K=25`, `SPARSE_TOP_K=25`, `RRF_TOP_K=25`, `FINAL_TOP_K=5`, `RERANKER_CONFIDENCE_THRESHOLD=0.35`).
+  - `.env`: Strictly holds deployment-specific secrets and connection parameters (`DATABASE_URL`, `REDIS_URL`, `QDRANT_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM=HS256`, `GROQ_API_KEYS`, `OPENROUTER_API_KEYS`, `GEMINI_API_KEYS`, `JIRA_API_TOKEN`).
+  - `backend/core/config.py`: Loads `.env` via `pydantic-settings` and declares pipeline settings (`EMBEDDING_MODEL="BAAI/bge-small-en-v1.5"`, `RERANKER_MODEL="Xenova/ms-marco-MiniLM-L-6-v2"`, `DENSE_TOP_K=25`, `SPARSE_TOP_K=25`, `RRF_TOP_K=25`, `FINAL_TOP_K=5`, `RERANKER_CONFIDENCE_THRESHOLD=0.75`, `CRAG_RECOVERY_THRESHOLD=0.50`, `RERANKER_FUZZY_THRESHOLD=0.25`).
 - **Database Engine**:
   - Development: `sqlite+aiosqlite` with `connect_args={"check_same_thread": False}`.
   - Production: `postgresql+asyncpg`.
@@ -740,7 +741,7 @@ class User(SQLModel, table=True):
     role: Role = Field(default=Role.EMPLOYEE)
     department: str = Field(index=True)
     clearance_level: ClearanceLevel = Field(default=ClearanceLevel.INTERNAL)
-    token_version: int = Field(default=1)  # Revocation: -1 invalidates all active sessions
+    token_version: int = Field(default=1)  # Monotonic session version (-1 sentinel only for unapproved accounts)
     is_active: bool = Field(default=True)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -954,7 +955,7 @@ To ensure objective, reproducible performance measurement, Cortex establishes st
 ### 11.2 Optuna Automated Threshold Optimization
 The confidence cutoff threshold is calibrated by running an Optuna optimization study over the 35 calibration QA pairs. Optuna searches the continuous space $[0.10, 0.70]$ to discover the exact threshold value that minimizes false positive assertions and false negative fallbacks:
 $$\min_{\theta} \left( \frac{\text{FP}(\theta)}{N_{\text{unanswerable}}} + \frac{\text{FN}(\theta)}{N_{\text{answerable}}} \right)$$
-The resulting calibrated threshold is locked into `config.py` as `RERANKER_CONFIDENCE_THRESHOLD = 0.35`.
+The resulting MiniLM calibrated thresholds are locked into `backend/core/config.py` as `RERANKER_CONFIDENCE_THRESHOLD = 0.75`, `CRAG_RECOVERY_THRESHOLD = 0.50`, and `RERANKER_FUZZY_THRESHOLD = 0.25`.
 
 ### 11.3 Evaluation Metrics
 1. **Retrieval Layer**:
@@ -984,15 +985,15 @@ The resulting calibrated threshold is locked into `config.py` as `RERANKER_CONFI
 | **D7** | Hybrid Search + RRF + Reranking | Parallel Dense (Top 25) + Sparse BM25 (Top 25) $\rightarrow$ Reciprocal Rank Fusion $\rightarrow$ Cross-Encoder Reranker (Top 4–5). |
 | **D8** | Bidirectional Reconciliation | Celery beat background task with Redis distributed lock purging orphan Qdrant vectors and re-indexing missing docs. |
 | **D9** | ACL-Gated Detection Probe | Top score < threshold triggers probe for updating documents; returns "Policy being updated" or uniform safe fallback. |
-| **D10** | Calibrated Confidence Cutoff | Reranker score < 0.35 aborts LLM generation to prevent hallucinations; threshold calibrated via Optuna. |
+| **D10** | Calibrated Confidence Cutoff | MiniLM thresholds (`HIGH >= 0.75`, `CRAG_RECOVERY >= 0.50`, `FUZZY >= 0.25`) abort LLM generation below `0.25` to prevent hallucinations. |
 | **D11** | Intent Routing Engine | Fast LLM classifier routing query across knowledge retrieval, action workflows, and operational lookups. |
 | **D12** | Expiring Action Drafts | 15-minute expiring drafts in `action_drafts`; human confirmation required; single-use draft_id ensures idempotency. |
-| **D13** | Prompt Injection Sandboxing | Chunks enclosed in `<retrieved_context>` XML tags with system prompt directing LLM to treat content as untrusted data. |
+| **D13** | Prompt Injection Sandboxing | Untrusted data wrapped in XML tags (`<retrieved_context>`, `<user_preferences_and_context>`, `<conversation_summary>`, `<conversation_history>`, `<untrusted_web_source>`) with refusal hygiene and output scrubbing. |
 | **D14** | Contradiction Presentation | Conflicting policy chunks presented side-by-side with source titles, departments, and dates rather than hallucinating reconciliation. |
-| **D15** | Citation Grounding Strategy | Strict prohibition of fake page numbers: physical pages for PDFs (`[Doc, p. X]`); heading names for continuous text (`[Doc, Section: Heading]`). |
-| **D16** | Targeted Query Rewriting & CRAG | Turn 1 bypass (0ms); Turn 2+ pronoun-triggered rewriting (last 2 turns); Single-pass CRAG for scores in [0.15, 0.39]. |
+| **D15** | Citation Grounding Strategy | Strict prohibition of fake page numbers: physical pages for PDFs (`[Doc, p. X]`); heading names for continuous text (`[Doc, Section: Heading]`), verified by numeric/entity checks (`citation_verifier.py`). |
+| **D16** | Targeted Query Rewriting & CRAG | Turn 1 bypass (0ms); Turn 2+ pronoun-triggered rewriting (last 2 turns); Single-pass CRAG for scores in `[0.25, 0.75)` recovering at `>= 0.50`. |
 | **D17** | SSE Streaming + Redis Rehydration | Server-Sent Events with Redis Stream buffer (10-min TTL) allowing seamless reconnection via `Last-Event-ID`. |
-| **D18** | Token Version Revocation | JWT embeds `token_version`; admin revocation sets DB `token_version = -1`; instant 401 across all active tokens without blacklist. |
+| **D18** | Token Version Revocation | JWT embeds `token_version`; admin revocation advances DB `token_version` monotonically (`max(1, v) + 1`); instant 401 across all active tokens without blacklist. |
 | **D19** | Feedback & Regeneration | Per-message thumbs up/down; regeneration bumps temperature +0.2 and retrieves +2 chunks, tracked via variant toggles. |
 | **D20** | Native Bcrypt Password Hashing | Direct `import bcrypt` with explicit 72-byte UTF-8 truncation, overcoming `passlib` incompatibility with Python 3.14. |
 | **D21** | Rigorous Evaluation Strategy | 35 calibration QA pairs + 15 held-out pairs; Optuna tuning; separate evaluation of retrieval (Recall/MRR) and generation (Faithfulness). |
@@ -1016,4 +1017,4 @@ The resulting calibrated threshold is locked into `config.py` as `RERANKER_CONFI
 | **D39** | Zero-Write/Zero-Mutate Connector Security & Explicit Scoping Invariant | External MCP integrations (GitHub, Google Drive) strictly enforce read-only access (HTTP GET only; POST/PUT/DELETE/PATCH prohibited). Default knowledge retrieval routes exclusively to internal 3D RBAC RAG; external connectors are triggered ONLY via explicit user invocation, preventing context pollution and rate-limit exhaustion. |
 
 ---
-*End of Product Requirement Document (PRD v2.7.0) — Project Cortex (AAD-H1)*
+*End of Product Requirement Document (PRD v2.8.0) — Project Cortex*

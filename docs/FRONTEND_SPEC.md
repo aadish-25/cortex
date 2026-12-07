@@ -1,8 +1,8 @@
-# Cortex frontend redesign
+# Cortex Frontend Specification
 
 ## Visual direction
 
-The previous frontend has been replaced with a restrained enterprise workspace rather than a generic AI-chat dashboard:
+The workspace uses a restrained enterprise interface tuned for policy lookup and operational workflows:
 
 - Warm off-white surfaces and a quiet blue accent in light mode.
 - Dark mode uses near-black surfaces (`#090a0c`) with the same blue accent; it is not a dark-blue/purple theme.
@@ -24,19 +24,22 @@ The bottom-left account control opens a profile menu containing the signed-in us
 | `/register` | Request an account; approval is required before sign-in |
 | `/chat` | New conversation |
 | `/chat/:conversationId` | Existing conversation with paginated history |
-| `/profile` | User details, theme preference, and saved-memory management |
+| `/profile` | User details, theme preference, and profile settings |
+| `/memories` | Personal long-term memory search, editing, bulk delete, and category filtering |
 | `/admin/overview` | Service health, provider configuration, usage and answer-quality summary |
 | `/admin/documents` | Paginated document inventory, upload, replace, reindex, rollback and processing logs |
 | `/admin/users` | Paginated user management, role/clearance updates and account activation |
 | `/admin/quality` | Reranker/fallback metrics and paginated low-confidence review queue |
 | `/admin/audit` | Paginated, filterable audit trail |
+| `/admin/billing` | Token consumption and estimated commercial valuation analytics |
 
 ## Chat interactions
 
 - The model selector is populated by `/api/v1/chat/available-models`.
 - The chat stream is consumed with `fetch` and a small SSE parser, rather than native `EventSource`, because the API is a POST endpoint using cookie authentication and a request body.
 - Reconnect attempts reuse the same assistant message ID and send `Last-Event-ID`; the UI does not submit a second user turn for a replay.
-- Inline citations open the right-side temporary Sources drawer. The three-dot answer menu also contains **View sources** and **Regenerate answer**.
+- Inline citations open the right-side temporary Sources drawer and use client-side evidence caching (`fetchEvidenceContext` + latest-request sequence guard) so repeated or rapid citation clicks render immediately without stale overwrites. The three-dot answer menu also contains **View sources** and **Regenerate answer**.
+- Assistant messages display end-to-end turn latency (`latency_ms`) and persist thumbs-up / thumbs-down feedback state across tab switches and conversation reloads.
 - The drawer lists all anchored citations. Internal citations load the cited chunk plus its preceding and succeeding chunks; external references open their cited URL in a new tab.
 - Regenerated variants are grouped under the originating user turn and can be switched between.
 - Partial responses remain visibly marked as interrupted after reloading history.
@@ -46,13 +49,13 @@ The bottom-left account control opens a profile menu containing the signed-in us
 
 ```text
 frontend/src/
-  api/          typed API client, error handling, SSE parser, shared types
+  api/          typed API client, error handling, evidence cache, SSE parser, shared types
   auth/         cookie-session auth provider
   layouts/      AppShell, fixed Sidebar, account/profile menu
   components/   route guards, pagination, modal, citation renderer, source drawer
   chat/         chat history, SSE state, variants, citations, feedback, action cards
-  admin/        overview, documents, users, quality, audit pages
-  pages/        login, registration, profile
+  admin/        overview, documents, users, quality, audit, billing pages
+  pages/        login, registration, profile, memories
   styles.css    shared design tokens, light/dark themes, responsive layout
 ```
 
