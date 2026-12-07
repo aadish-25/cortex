@@ -1,7 +1,7 @@
 [project]
 name = "cortex"
 version = "0.1.0"
-description = "Enterprise RAG Assistant (AAD-H1)"
+description = "Enterprise RAG Assistant"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

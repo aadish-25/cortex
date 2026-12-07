@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
 from backend.db.database import async_session
-from backend.models.memory import MemoryCategory, MemorySourceType, UserMemory
+from backend.models.memory import MemoryCategory, MemorySourceType, UserMemory, normalize_memory_category
 from backend.services.memory.command_detector import should_attempt_background_extraction
+from backend.services.memory.manager.fallback_parser import infer_category_from_text
 from backend.services.memory.manager.types import EXACT_DUPLICATE_THRESHOLD, format_existing_memories
 from backend.services.memory.privacy_guard import validate_memory_content
 from backend.services.memory.prompts import (
@@ -84,6 +85,12 @@ async def run_extract_and_reconcile(
             logger.info("Background memory skipped by privacy guard for user %s: %s", user_id, validation.rejection_reason)
             continue
 
+        resolved_cat = normalize_memory_category(action.category)
+        if resolved_cat == MemoryCategory.GENERAL.value:
+            inferred_cat = infer_category_from_text(validation.sanitized_content)
+            if inferred_cat:
+                resolved_cat = inferred_cat
+
         try:
             if action.action == ReconcileActionType.SUPERSEDE and action.target_memory_id in owned_by_id:
                 target = owned_by_id[action.target_memory_id]
@@ -93,7 +100,7 @@ async def run_extract_and_reconcile(
                     user_id=user_id,
                     old_memory_id=target.id,
                     new_content=validation.sanitized_content,
-                    category=action.category or target.category,
+                    category=resolved_cat if action.category else target.category,
                     source_type=MemorySourceType.AUTO_EXTRACTED.value,
                     confidence=action.confidence,
                     source_conversation_id=conversation_id,
@@ -109,7 +116,7 @@ async def run_extract_and_reconcile(
                     user_id=user_id,
                     memory_id=target.id,
                     new_content=validation.sanitized_content,
-                    category=action.category or target.category,
+                    category=resolved_cat if action.category else target.category,
                 )
                 if updated:
                     mutated.append(updated)
@@ -129,7 +136,7 @@ async def run_extract_and_reconcile(
                     client=client,
                     user_id=user_id,
                     content=validation.sanitized_content,
-                    category=action.category or MemoryCategory.GENERAL.value,
+                    category=resolved_cat,
                     source_type=MemorySourceType.AUTO_EXTRACTED.value,
                     confidence=action.confidence,
                     source_conversation_id=conversation_id,

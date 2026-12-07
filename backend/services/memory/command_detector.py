@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import re
 from typing import List
 
@@ -9,43 +10,31 @@ class ExplicitCommandSignal:
     hinted_ops: List[str] = field(default_factory=list)
 
 
-_MEM_TOKEN = r"mem[oe]*r(?:y|ies|i)?"
+_HARDWARE_MEMORY_CONTEXT = re.compile(
+    r"\b(?:cpu|ram|gpu|heap|swap|oom|jvm|pod|process|buffer|cache)\b|"
+    r"\bmemory\s+(?:usage|leak|limit|allocation|footprint|spike|error|bandwidth)\b",
+    re.IGNORECASE,
+)
 
-_EXPLICIT_ADD_PATTERNS = [
-    re.compile(r"\bremember\s+(?:that|this|me)\b", re.IGNORECASE),
-    re.compile(rf"\badd+\s+(?:this|that|it|.+?)?\s*to\s+(?:my\s+)?(?:long[- ]term\s+)?(?:{_MEM_TOKEN}|(?:[\w-]+\s+)?preferences?)\b", re.IGNORECASE),
-    re.compile(rf"\bsave\s+(?:this|that|it|.+?)?\s*(?:to|in|as)\s+(?:my\s+|a\s+)?(?:long[- ]term\s+)?(?:{_MEM_TOKEN}|(?:[\w-]+\s+)?preferences?)\b", re.IGNORECASE),
-    re.compile(r"\bnote\s+that\s+i\b", re.IGNORECASE),
-    re.compile(r"\bkeep\s+in\s+mind\s+(?:that\s+)?i\b", re.IGNORECASE),
-    re.compile(rf"\bstore\s+(?:this|that)\s+in\s+(?:my\s+)?{_MEM_TOKEN}\b", re.IGNORECASE),
-    re.compile(r"\bcall\s+me\s+[\w\s-]{1,30}\b", re.IGNORECASE),
-    re.compile(r"\bmy\s+(?:phone|device|laptop|tech\s*stack|stack)\s+is\b", re.IGNORECASE),
-    re.compile(rf"\b(?:added|saved|stored)\s+to\s+(?:my\s+)?{_MEM_TOKEN}\b", re.IGNORECASE),
-]
+_PERSONAL_PROFILE_CUES = re.compile(
+    r"\b(?:remember|forget|preferences?|profile)\b|"
+    r"\b(?:call\s+me\s+\S+|note\s+that\s+i\b|keep\s+in\s+mind\b|"
+    r"my\s+(?:phone|device|laptop|tech\s*stack|stack)\s+is\b|"
+    r"i\s+no\s+longer\s+(?:prefer|use|want|like|work\s+on)\b|"
+    r"i(?:'ve|\s+have)?\s+(?:switched|moved)\s+(?:from\s+\S+\s+)?to\s+\S+)\b|"
+    r"\b(?:what\s+(?:do|have)\s+you|did\s+you|have\s+you)\s+(?:remember|remembered|saved|stored|noted)\b|"
+    r"\b(?:delete|remove|erase|wipe|clear|update|modify|edit|show|list|view|display)\b.*\b(?:personal|profile|saved|preferences?|facts?|about\s+me)\b|"
+    r"\b(?:delete|remove|erase|wipe|clear)\s+(?:all|everything|anything|this|that)\s+(?:about|personal)\b",
+    re.IGNORECASE,
+)
 
-_EXPLICIT_UPDATE_PATTERNS = [
-    re.compile(rf"\b(?:update|change|modify|correct|edit)\s+(?:my|that|the)\s+(?:saved\s+)?(?:long[- ]term\s+)?{_MEM_TOKEN}\b", re.IGNORECASE),
-    re.compile(r"\b(?:update|change)\s+(?:my\s+)?.{1,50}\bpreference\s+to\b", re.IGNORECASE),
-    re.compile(r"\bi\s+no\s+longer\s+(?:prefer|use|want|like|work\s+on)\b", re.IGNORECASE),
-    re.compile(rf"\bupdate\s+that\s+{_MEM_TOKEN}\b", re.IGNORECASE),
-    re.compile(r"\bi(?:'ve|\s+have)?\s+(?:switched|moved)\s+(?:from\s+\S+\s+)?to\s+\S+", re.IGNORECASE),
-    re.compile(rf"\bupdate\s+{_MEM_TOKEN}\b", re.IGNORECASE),
-]
-
-_EXPLICIT_DELETE_PATTERNS = [
-    re.compile(r"\bforget\s+(?:that|all|my|everything|about|any)\b", re.IGNORECASE),
-    re.compile(rf"\b(?:delete|remove|erase|wipe|clear)\s+(?:all\s+)?(?:of\s+)?(?:my\s+|the\s+|everything\s+(?:in\s+|about\s+)?(?:my\s+)?)?(?:saved\s+|long[- ]term\s+)?{_MEM_TOKEN}\b", re.IGNORECASE),
-    re.compile(r"\b(?:delete|remove|forget)\s+everything\s+(?:you\s+remember\s+)?about\b", re.IGNORECASE),
-    re.compile(rf"\b(?:delete|remove|forget)\s+all\s+(?:my\s+)?(?:long[- ]term\s+)?(?:{_MEM_TOKEN}|preferences)\b", re.IGNORECASE),
-    re.compile(r"\bforget\s+this\b", re.IGNORECASE),
-]
-
-_EXPLICIT_RETRIEVE_PATTERNS = [
-    re.compile(r"\bwhat\s+(?:do\s+you|have\s+you)\s+remember(?:ed)?\s+(?:about\s+me)?\b", re.IGNORECASE),
-    re.compile(r"\bwhat\s+(?:projects|preferences|facts|things|info(?:rmation)?)\s+(?:do\s+you|have\s+you)\s+(?:remember(?:ed)?|saved|stored)\b", re.IGNORECASE),
-    re.compile(rf"\b(?:show|list|view|display)\s+(?:me\s+)?(?:everything|all|my)\s+(?:stored\s+in\s+|saved\s+|in\s+)?(?:my\s+)?(?:long[- ]term\s+)?(?:{_MEM_TOKEN}|(?:coding\s+|saved\s+|project[- ]related\s+)?(?:preferences|{_MEM_TOKEN}))\b", re.IGNORECASE),
-    re.compile(rf"\bwhat(?:'s|\s+is)\s+(?:stored\s+|saved\s+)?in\s+my\s+(?:long[- ]term\s+)?{_MEM_TOKEN}\b", re.IGNORECASE),
-]
+# Fuzzy keyword stems used strictly as a cheap binary topic gate (never to guess operations)
+_FUZZY_MEMORY_TARGETS = {
+    "m": ("memory", "memories"),
+    "r": ("remember", "remembered"),
+    "f": ("forget",),
+    "p": ("preferences",),
+}
 
 # Trivial conversational messages that never need memory lookup or extraction
 _TRIVIAL_MESSAGES = {
@@ -67,36 +56,45 @@ _BROAD_PERSONAL_CUES = re.compile(
 # Cheap heuristic to skip background memory extraction on pure corporate/factual questions
 _PERSONAL_SIGNAL_FOR_EXTRACTION = re.compile(
     r"\b(?:i\b|i'm|i've|i'd|i'll|my\b|mine\b|myself\b|prefer|preference|usually|always|"
+    r"like|love|hate|dislike|bullet|diagram|graph|detailed|concise|format|formatting|"
     r"working\s+on|building|learning|preparing\s+for|switched|moved\s+to|using|"
     r"project|goal|career|mentor|office|based\s+in|located\s+in|stack|workflow)\b",
     re.IGNORECASE,
 )
 
 
+def _has_fuzzy_memory_topic_token(text: str) -> bool:
+    """Typo-tolerant token similarity check so misspellings like 'mmories'/'memroy' still trigger LLM parsing."""
+    for tok in re.findall(r"[a-z]{5,14}", text.lower()):
+        targets = _FUZZY_MEMORY_TARGETS.get(tok[0])
+        if not targets:
+            continue
+        if tok[0] == "p" and len(tok) < 8:
+            continue
+        if any(SequenceMatcher(None, tok, target).ratio() >= 0.72 for target in targets):
+            return True
+    return False
+
+
 def detect_explicit_memory_command(message: str) -> ExplicitCommandSignal:
     """
-    Deterministic, zero-latency pre-filter for explicit user-directed memory commands.
-    Returns which operations (ADD / UPDATE / DELETE / RETRIEVE) were signaled.
+    Lightweight binary topic gate for explicit user-directed memory management.
+    Avoids burning an extra LLM call on unrelated enterprise questions while delegating
+    100% of operation classification (ADD/RETRIEVE/UPDATE/DELETE/NONE) to the LLM.
     """
-    if not message or not message.strip():
+    if not message or not message.strip() or is_trivial_message(message):
         return ExplicitCommandSignal(is_explicit=False)
 
     text = message.strip()
-    ops: List[str] = []
+    if _HARDWARE_MEMORY_CONTEXT.search(text) and not re.search(
+        r"\b(?:my|your|long[- ]term)\s+mem|\b(?:remember|forget|preferences?)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return ExplicitCommandSignal(is_explicit=False)
 
-    if any(p.search(text) for p in _EXPLICIT_DELETE_PATTERNS):
-        ops.append("DELETE")
-    if any(p.search(text) for p in _EXPLICIT_UPDATE_PATTERNS):
-        ops.append("UPDATE")
-    if any(p.search(text) for p in _EXPLICIT_ADD_PATTERNS):
-        ops.append("ADD")
-    if any(p.search(text) for p in _EXPLICIT_RETRIEVE_PATTERNS):
-        ops.append("RETRIEVE")
-
-    if not ops and re.search(r"\bmem[oe]*r\w*\b", text, re.IGNORECASE):
-        ops.append("UPDATE")
-
-    return ExplicitCommandSignal(is_explicit=bool(ops), hinted_ops=ops)
+    is_explicit = bool(_PERSONAL_PROFILE_CUES.search(text) or _has_fuzzy_memory_topic_token(text))
+    return ExplicitCommandSignal(is_explicit=is_explicit, hinted_ops=[])
 
 
 def is_trivial_message(message: str) -> bool:

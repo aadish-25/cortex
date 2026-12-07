@@ -153,9 +153,13 @@ async def execute_hybrid_search(
     Generates query vectors and executes Dense + Sparse BM25 searches in parallel via asyncio.gather.
     Uses modern Qdrant client.query_points with named vector targets ('dense' and 'bm25').
     """
-    # 1. Embed query into Dense 384d float vector and Sparse BM25 query_embed token vector off the event loop
-    query_dense = (await asyncio.to_thread(generate_dense_embeddings, [query]))[0]
-    query_sparse = (await asyncio.to_thread(generate_sparse_query_embeddings, [query]))[0]
+    # 1. Embed query into Dense 384d float vector and Sparse BM25 token vector in parallel off the event loop
+    dense_vecs, sparse_vecs = await asyncio.gather(
+        asyncio.to_thread(generate_dense_embeddings, [query]),
+        asyncio.to_thread(generate_sparse_query_embeddings, [query]),
+    )
+    query_dense = dense_vecs[0]
+    query_sparse = sparse_vecs[0]
 
     loop = asyncio.get_running_loop()
 

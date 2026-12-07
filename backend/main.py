@@ -28,6 +28,27 @@ async def lifespan(app: FastAPI):
     outbox_task = None
     if not is_test_environment():
         from backend.worker.jira_outbox_worker import run_jira_outbox_loop
+        from backend.services.vector.embedding_service import warmup_embedding_models
+        from backend.services.retrieval.reranker_service import warmup_reranker
+
+        def _warmup_local_models() -> None:
+            warmup_embedding_models()
+            warmup_reranker()
+
+        try:
+            from backend.db.redis import redis_manager
+            from backend.core.rate_limiter import rate_limiter
+
+            logger.info("Preloading local retrieval models and warming Redis connections...")
+            await asyncio.gather(
+                asyncio.to_thread(_warmup_local_models),
+                redis_manager.get_client(),
+                rate_limiter._get_redis(),
+            )
+            logger.info("Local retrieval, reranker models, and Redis pools warmed up and ready.")
+        except Exception as exc:
+            logger.warning("Startup warmup failed (will lazy-load on first query): %s", exc)
+
         outbox_task = asyncio.create_task(run_jira_outbox_loop(interval_seconds=60.0))
     try:
         yield
@@ -46,7 +67,7 @@ openapi_url = "/openapi.json" if settings.ENVIRONMENT == "development" else None
 
 app = FastAPI(
     title="Cortex API",
-    description="Enterprise RAG Assistant Backend (AAD-H1)",
+    description="Enterprise RAG Assistant Backend",
     version="0.1.0",
     docs_url=docs_url,
     redoc_url=redoc_url,

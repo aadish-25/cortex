@@ -20,42 +20,42 @@ from backend.services.retrieval.retrieval_service import SearchResult, internal_
 
 
 def test_default_reranker_is_english_minilm_for_deployment_ram():
-    """Primary reranker must use cached lightweight English MiniLM rather than 1.11 GB multilingual Jina."""
+    """Primary reranker must use cached lightweight English MiniLM."""
     assert settings.RERANKER_MODEL == "Xenova/ms-marco-MiniLM-L-6-v2"
 
 
 def test_per_model_thresholds_and_fallback_calibration(caplog):
-    """Fallback to MiniLM must emit a loud alert and switch classify_confidence to MiniLM's calibrated thresholds."""
+    """Uncached custom model fallback to MiniLM must emit a loud alert and apply MiniLM's calibrated thresholds."""
     assert hasattr(reranker_service, "get_confidence_thresholds")
     minilm_thresh = reranker_service.get_confidence_thresholds("Xenova/ms-marco-MiniLM-L-6-v2")
-    jina_thresh = reranker_service.get_confidence_thresholds("jinaai/jina-reranker-v2-base-multilingual")
-    assert minilm_thresh != jina_thresh
     assert minilm_thresh == (0.75, 0.25)
-    assert jina_thresh == (0.70, 0.40)
 
-    # Simulate Jina missing from cache -> loud fallback to MiniLM
+    # Simulate an uncached custom model -> loud fallback to cached MiniLM
     orig_instance = reranker_service._reranker_instance
     orig_model = getattr(reranker_service, "_active_reranker_model", None)
     reranker_service._reranker_instance = None
     reranker_service._active_reranker_model = None
 
-    def fake_cross_encoder(model_name: str, local_files_only: bool = False):
-        if "jina" in model_name and local_files_only:
+    def fake_cross_encoder(
+        model_name: str,
+        local_files_only: bool = False,
+        threads: int | None = None,
+        extra_session_options: dict[str, str] | None = None,
+    ):
+        if "uncached-custom" in model_name and local_files_only:
             raise ValueError("not cached locally")
         inst = MagicMock()
         inst.model_name = model_name
         return inst
 
     try:
-        with patch.object(settings, "RERANKER_MODEL", "jinaai/jina-reranker-v2-base-multilingual"), \
+        with patch.object(settings, "RERANKER_MODEL", "custom/uncached-custom-reranker"), \
              patch("backend.services.retrieval.reranker_service.TextCrossEncoder", side_effect=fake_cross_encoder), \
              caplog.at_level(logging.WARNING):
             reranker_service.get_reranker()
             active = reranker_service.get_active_reranker_model()
             assert active == "Xenova/ms-marco-MiniLM-L-6-v2"
-            # Under MiniLM (0.75, 0.25), 0.72 is FUZZY (whereas under Jina 0.70/0.40 it was HIGH)
             assert reranker_service.classify_confidence(0.72) == ConfidenceLevel.FUZZY
-            # And 0.30 is FUZZY rather than prematurely rejected as LOW
             assert reranker_service.classify_confidence(0.30) == ConfidenceLevel.FUZZY
             assert any(
                 "Xenova/ms-marco-MiniLM-L-6-v2" in rec.message and rec.levelno >= logging.WARNING

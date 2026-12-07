@@ -54,11 +54,7 @@ class TestSemanticChunkingAndReranking:
         assert len(chunks) >= 2
 
     def test_recalibrated_confidence_thresholds(self):
-        # Jina thresholds stay 0.70/0.40 while MiniLM uses calibrated 0.75/0.25
-        assert classify_confidence(0.50, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.FUZZY
-        assert classify_confidence(0.70, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.HIGH
-        assert classify_confidence(0.39, model_id="jinaai/jina-reranker-v1-turbo-en") == ConfidenceLevel.LOW
-
+        # MiniLM uses calibrated 0.75/0.25 thresholds
         assert classify_confidence(0.75, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.HIGH
         assert classify_confidence(0.74, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.FUZZY
         assert classify_confidence(0.25, model_id="Xenova/ms-marco-MiniLM-L-6-v2") == ConfidenceLevel.FUZZY
@@ -71,7 +67,12 @@ class TestSemanticChunkingAndReranking:
         try:
             with patch("backend.services.retrieval.reranker_service.TextCrossEncoder", return_value=MagicMock()) as mock_enc:
                 reranker_service.get_reranker()
-            mock_enc.assert_called_once_with(model_name=settings.RERANKER_MODEL, local_files_only=True)
+            mock_enc.assert_called_once_with(
+                model_name=settings.RERANKER_MODEL,
+                local_files_only=True,
+                threads=reranker_service._DEFAULT_ONNX_THREADS,
+                extra_session_options=reranker_service._DEFAULT_ORT_SESSION_OPTIONS,
+            )
             assert reranker_service.get_active_reranker_model() == settings.RERANKER_MODEL
         finally:
             reranker_service._reranker_instance = None

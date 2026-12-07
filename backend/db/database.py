@@ -50,6 +50,7 @@ async def init_db() -> None:
             await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summarized_until_at TIMESTAMPTZ;"))
             await conn.execute(sa.text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_path TEXT;"))
             await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_complete BOOLEAN NOT NULL DEFAULT TRUE;"))
+            await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION;"))
             await conn.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_rejected BOOLEAN NOT NULL DEFAULT FALSE;"))
             await conn.execute(sa.text("""
                 DELETE FROM message_feedback a USING message_feedback b
@@ -75,6 +76,8 @@ async def init_db() -> None:
             )
             if "is_complete" not in message_columns:
                 await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN is_complete BOOLEAN NOT NULL DEFAULT 1"))
+            if "latency_ms" not in message_columns:
+                await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN latency_ms REAL"))
             user_columns = await conn.run_sync(
                 lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()]
             )
@@ -106,6 +109,17 @@ async def init_db() -> None:
             UPDATE audit_logs SET details = 'User sessions revoked; identifiers redacted'
             WHERE details LIKE 'Admin % revoked sessions for user %'
         """))
+
+    if "postgresql" in settings.DATABASE_URL:
+        from backend.models.enums import FeedbackCategory
+        import sqlalchemy as sa
+
+        async with engine.connect() as autocommit_conn:
+            ac_conn = await autocommit_conn.execution_options(isolation_level="AUTOCOMMIT")
+            for cat in FeedbackCategory:
+                await ac_conn.execute(
+                    sa.text(f"ALTER TYPE feedbackcategory ADD VALUE IF NOT EXISTS '{cat.value}';")
+                )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

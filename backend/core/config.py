@@ -33,7 +33,6 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
     META_API_KEY: str = ""
-    JINA_API_KEY: str = ""
 
     # Jira Service Management (JSM) & Atlassian Cloud Integration
     JIRA_BASE_URL: str = ""

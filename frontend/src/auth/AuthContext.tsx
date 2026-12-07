@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { api, getMe } from '../api/client'
 import type { User } from '../api/types'
+import { clearEvidenceCache } from '../components/SourcesDrawer'
 
 const SESSION_USER_KEY = 'cortex_user_session'
 
@@ -68,6 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try { await api('/api/v1/auth/logout', { method: 'POST' }) }
     catch { /* Expired/revoked cookies are already unusable. */ }
     finally {
+      clearEvidenceCache()
       setUser(null)
       try { sessionStorage.clear() } catch {}
     }

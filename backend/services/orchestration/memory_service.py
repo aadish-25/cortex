@@ -117,6 +117,7 @@ class MemoryService:
         parent_message_id: Optional[uuid.UUID] = None,
         variant_index: int = 1,
         is_complete: bool = True,
+        latency_ms: Optional[float] = None,
     ) -> Message:
         """Persists a new user or assistant message to the database."""
         cites_json = json.dumps(citations) if citations else None
@@ -129,6 +130,7 @@ class MemoryService:
             parent_message_id=parent_message_id,
             variant_index=variant_index,
             is_complete=is_complete,
+            latency_ms=latency_ms,
             created_at=datetime.now(timezone.utc),
         )
         session.add(msg)

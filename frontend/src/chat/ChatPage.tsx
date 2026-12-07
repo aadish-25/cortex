@@ -7,7 +7,7 @@ import { useAuth } from '../auth/AuthContext'
 import { CitationMarkdown } from '../components/CitationMarkdown'
 import CortexLogo from '../components/CortexLogo'
 import { Modal } from '../components/Modal'
-import { SourcesDrawer } from '../components/SourcesDrawer'
+import { SourcesDrawer, prefetchEvidenceChunks } from '../components/SourcesDrawer'
 import { DagVisualizerModal, type DagTraceData } from '../components/DagVisualizerModal'
 import { ThemeButton, useTheme } from '../components/ThemeToggle'
 import { AdminNotificationBell } from '../admin/AdminNotificationBell'
@@ -37,6 +37,36 @@ interface UIMessage extends ChatMessage {
 function greeting() {
   const hour = new Date().getHours()
   return hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'
+}
+
+function formatResponseDuration(ms?: number | null): string | null {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return null
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 10000) return `${(ms / 1000).toFixed(2)}s`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function formatTimingBreakdown(dagTrace?: DagTraceData | null, totalMs?: number | null): string {
+  const parts: string[] = []
+  const totalLabel = formatResponseDuration(totalMs)
+  if (totalLabel) parts.push(`Total: ${totalLabel}`)
+  if (dagTrace?.node_details) {
+    const labels: Array<[string, string]> = [
+      ['planner', 'Planner'],
+      ['internal_rag', 'Search'],
+      ['crag_recovery', 'CRAG'],
+      ['reranker', 'Rerank'],
+      ['synthesis', 'Synthesis'],
+    ]
+    for (const [id, name] of labels) {
+      const node = dagTrace.node_details[id]
+      if (node && node.status === 'completed') {
+        const formatted = formatResponseDuration(node.latency_ms)
+        if (formatted) parts.push(`${name}: ${formatted}`)
+      }
+    }
+  }
+  return parts.join(' · ') || 'Response generation time'
 }
 
 function citationData(value?: CitationData | string[] | null): CitationData | null {
@@ -259,6 +289,8 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
   const hasSources = Boolean(sources?.citations?.length || sources?.evidence_chunks?.length || Object.keys(sources?.citation_map || {}).length)
   const latestStep = active.steps && active.steps.length > 0 ? active.steps[active.steps.length - 1] : null
   const isCompacting = Boolean(active.streaming && latestStep?.stage === 'compacting')
+  const durationLabel = formatResponseDuration(active.latency_ms ?? active.dagTrace?.total_latency_ms)
+  const durationTooltip = formatTimingBreakdown(active.dagTrace, active.latency_ms ?? active.dagTrace?.total_latency_ms)
 
   return <article className="assistant-message">
     <div className="assistant-avatar"><CortexLogo size={27} /></div>
@@ -407,6 +439,12 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
             </div>
           )}
         </div>
+        {durationLabel && (
+          <span className="response-timing" title={durationTooltip} aria-label={`Response time ${durationLabel}`}>
+            <Clock size={11} />
+            <span>{durationLabel}</span>
+          </span>
+        )}
       </div>}
     </div>
   </article>
@@ -860,6 +898,7 @@ export function ChatPage() {
   const abortRef = useRef<AbortController | null>(null)
   const activeAssistantIdRef = useRef<string | null>(null)
   const activeConvIdRef = useRef<string | null>(null)
+  const streamStartedAtRef = useRef<Record<string, number>>({})
   const tokenBufferRef = useRef<{ assistantId: string; text: string } | null>(null)
   const rafIdRef = useRef<number | null>(null)
 
@@ -904,9 +943,14 @@ export function ChatPage() {
     }
     setIsStreaming(false)
     if (activeAssistantIdRef.current) {
-      patchMessage(activeAssistantIdRef.current, {
+      const aid = activeAssistantIdRef.current
+      const startedAt = streamStartedAtRef.current[aid]
+      const elapsedMs = typeof startedAt === 'number' ? Math.round((performance.now() - startedAt) * 100) / 100 : undefined
+      delete streamStartedAtRef.current[aid]
+      patchMessage(aid, {
         streaming: false,
         interrupted: true,
+        ...(elapsedMs !== undefined ? { latency_ms: elapsedMs } : {}),
       })
       activeAssistantIdRef.current = null
     }
@@ -922,6 +966,7 @@ export function ChatPage() {
           const prev = currentById.get(item.id)
           return {
             ...item,
+            latency_ms: item.latency_ms ?? prev?.latency_ms,
             interrupted: item.is_complete === false,
             actionDraft: prev?.actionDraft,
             suggestions: prev?.suggestions,
@@ -934,6 +979,21 @@ export function ChatPage() {
         if (!prepend || page === 1) return mapped
         const existing = new Set(current.map((item) => item.id))
         return [...mapped.filter((item) => !existing.has(item.id)), ...current]
+      })
+      setFeedbackState((current) => {
+        const next = { ...current }
+        for (const item of result.items) {
+          if (item.user_feedback) {
+            next[item.id] = {
+              positive: item.user_feedback.is_thumbs_up,
+              category: item.user_feedback.category || undefined,
+              comment: item.user_feedback.comment || undefined,
+            }
+          } else {
+            delete next[item.id]
+          }
+        }
+        return next
       })
       setHistoryPage(result.page)
       setHistoryPages(result.total_pages)
@@ -1027,7 +1087,9 @@ export function ChatPage() {
     } else if (event.type === 'step') {
       setMessages((current) => current.map((item) => item.id === assistantId ? { ...item, steps: [...(item.steps || []), event.data] } : item))
     } else if (event.type === 'citations') {
-      patchMessage(assistantId, { citations: event.data as CitationData })
+      const citationData = event.data as CitationData
+      patchMessage(assistantId, { citations: citationData })
+      void prefetchEvidenceChunks(citationData?.evidence_chunks)
     } else if (event.type === 'suggestions') {
       patchMessage(assistantId, { suggestions: event.data?.suggestions || [] })
     } else if (event.type === 'action_card') {
@@ -1040,21 +1102,36 @@ export function ChatPage() {
       patchMessage(assistantId, { corpusGap: event.data })
     } else if (event.type === 'interrupted') {
       flushBufferedTokens()
-      patchMessage(assistantId, { streaming: false, interrupted: true, id: event.data?.message_id || assistantId })
+      const startedAt = streamStartedAtRef.current[assistantId]
+      const clientLatencyMs = typeof startedAt === 'number' ? Math.round((performance.now() - startedAt) * 100) / 100 : undefined
+      delete streamStartedAtRef.current[assistantId]
+      const resolvedLatencyMs = typeof event.data?.latency_ms === 'number' ? event.data.latency_ms : clientLatencyMs
+      patchMessage(assistantId, {
+        streaming: false,
+        interrupted: true,
+        id: event.data?.message_id || assistantId,
+        ...(resolvedLatencyMs !== undefined ? { latency_ms: resolvedLatencyMs } : {}),
+      })
       setIsStreaming(false)
     } else if (event.type === 'error') {
       if (!event.data?.retryable) {
         flushBufferedTokens()
+        delete streamStartedAtRef.current[assistantId]
         patchMessage(assistantId, { streaming: false, error: event.data?.message || event.data?.error || 'The response could not be completed.' })
         setIsStreaming(false)
       }
     } else if (event.type === 'session_terminated') {
       flushBufferedTokens()
+      delete streamStartedAtRef.current[assistantId]
       void signOut().finally(() => navigate('/login', { replace: true }))
     } else if (event.type === 'done') {
       flushBufferedTokens()
       const doneId = event.data?.message_id || assistantId
       const newConvId = event.data?.conversation_id
+      const startedAt = streamStartedAtRef.current[assistantId]
+      const clientLatencyMs = typeof startedAt === 'number' ? Math.round((performance.now() - startedAt) * 100) / 100 : undefined
+      delete streamStartedAtRef.current[assistantId]
+      const resolvedLatencyMs = typeof event.data?.latency_ms === 'number' ? event.data.latency_ms : clientLatencyMs
       if (newConvId) {
         activeConvIdRef.current = newConvId
         setMessages((current) => current.map((m) => (m.conversation_id ? m : { ...m, conversation_id: newConvId })))
@@ -1068,7 +1145,11 @@ export function ChatPage() {
           return updated
         })
       }
-      patchMessage(assistantId, { id: doneId, streaming: false })
+      patchMessage(assistantId, {
+        id: doneId,
+        streaming: false,
+        ...(resolvedLatencyMs !== undefined ? { latency_ms: resolvedLatencyMs } : {}),
+      })
       setIsStreaming(false)
       if (newConvId && !conversationId) navigate(`/chat/${newConvId}`, { replace: true })
       if (newConvId) void loadMessages(newConvId, 1)
@@ -1080,6 +1161,7 @@ export function ChatPage() {
     abortRef.current = controller
     activeAssistantIdRef.current = assistantId
     activeConvIdRef.current = conversationId || '__NEW__'
+    streamStartedAtRef.current[assistantId] = performance.now()
     setIsStreaming(true)
     try {
       await streamChat(path, body, (event) => handleStreamEvent(assistantId, event), () => { void signOut().finally(() => navigate('/login', { replace: true })) }, controller.signal)
@@ -1212,6 +1294,7 @@ export function ChatPage() {
       corpusGap: undefined,
       memoryEvent: undefined,
       dagTrace: undefined,
+      latency_ms: undefined,
     }
     setMessages((current) => [...current, placeholder])
     if (message.parent_message_id) {
