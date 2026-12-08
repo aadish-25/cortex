@@ -39,87 +39,40 @@ async_session = async_sessionmaker(
 )
 
 
+def run_migrations() -> None:
+    """Applies Alembic migrations up to head (synchronous; call from a worker thread)."""
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(BASE_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BASE_DIR / "backend" / "migrations"))
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, "head")
+
+
 async def init_db() -> None:
+    """
+    Brings the database schema up to date.
+    PostgreSQL: Alembic migrations (backend/migrations). New schema changes go in a new
+    revision (`uv run alembic revision -m "..."`), never in this function.
+    SQLite (local scratch only): create the tables directly.
+    """
+    import backend.models  # noqa: F401  register every table on SQLModel.metadata
+
+    if "postgresql" in settings.DATABASE_URL:
+        import asyncio
+
+        # Alembic's env.py runs its own event loop, so it must not share this one
+        await asyncio.to_thread(run_migrations)
+        return
+
+    import sqlalchemy as sa
+
     async with engine.begin() as conn:
-        # Import models so SQLModel metadata registers all tables
-        import backend.models  # noqa: F401
         await conn.run_sync(SQLModel.metadata.create_all)
-        import sqlalchemy as sa
-        if "postgresql" in settings.DATABASE_URL:
-            await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summary TEXT;"))
-            await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summarized_until_at TIMESTAMPTZ;"))
-            await conn.execute(sa.text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_path TEXT;"))
-            await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_complete BOOLEAN NOT NULL DEFAULT TRUE;"))
-            await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION;"))
-            await conn.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_rejected BOOLEAN NOT NULL DEFAULT FALSE;"))
-            await conn.execute(sa.text("""
-                DELETE FROM message_feedback a USING message_feedback b
-                WHERE a.message_id = b.message_id AND a.user_id = b.user_id
-                  AND (a.created_at < b.created_at OR (a.created_at = b.created_at AND a.id::text < b.id::text))
-            """))
-            await conn.execute(sa.text("CREATE UNIQUE INDEX IF NOT EXISTS uq_tickets_jira_key ON tickets (jira_key) WHERE jira_key IS NOT NULL;"))
-        elif "sqlite" in settings.DATABASE_URL:
-            conversation_columns = await conn.run_sync(
-                lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(conversations)").fetchall()]
-            )
-            if "summary" not in conversation_columns:
-                await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN summary TEXT"))
-            if "summarized_until_at" not in conversation_columns:
-                await conn.execute(sa.text("ALTER TABLE conversations ADD COLUMN summarized_until_at DATETIME"))
-            document_columns = await conn.run_sync(
-                lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(documents)").fetchall()]
-            )
-            if "storage_path" not in document_columns:
-                await conn.execute(sa.text("ALTER TABLE documents ADD COLUMN storage_path TEXT"))
-            message_columns = await conn.run_sync(
-                lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(messages)").fetchall()]
-            )
-            if "is_complete" not in message_columns:
-                await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN is_complete BOOLEAN NOT NULL DEFAULT 1"))
-            if "latency_ms" not in message_columns:
-                await conn.execute(sa.text("ALTER TABLE messages ADD COLUMN latency_ms REAL"))
-            user_columns = await conn.run_sync(
-                lambda sync_conn: [row[1] for row in sync_conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()]
-            )
-            if "is_rejected" not in user_columns:
-                await conn.execute(sa.text("ALTER TABLE users ADD COLUMN is_rejected BOOLEAN NOT NULL DEFAULT 0"))
-            await conn.execute(sa.text("""
-                DELETE FROM message_feedback
-                WHERE rowid NOT IN (
-                    SELECT MAX(rowid) FROM message_feedback GROUP BY message_id, user_id
-                )
-            """))
         await conn.execute(sa.text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_message_feedback_user ON message_feedback (message_id, user_id)"
         ))
-        # Scrub legacy audit rows that stored login identifiers or usernames in free-text details.
-        await conn.execute(sa.text("""
-            UPDATE audit_logs SET details = 'Invalid credentials supplied'
-            WHERE details LIKE 'Failed login attempt for identifier:%'
-        """))
-        await conn.execute(sa.text("""
-            UPDATE audit_logs SET details = 'User account created; identifiers redacted'
-            WHERE details LIKE 'Admin created user:%'
-        """))
-        await conn.execute(sa.text("""
-            UPDATE audit_logs SET details = 'User account updated; identifiers redacted'
-            WHERE details LIKE 'Admin updated user %'
-        """))
-        await conn.execute(sa.text("""
-            UPDATE audit_logs SET details = 'User sessions revoked; identifiers redacted'
-            WHERE details LIKE 'Admin % revoked sessions for user %'
-        """))
-
-    if "postgresql" in settings.DATABASE_URL:
-        from backend.models.enums import FeedbackCategory
-        import sqlalchemy as sa
-
-        async with engine.connect() as autocommit_conn:
-            ac_conn = await autocommit_conn.execution_options(isolation_level="AUTOCOMMIT")
-            for cat in FeedbackCategory:
-                await ac_conn.execute(
-                    sa.text(f"ALTER TYPE feedbackcategory ADD VALUE IF NOT EXISTS '{cat.value}';")
-                )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
