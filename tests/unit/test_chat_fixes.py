@@ -53,8 +53,8 @@ def test_build_sandboxed_prompt_system_rules():
         archival_memories=["Prefers bullet points"],
     )
 
-    assert "INLINE CITATIONS" in system_prompt
-    assert "EXTERNAL WEB SOURCES" in system_prompt
+    assert "cite each fact with its source number" in system_prompt
+    assert "<external_web_sources>" in system_prompt
     assert "<user_preferences_and_context>" in user_prompt
     assert "Prefers bullet points" in user_prompt
 

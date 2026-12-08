@@ -587,6 +587,8 @@ Tools:
   Jira ticket with jira_get_issue (jira_key). Reading a ticket is not creating one.
 - ACTION_WORKFLOW: the user wants a ticket, claim, dispute or leave request created. If the details
   are already in the conversation, this is the only task, with those details in `query`.
+  Never answer a ticket request with a clarification question: the draft card lets the user fill in
+  or change the details, so plan ACTION_WORKFLOW even when the target is vague (typos like "rais" count).
 - GITHUB_SEARCH: code, issues, PRs, commits or CI in the connected repository. tool_action is one of
   github_list_issues, github_get_issue (issue_number), github_issue_comments (issue_number),
   github_issues_with_files, github_list_prs, github_pr_diff (pr_number), github_search_code,
@@ -602,6 +604,7 @@ Examples:
 "how many leaves do I have left"                  -> STRUCTURED_LOOKUP sql_leave_balance
 "open the first one" (after issues #6, #5 listed) -> GITHUB_SEARCH github_get_issue, issue_number=6
 "raise a ticket for this" (a bug was just shown)  -> ACTION_WORKFLOW only
+"rais jira ticket" (several issues were listed)  -> ACTION_WORKFLOW only, listed issues in `query`
 "what does idempotent mean"                       -> DIRECT_CHAT
 "any issues?" (no context)                        -> DIRECT_CHAT, needs_clarification=true
 "leave policy and my balance"                     -> INTERNAL_RAG + STRUCTURED_LOOKUP sql_leave_balance
