@@ -369,9 +369,6 @@ h1, h2, h3 { font-family: 'Manrope', 'DM Sans', sans-serif; letter-spacing: -.03
 .menu-dismiss { position: fixed; z-index: 15; inset: 0; background: transparent; border: 0; }
 .variant-switcher { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; color: var(--muted); font-size: 9px; }
 .variant-switcher .message-action { min-width: 22px; height: 22px; }
-.suggestion-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
-.suggestion-pill { padding: 6px 9px; color: var(--primary); background: var(--primary-soft); border: 1px solid var(--primary-line); border-radius: 6px; font-size: 10px; }
-button.suggestion-pill:hover { background: var(--primary-line); }
 .partial-note { margin-top: 9px; color: var(--warning); font-size: 10px; }
 .corpus-gap-card { display: flex; gap: 10px; margin: 12px 0; padding: 11px 12px; color: var(--warning); background: var(--warning-soft); border: 1px solid color-mix(in srgb, var(--warning) 24%, transparent); border-radius: 9px; }
 .corpus-gap-card strong { font-size: 11px; }
