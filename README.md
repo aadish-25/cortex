@@ -364,7 +364,7 @@ startup; for a schema change, add a revision with `uv run alembic revision -m "d
 
 ## Evaluation Results
 
-Datasets live in `evals/data/`; the summary behind each number is committed under `evals/runs/`.
+Datasets live in `evals/data/`. Each run writes its summary under `evals/runs/` locally; result files are not committed.
 Reproduce with `make evals` (needs Docker and LLM keys; evals pin every call to one model).
 
 | Evaluation | Set | Before | After | Source |
