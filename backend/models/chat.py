@@ -106,6 +106,11 @@ class ToolAction(str, Enum):
     GITHUB_PR_DIFF = "github_pr_diff"
     GITHUB_WORKFLOW_STATUS = "github_workflow_status"
     JIRA_GET_ISSUE = "jira_get_issue"
+    SQL_MY_TICKETS = "sql_my_tickets"
+    SQL_TICKET_STATUS = "sql_ticket_status"
+    SQL_LEAVE_BALANCE = "sql_leave_balance"
+    SQL_DEPARTMENT_HEAD = "sql_department_head"
+    SQL_PROFILE = "sql_profile"
     ADMIN_HEALTH = "admin_health"
     ADMIN_AUDIT_LOGS = "admin_audit_logs"
     ADMIN_DOC_STATUS = "admin_doc_status"
@@ -129,6 +134,16 @@ class PlanTask(BaseModel):
     query: str
     tool_action: Optional[ToolAction] = None
     depends_on: List[int] = Field(default_factory=list)
+    # Typed arguments emitted by the planner so tools never re-parse `query` with regex
+    issue_number: Optional[int] = None
+    pr_number: Optional[int] = None
+    file_path: Optional[str] = None
+    file_name: Optional[str] = None
+    jira_key: Optional[str] = None
+    ticket_id: Optional[str] = None
+    department: Optional[str] = None
+    needs_clarification: bool = False
+    clarification_question: Optional[str] = None
     status: str = "PENDING"
     output: Optional[Any] = None
     citations: List[str] = Field(default_factory=list)
