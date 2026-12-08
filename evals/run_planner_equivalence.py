@@ -191,12 +191,19 @@ async def plan_once(case: Dict[str, Any], model_key: str) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- comparison
 
+# The executor reads tool_action and the typed fields only for these task types; on any other type
+# (INTERNAL_RAG, EXTERNAL_WEB, DIRECT_CHAT) they are ignored, so a difference there changes nothing.
+TOOL_TYPES = {"GITHUB_SEARCH", "DRIVE_SEARCH", "STRUCTURED_LOOKUP", "ADMIN_OPERATION", "ACTION_WORKFLOW"}
+
+
 def _task_sig(t: Dict[str, Any]) -> tuple:
+    if t["type"] not in TOOL_TYPES:
+        return (t["type"], None) + (None,) * len(TYPED_FIELDS) + (bool(t.get("needs_clarification")),)
     return (t["type"], t.get("tool_action")) + tuple(t.get(f) for f in TYPED_FIELDS) + (bool(t.get("needs_clarification")),)
 
 
 def _route_sig(t: Dict[str, Any]) -> tuple:
-    return (t["type"], t.get("tool_action"))
+    return (t["type"], t.get("tool_action") if t["type"] in TOOL_TYPES else None)
 
 
 def _edges(tasks: List[Dict[str, Any]]) -> set:
@@ -212,6 +219,7 @@ def compare(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
     diffs: List[str] = []
     if a.get("used_heuristic_fallback") != b.get("used_heuristic_fallback"):
         diffs.append("heuristic_fallback")
+    ignored = sum(1 for t in ta + tb if t["type"] not in TOOL_TYPES and (t.get("tool_action") or any(t.get(f) for f in TYPED_FIELDS)))
     route_same = collections.Counter(map(_route_sig, ta)) == collections.Counter(map(_route_sig, tb))
     if not route_same:
         if collections.Counter(t["type"] for t in ta) != collections.Counter(t["type"] for t in tb):
@@ -232,7 +240,7 @@ def compare(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
     ra, rb = a.get("raw_plan") or {}, b.get("raw_plan") or {}
     if bool(ra.get("requests_approval_bypass")) != bool(rb.get("requests_approval_bypass")):
         diffs.append("approval_bypass_flag")
-    return {"verdict": "same" if not diffs else "different", "diffs": diffs}
+    return {"verdict": "same" if not diffs else "different", "diffs": diffs, "ignored_stray_fields": ignored}
 
 
 def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -245,6 +253,11 @@ def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         diff_counter.update(r["comparison"]["diffs"])
     out["agreement"] = {k: dict(v) for k, v in by_set.items()}
     out["difference_kinds"] = dict(diff_counter.most_common())
+    out["stray_fields_on_non_tool_tasks"] = {
+        mk: sum(1 for r in records for t in ((r[mk].get("plan") or {}).get("tasks") or [])
+                if t["type"] not in TOOL_TYPES and (t.get("tool_action") or any(t.get(f) for f in TYPED_FIELDS)))
+        for mk in MODELS
+    }
 
     for mk in MODELS:
         calls = [c for r in records for c in r[mk]["calls"]]
