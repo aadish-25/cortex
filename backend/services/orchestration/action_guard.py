@@ -2,7 +2,6 @@ import logging
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
-from backend.core.config import settings
 from backend.models.enums import TicketPriority, TicketTaxonomy
 from backend.services.orchestration.llm_service import llm_service
 
@@ -150,7 +149,7 @@ class ActionGuard:
                 prompt=f"User Request: {query}",
                 response_model=ActionFeasibilitySchema,
                 system_prompt=system_prompt,
-                model=settings.FAST_ROUTING_MODEL,
+                role="helper",
             )
 
             if parsed is None:

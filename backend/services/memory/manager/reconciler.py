@@ -5,7 +5,6 @@ import uuid
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.config import settings
 from backend.db.database import async_session
 from backend.models.memory import MemoryCategory, MemorySourceType, UserMemory, normalize_memory_category
 from backend.services.memory.command_detector import should_attempt_background_extraction
@@ -63,7 +62,7 @@ async def run_extract_and_reconcile(
             prompt=prompt,
             response_model=MemoryReconciliationPlan,
             system_prompt=AUTO_RECONCILE_SYSTEM_PROMPT_V1,
-            model=settings.FAST_ROUTING_MODEL,
+            role="helper",
             temperature=0.0,
             user_id=user_id,
             session=session,

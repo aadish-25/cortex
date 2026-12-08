@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -111,6 +111,10 @@ class LLMPlanTask(BaseModel):
 
 
 class LLMExecutionPlan(BaseModel):
+    # PLANNER_SYSTEM_PROMPT explains every field, so the schema sent in strict mode drops the
+    # descriptions (about 600 tokens per planner call, which count against the rate limit).
+    schema_described_in_prompt: ClassVar[bool] = True
+
     standalone_query: str = Field(
         default="",
         description="The user's latest message rewritten as a self-contained question with pronouns and references resolved from the conversation. Same as the message when it already stands alone.",
@@ -281,7 +285,7 @@ async def rewrite_query(
             parsed = await llm_service.generate_structured(
                 prompt=prompt,
                 response_model=LLMQueryRewrite,
-                model=settings.FAST_ROUTING_MODEL,
+                role="planner",
             )
             if parsed and parsed.has_anaphora_or_missing_context and parsed.rewritten_query:
                 return parsed.rewritten_query.strip(), True
@@ -517,7 +521,7 @@ async def plan_followup_round(
         parsed = await llm_service.generate_structured(
             prompt=reflection_prompt,
             response_model=LLMFollowupPlan,
-            model=settings.FAST_ROUTING_MODEL,
+            role="planner",
             temperature=0.0,
         )
     except Exception as exc:
@@ -662,13 +666,13 @@ async def plan_and_decompose_query(
         planner_hist_tokens = estimate_token_count(history_section)
         planner_query_tokens = estimate_token_count(query)
         logger.info(
-            "[TokenTelemetry][Planner] system_instructions=%d schema=%d history=%d query=%d total_input=%d (model=%s)",
+            "[TokenTelemetry][Planner] system_instructions=%d schema=%d history=%d query=%d total_input=%d (role=planner, models=%s)",
             planner_sys_tokens,
             planner_schema_tokens,
             planner_hist_tokens,
             planner_query_tokens,
             planner_sys_tokens + planner_schema_tokens + planner_hist_tokens + planner_query_tokens,
-            settings.FAST_ROUTING_MODEL,
+            settings.PLANNER_MODELS,
         )
         try:
             parsed = None
@@ -678,7 +682,7 @@ async def plan_and_decompose_query(
                     prompt=prompt,
                     response_model=LLMExecutionPlan,
                     system_prompt=PLANNER_SYSTEM_PROMPT,
-                    model=settings.FAST_ROUTING_MODEL,
+                    role="planner",
                     temperature=0.0,
                 )
                 if parsed and parsed.tasks:
