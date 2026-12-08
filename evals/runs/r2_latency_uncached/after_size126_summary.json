@@ -1,0 +1,99 @@
+{
+  "provenance": {
+    "git_commit": "9695773",
+    "git_ref": "HEAD",
+    "reranker_model_used": "Xenova/ms-marco-MiniLM-L-6-v2",
+    "llm_models_used": [
+      "groq/openai/gpt-oss-120b",
+      "groq/qwen/qwen3.8-27b"
+    ],
+    "qdrant_collection": "cortex_eval_126",
+    "db_schema": "cortex_eval",
+    "timestamp": "2026-12-03T18:50:21.483660+00:00"
+  },
+  "commit_tag": "after",
+  "corpus_size": 126,
+  "cache_mode": "uncached",
+  "repeats": 3,
+  "live_model_call_counts": {
+    "groq/qwen/qwen3.8-27b": 466,
+    "groq/openai/gpt-oss-120b": 62
+  },
+  "metric_5_dag": {
+    "n_queries": 25,
+    "parallel_e2e": {
+      "n": 25,
+      "repeats": 3,
+      "p50_ms": 5598.651,
+      "p95_ms": 8040.364,
+      "mean_ms": 5891.529,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "sequential_e2e": {
+      "n": 25,
+      "repeats": 3,
+      "p50_ms": 5861.971,
+      "p95_ms": 10547.017,
+      "mean_ms": 6562.509,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "parallel_non_llm": {
+      "n": 25,
+      "repeats": 3,
+      "p50_ms": 4712.078,
+      "p95_ms": 7049.614,
+      "mean_ms": 4946.129,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "sequential_non_llm": {
+      "n": 25,
+      "repeats": 3,
+      "p50_ms": 5099.596,
+      "p95_ms": 9071.816,
+      "mean_ms": 5578.985,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "paired_e2e_diff_par_minus_seq_ms": {
+      "n": 75,
+      "mean_ms": -670.981,
+      "diff": -670.981,
+      "ci_95_low": -1128.631,
+      "ci_95_high": -229.731
+    }
+  },
+  "metric_6_crag": {
+    "n_queries": 36,
+    "crag_off_e2e": {
+      "n": 36,
+      "repeats": 3,
+      "p50_ms": 5409.096,
+      "p95_ms": 46454.545,
+      "mean_ms": 15681.788,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "crag_on_e2e": {
+      "n": 36,
+      "repeats": 3,
+      "p50_ms": 9729.374,
+      "p95_ms": 52409.797,
+      "mean_ms": 18461.331,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "crag_stage_when_triggered": {
+      "n": 27,
+      "repeats": 3,
+      "p50_ms": 5493.36,
+      "p95_ms": 7853.0,
+      "mean_ms": 6376.459,
+      "raw_run_path": "evals/runs/r2_latency_uncached/after_size126_20261203T173319Z.jsonl"
+    },
+    "triggered_count": 27,
+    "total_crag_on_runs": 108,
+    "paired_e2e_diff_on_minus_off_ms": {
+      "n": 108,
+      "diff": 2779.543,
+      "ci_95_low": 433.132,
+      "ci_95_high": 5221.423
+    }
+  }
+}

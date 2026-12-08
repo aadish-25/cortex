@@ -1,0 +1,88 @@
+{
+  "provenance": {
+    "git_commit": "9695773",
+    "git_ref": "master",
+    "reranker_model_used": "Xenova/ms-marco-MiniLM-L-6-v2",
+    "llm_models_used": [],
+    "qdrant_collection": "cortex_eval",
+    "db_schema": "cortex_eval",
+    "timestamp": "2026-12-02T11:54:15.900055+00:00"
+  },
+  "tuned_dev_params": {
+    "alpha": 0.5,
+    "top_k": 10,
+    "tau": 0.75
+  },
+  "dense_only": {
+    "recall_at_5": {
+      "k": 36,
+      "n": 36,
+      "rate": 1.0,
+      "ci_95_low": 0.903581,
+      "ci_95_high": 1.0,
+      "zero_event_upper_bound_95": null,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    },
+    "mrr_at_5": {
+      "n": 36,
+      "mean": 1.0,
+      "ci_95_low": 1.0,
+      "ci_95_high": 1.0,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    }
+  },
+  "bm25_only": {
+    "recall_at_5": {
+      "k": 36,
+      "n": 36,
+      "rate": 1.0,
+      "ci_95_low": 0.903581,
+      "ci_95_high": 1.0,
+      "zero_event_upper_bound_95": null,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    },
+    "mrr_at_5": {
+      "n": 36,
+      "mean": 1.0,
+      "ci_95_low": 1.0,
+      "ci_95_high": 1.0,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    }
+  },
+  "hybrid_rrf": {
+    "recall_at_5": {
+      "k": 36,
+      "n": 36,
+      "rate": 1.0,
+      "ci_95_low": 0.903581,
+      "ci_95_high": 1.0,
+      "zero_event_upper_bound_95": null,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    },
+    "mrr_at_5": {
+      "n": 36,
+      "mean": 1.0,
+      "ci_95_low": 1.0,
+      "ci_95_high": 1.0,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    }
+  },
+  "hybrid_rrf_cross_encoder": {
+    "recall_at_5": {
+      "k": 36,
+      "n": 36,
+      "rate": 1.0,
+      "ci_95_low": 0.903581,
+      "ci_95_high": 1.0,
+      "zero_event_upper_bound_95": null,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    },
+    "mrr_at_5": {
+      "n": 36,
+      "mean": 1.0,
+      "ci_95_low": 1.0,
+      "ci_95_high": 1.0,
+      "raw_run_path": "evals/runs/retrieval_ablation/after_20261202T115415Z.jsonl"
+    }
+  }
+}

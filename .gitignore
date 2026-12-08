@@ -23,10 +23,12 @@ celerybeat-schedule*
 # Evals local data, generated corpus, run logs, DB maps, caches & GPU venv
 evals/cache/
 evals/.venv_gpu/
-evals/runs/
+# Raw per-case run logs stay local; summaries behind README / resume figures are committed
+evals/runs/**
+!evals/runs/**/
+!evals/runs/**/*summary*.json
 evals/corpus_map_*.json
 evals/docs/
-evals/data/
 evals/adjudication/
 evals/analysis/
 evals/labeling/
