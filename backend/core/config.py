@@ -80,24 +80,16 @@ class Settings(BaseSettings):
     FAST_ROUTING_MODEL: str = "groq/qwen/qwen3.8-27b"
     SYNTHESIS_MODEL: str = "groq/qwen/qwen3.8-27b"
 
-    # Supported Model Registry (LiteLLM Compatible)
-    AVAILABLE_MODELS: list[str] = [
-        "groq/qwen/qwen3.8-27b",
-        "groq/openai/gpt-oss-120b",
-        "openrouter/nvidia/nemotron-3.5-lightning:free",
-        "openrouter/particle-ai/particle-1:free",
-        "openrouter/inclusionai/ling-3.2-flash:free",
-        "openrouter/deepseek/deepseek-chat",
-        "openrouter/anthropic/claude-3.5-sonnet",
-        "gemini/gemini-3-flash-preview",
-        "gemini/gemini-flash-latest",
-        "gemini/gemini-2.5-flash",
-        "gemini/gemini-1.5-pro",
-        "claude-3-7-sonnet-20250219",
-        "claude-3-5-haiku-20241022",
-        "gpt-4o",
-        "gpt-4o-mini",
-    ]
+    # Billing tier per provider. OpenRouter is decided per model (":free" suffix = no charge).
+    # Set to False when a paid key is configured so usage is recorded as real spend.
+    GROQ_FREE_TIER: bool = True
+    GEMINI_FREE_TIER: bool = True
+
+    # Provider failover. When a provider is cooling down after a 429, wait at most this long
+    # before moving to the next provider. Evals set LLM_FAILOVER_ON_RATE_LIMIT=false to keep
+    # every call on the same model.
+    LLM_FAILOVER_ON_RATE_LIMIT: bool = True
+    LLM_RATE_LIMIT_MAX_WAIT_S: float = 1.5
 
     # Internal pipeline constants
     QDRANT_COLLECTION: str = "cortex_documents"
