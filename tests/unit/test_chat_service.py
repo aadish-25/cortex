@@ -11,7 +11,6 @@ from backend.services.orchestration.chat_service import (
     build_sandboxed_prompt,
     chat_service,
     format_sse_frame,
-    generate_followup_suggestions,
 )
 from backend.services.orchestration.memory_service import memory_service
 from backend.services.retrieval.reranker_service import ConfidenceLevel
@@ -74,26 +73,18 @@ def test_build_sandboxed_prompt():
     assert "PROMPT INJECTION DEFENSE" in sys_prompt
 
 
-@pytest.mark.asyncio
-async def test_generate_followup_suggestions(sample_user):
-    """Verifies generation of exactly 2 dynamic prompt pills."""
-    suggestions = await generate_followup_suggestions(
-        user_query="What is the annual leave policy for Engineering employees?",
-        assistant_response="Full-time employees receive 24 paid leaves per fiscal year.",
-        user=sample_user,
-    )
-    assert isinstance(suggestions, list)
-    assert len(suggestions) == 2
-    for s in suggestions:
-        assert isinstance(s, str)
-        assert len(s) > 0
+def test_synthesis_prompt_allows_optional_inline_followup():
+    """Follow-ups are optional plain text in the answer, never forced and never after a refusal."""
+    sys_prompt, _ = build_sandboxed_prompt(user_message="hi", raw_evidence="ctx", archival_memories=[])
+    assert "Most answers need none" in sys_prompt
+    assert "after an access notice" in sys_prompt
 
 
 @pytest.mark.asyncio
 async def test_stream_chat_turn_direct_chat(sample_user):
     """
     Verifies full end-to-end streaming execution:
-    1. SSE events emitted in proper sequence (step, token, citations, suggestions, done).
+    1. SSE events emitted in proper sequence (step, token, citations, done).
     2. Messages persisted in PostgreSQL.
     3. Events cached in Redis Stream buffer for reconnection replay.
     """
@@ -136,7 +127,7 @@ async def test_stream_chat_turn_direct_chat(sample_user):
         assert "step" in events_received
         assert "token" in events_received
         assert "citations" in events_received
-        assert "suggestions" in events_received
+        assert "suggestions" not in events_received
         assert "done" in events_received
 
         # Assert token streaming accumulated text

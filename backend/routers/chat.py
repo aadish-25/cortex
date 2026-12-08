@@ -149,7 +149,6 @@ async def send_chat_message(
       - 'token': Incremental streaming text chunks
       - 'citations': Verified document source citations
       - 'action_card': HITL ActionDraft if ticket proposed
-      - 'suggestions': Exactly 2 dynamic follow-up prompt pills
       - 'done': Final message ID and conversation ID
     Supports reconnection replay from Redis Stream buffer via 'Last-Event-ID'.
     """

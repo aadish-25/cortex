@@ -28,7 +28,6 @@ interface UIMessage extends ChatMessage {
   error?: string
   interrupted?: boolean
   steps?: Array<{ stage: string; message: string }>
-  suggestions?: string[]
   actionDraft?: any
   corpusGap?: any
   memoryEvent?: MemoryEventData
@@ -265,14 +264,13 @@ function formatMessageTime(createdAt?: string | Date): string {
   return isToday ? `Today, ${timeStr}` : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
 }
 
-const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSuggestion, onInspectDag: _onInspectDag, onSelectVariant, feedbackState, busy }: {
+const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onInspectDag: _onInspectDag, onSelectVariant, feedbackState, busy }: {
   message: UIMessage
   variants: UIMessage[]
   allMessages: UIMessage[]
   onOpenSources: (message: UIMessage, number?: number, customData?: CitationData | null) => void
   onRegenerate: (message: UIMessage, customInstruction?: string) => void
   onFeedback: (message: UIMessage, positive: boolean) => void
-  onSuggestion: (suggestion: string) => void
   onInspectDag?: (dagTrace: DagTraceData) => void
   onSelectVariant?: (variantId: string) => void
   feedbackState?: Record<string, { positive: boolean; category?: string; comment?: string }>
@@ -308,7 +306,6 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
       {active.actionDraft && <ActionDraftCard draft={active.actionDraft} />}
       {active.error && <div className="inline-error">{active.error}</div>}
       {active.interrupted && <div className="partial-note">This response was interrupted. The partial answer has been saved.</div>}
-      {!active.actionDraft && active.suggestions && active.suggestions.length > 0 && <div className="suggestion-row">{active.suggestions.map((suggestion) => <button key={suggestion} className="suggestion-pill" onClick={() => onSuggestion(suggestion)}>{suggestion}</button>)}</div>}
       {!active.streaming && <div className="message-toolbar">
         <div className="message-toolbar-left">
           <button className={`message-action like-btn ${currentFeedback?.positive === true ? 'active' : ''}`} onClick={() => onFeedback(active, true)} title={currentFeedback?.positive === true ? 'Undo helpful' : 'Helpful'} aria-label="Helpful"><ThumbsUp size={14} /></button>
@@ -985,7 +982,6 @@ export function ChatPage() {
             latency_ms: item.latency_ms ?? prev?.latency_ms,
             interrupted: item.is_complete === false,
             actionDraft: prev?.actionDraft,
-            suggestions: prev?.suggestions,
             corpusGap: prev?.corpusGap,
             memoryEvent: prev?.memoryEvent,
             steps: prev?.steps,
@@ -1106,8 +1102,6 @@ export function ChatPage() {
       const citationData = event.data as CitationData
       patchMessage(assistantId, { citations: citationData })
       void prefetchEvidenceChunks(citationData?.evidence_chunks)
-    } else if (event.type === 'suggestions') {
-      patchMessage(assistantId, { suggestions: event.data?.suggestions || [] })
     } else if (event.type === 'action_card') {
       patchMessage(assistantId, { actionDraft: event.data })
     } else if (event.type === 'memory_event') {
@@ -1307,7 +1301,6 @@ export function ChatPage() {
       interrupted: false,
       variant_index: nextVariant,
       steps: [],
-      suggestions: undefined,
       citations: undefined,
       actionDraft: undefined,
       corpusGap: undefined,
@@ -1532,7 +1525,6 @@ export function ChatPage() {
                 }}
                 onRegenerate={regenerate}
                 onFeedback={feedback}
-                onSuggestion={(suggestion) => void sendMessage(suggestion)}
                 onInspectDag={setInspectingDag}
                 onSelectVariant={(variantId) => selectBranchVariant(node.user.id, variantId)}
                 feedbackState={feedbackState}
@@ -1554,7 +1546,6 @@ export function ChatPage() {
               }}
               onRegenerate={regenerate}
               onFeedback={feedback}
-              onSuggestion={(suggestion) => void sendMessage(suggestion)}
               onInspectDag={setInspectingDag}
               feedbackState={feedbackState}
               busy={isStreaming}

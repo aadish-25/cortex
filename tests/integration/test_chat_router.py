@@ -76,7 +76,7 @@ async def test_list_available_models(auth_headers):
 async def test_send_chat_message_streaming(auth_headers, test_user):
     """
     Verifies POST /api/v1/chat/message returns a valid SSE stream
-    emitting step, token, citations, suggestions, and done events.
+    emitting step, token, citations and done events (no separate suggestions event).
     """
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -98,7 +98,7 @@ async def test_send_chat_message_streaming(auth_headers, test_user):
 
         assert "step" in events_found
         assert "token" in events_found
-        assert "suggestions" in events_found
+        assert "suggestions" not in events_found
         assert "done" in events_found
 
 
