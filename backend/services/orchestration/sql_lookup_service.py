@@ -9,7 +9,6 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select, col
 
-from backend.core.config import settings
 from backend.models.enums import Role, TicketStatus
 from backend.models.leave import LeaveBalance
 from backend.models.ticket import Ticket
@@ -247,7 +246,7 @@ async def classify_sql_lookup_intent(query: str) -> Tuple[SQLLookupIntent, Dict[
             prompt=query,
             response_model=SQLLookupClassification,
             system_prompt=system_prompt,
-            model=settings.FAST_ROUTING_MODEL,
+            role="helper",
         )
         if classification and classification.intent in SQLLookupIntent and classification.intent != SQLLookupIntent.UNKNOWN:
             intent = classification.intent

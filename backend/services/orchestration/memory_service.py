@@ -384,7 +384,7 @@ class MemoryService:
             summary = await llm_service.generate_text(
                 prompt=summary_prompt,
                 system_prompt="You are Cortex's Conversational Memory Compactor. Preserve essential context accurately.",
-                model=settings.FAST_ROUTING_MODEL,
+                role="helper",
                 temperature=0.0,
             )
             clean_summary = summary.strip()
@@ -445,7 +445,7 @@ class MemoryService:
             raw_title = await llm_service.generate_text(
                 prompt=title_prompt,
                 system_prompt="You are a concise conversation title generator.",
-                model=settings.FAST_ROUTING_MODEL,
+                role="helper",
                 temperature=0.2,
             )
             clean_title = raw_title.strip().strip('"\'')[:40]

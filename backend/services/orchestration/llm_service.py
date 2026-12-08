@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import uuid
 from pydantic import BaseModel, ValidationError
 import litellm
 from litellm import ModelResponse
+from litellm.utils import type_to_response_format_param
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
@@ -17,6 +19,12 @@ from backend.core.model_catalog import cascade_models, is_free_tier_model
 from backend.core.logging_config import log_llm_interaction, setup_logging
 from backend.core.rate_limiter import rate_limiter
 from backend.services.orchestration.cost_tracker import cost_tracker
+from backend.services.orchestration.model_health import (
+    classify_failure,
+    headers_from_exception,
+    headers_from_response,
+    model_health,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,189 +152,266 @@ class KeyPool:
             return any(self.cooldown_until.get(k, 0.0) <= now for k in self.valid_keys)
 
 
+@dataclass
+class _Attempt:
+    """One planned call: a model on a specific key."""
+
+    provider: str
+    pool: KeyPool
+    model: str
+    key: str
+    can_fail_over: bool
+
+    @property
+    def key_mask(self) -> str:
+        k = self.key
+        return f"{k[:8]}...{k[-4:]}" if len(k) > 12 else k[:6] + "..."
+
+
+# Call roles. Each role has its own ordered model list, so small helper calls never spend the
+# rate-limit budget of the models that plan and write answers.
+ROLE_PLANNER = "planner"
+ROLE_HELPER = "helper"
+ROLE_SYNTHESIS = "synthesis"
+
+
+def strict_response_format(response_model: Type[BaseModel]) -> Dict[str, Any]:
+    """OpenAI-style strict json_schema for a Pydantic model, accepted by Groq's constrained decoding.
+
+    Strict mode needs every property listed in `required` and `additionalProperties: false`
+    (LiteLLM's converter does both). `default` is not part of the strict subset, so it is removed;
+    Pydantic still applies defaults when it validates the reply.
+    """
+    fmt = type_to_response_format_param(response_model)
+    if not isinstance(fmt, dict):
+        raise TypeError(f"Cannot build a JSON schema for {response_model!r}")
+
+    # `title` is noise to the model; `description` is dropped only when the caller's system prompt
+    # already explains the fields. Both cost rate-limit tokens on every call.
+    drop = {"default", "title"}
+    if getattr(response_model, "schema_described_in_prompt", False):
+        drop.add("description")
+
+    def _strip(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_strip(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        out: Dict[str, Any] = {}
+        for k, v in node.items():
+            if k in ("properties", "$defs"):
+                # keys here are field / definition names, never schema keywords
+                out[k] = {name: _strip(sub) for name, sub in v.items()}
+            elif k not in drop:
+                out[k] = _strip(v)
+        return out
+
+    fmt = dict(fmt)
+    js = dict(fmt.get("json_schema") or {})
+    js["schema"] = _strip(js.get("schema") or {})
+    js["strict"] = True
+    fmt["json_schema"] = js
+    return fmt
+
+
+def _supports_strict_schema(model: str) -> bool:
+    return model in settings.LLM_STRICT_SCHEMA_MODELS
+
+
+def _supports_reasoning_effort(model: str) -> bool:
+    return model.startswith("groq/openai/gpt-oss")
+
+
 class LLMService:
     """
-    High-availability, multi-provider LLM gateway powered by LiteLLM.
-    Strict Priority Cascade:
-        1. Groq (Fastest inference & low latency)
-        2. OpenRouter (Multi-model free tier backup)
-        3. Gemini (Google AI Studio fallback)
+    Multi-provider LLM gateway on LiteLLM (Groq -> OpenRouter -> Gemini).
 
-    Includes automatic in-memory key rotation and zero-downtime failovers.
+    Every call has a role (planner, helper or synthesis) with its own preferred models. Before each
+    attempt the gateway skips any model or key that is cooling down after a rate limit or outage
+    (see model_health), so a busy model costs no wasted round trip, and the next call goes back to
+    the preferred model as soon as its cooldown ends. A user-facing call only waits when every
+    model is cooling, and then only for the shortest cooldown, capped by LLM_MAX_COOLDOWN_WAIT_S.
     """
 
     def __init__(self) -> None:
-        # Suppress noisy telemetry
         os.environ["LITELLM_TELEMETRY"] = "False"
-
-        # Initialize Key Pools per provider
         self.groq_pool = KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY)
         self.openrouter_pool = KeyPool("OpenRouter", settings.OPENROUTER_API_KEYS, settings.OPENROUTER_API_KEY)
         self.gemini_pool = KeyPool("Gemini", settings.GEMINI_API_KEYS, settings.GEMINI_API_KEY)
+        self.health = model_health
 
     def is_configured(self) -> bool:
         """Returns True if at least one provider has active keys."""
         return self.groq_pool.has_keys() or self.openrouter_pool.has_keys() or self.gemini_pool.has_keys()
 
     def _get_provider_cascade(self) -> List[Tuple[str, KeyPool, List[str]]]:
-        """
-        Returns the ordered priority cascade:
-        1. Groq models (groq/qwen/qwen3.8-27b, groq/openai/gpt-oss-120b)
-        2. OpenRouter :free models (nemotron-3.5-lightning:free, particle-1:free, ling-3.2-flash:free)
-        3. Gemini models as last resort (gemini-3-flash-preview, gemini-flash-latest)
-        Each tuple contains (provider_name, key_pool, model_list).
-        """
+        """Provider priority order and the models each may serve. Evals override this to pin models."""
         return [
             ("groq", self.groq_pool, settings.GROQ_MODELS),
             ("openrouter", self.openrouter_pool, settings.OPENROUTER_FREE_MODELS),
             ("gemini", self.gemini_pool, settings.GEMINI_MODELS),
         ]
 
-    async def _acquire_provider_slot(self, provider_name: str, cascade: List[Tuple[str, "KeyPool", List[str]]]) -> bool:
-        """
-        Waits for a rate-limiter token. If a later provider in the cascade has keys and failover is
-        enabled, waits at most LLM_RATE_LIMIT_MAX_WAIT_S and returns False so the caller moves on
-        instead of stalling the chat turn behind a cooling-down provider.
-        """
-        names = [name for name, pool, _ in cascade if pool.has_keys()]
-        has_later = provider_name in names and names.index(provider_name) < len(names) - 1
-        if settings.LLM_FAILOVER_ON_RATE_LIMIT and has_later:
-            acquired = await rate_limiter.acquire(provider_name, timeout=settings.LLM_RATE_LIMIT_MAX_WAIT_S)
-            if not acquired:
-                logger.warning("[%s] Rate limited; failing over to the next provider instead of waiting.", provider_name)
-            return acquired
-        await rate_limiter.acquire(provider_name)
-        return True
+    @staticmethod
+    def _role_models(role: str) -> List[str]:
+        if not settings.LLM_ROLE_ROUTING:
+            return []
+        return list(
+            {
+                ROLE_PLANNER: settings.PLANNER_MODELS,
+                ROLE_HELPER: settings.HELPER_MODELS,
+                ROLE_SYNTHESIS: settings.SYNTHESIS_MODELS,
+            }.get(role, [])
+        )
 
-    async def generate_text(
-        self,
-        prompt: str,
-        system_prompt: Optional[str] = None,
-        model: Optional[str] = None,
-        temperature: float = 0.2,
-        user_id: Optional[uuid.UUID] = None,
-        session: Optional[AsyncSession] = None,
-    ) -> str:
-        """
-        Executes text generation cascading through Groq -> OpenRouter -> Gemini.
-        Rotates keys on rate limit (429) and fails over seamlessly.
-        Tracks token consumption and equivalent commercial cost.
-        """
-        if not self.is_configured():
-            logger.warning("No LLM API keys configured. LLM text generation unavailable.")
-            return ""
-
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        cascade = self._get_provider_cascade()
-        allowed_models = set(cascade_models())
-        if model and model not in allowed_models:
+    def _ordered_models(self, model: Optional[str], role: str) -> List[Tuple[str, KeyPool, str]]:
+        """Models to try, in order: an explicit model, the role's models, then the rest of the cascade."""
+        cascade = [(p, pool, m) for p, pool, models in self._get_provider_cascade() if pool.has_keys() for m in models]
+        by_model = {m: (p, pool, m) for p, pool, m in cascade}
+        if model and model not in by_model and model not in cascade_models():
             logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
 
-        for provider_name, pool, provider_models in cascade:
-            if not pool.has_keys():
-                continue
+        preferred: List[str] = []
+        if model and model in by_model:
+            preferred.append(model)
+        preferred += [m for m in self._role_models(role) if m in by_model]
 
-            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
-                models_to_try = [model] + [m for m in provider_models if m != model]
-            else:
-                models_to_try = list(provider_models)
+        ordered: List[Tuple[str, KeyPool, str]] = []
+        seen: set[str] = set()
+        for m in preferred:
+            if m not in seen:
+                ordered.append(by_model[m])
+                seen.add(m)
+        for p, pool, m in cascade:
+            if m not in seen:
+                ordered.append((p, pool, m))
+                seen.add(m)
+        return ordered
 
-            provider_succeeded = False
-            skip_provider = False
-            for target_model in models_to_try:
-                if skip_provider:
-                    break
-                max_attempts = await pool.pool_size()
+    async def _plan_attempts(self, model: Optional[str], role: str) -> AsyncIterator[_Attempt]:
+        """Yields (model, key) attempts in order, skipping cooling ones; waits only when none is ready."""
+        ordered = self._ordered_models(model, role)
+        tried: set[tuple[str, str]] = set()
+        waited = False
+        while ordered:
+            progressed = False
+            for idx, (provider, pool, m) in enumerate(ordered):
+                untried = [k for k in list(pool.valid_keys) if (m, k) not in tried]
+                for key in self.health.ready_keys(m, untried):
+                    tried.add((m, key))
+                    progressed = True
+                    yield _Attempt(
+                        provider=provider,
+                        pool=pool,
+                        model=m,
+                        key=key,
+                        can_fail_over=settings.LLM_FAILOVER_ON_RATE_LIMIT and idx < len(ordered) - 1,
+                    )
+                    if self.health.model_wait(m) > 0:
+                        break  # the call just opened this model's breaker; skip its other keys
+            if progressed:
+                continue  # rescan: a cooldown may have ended while those attempts ran
+            waits = [
+                self.health.soonest_wait(m, untried)
+                for _, pool, m in ordered
+                if (untried := [k for k in pool.valid_keys if (m, k) not in tried])
+            ]
+            if not waits or waited:
+                return
+            cap = settings.LLM_MAX_COOLDOWN_WAIT_S if settings.LLM_FAILOVER_ON_RATE_LIMIT else 120.0
+            wait = min(waits)
+            if wait > cap:
+                logger.error("[LLM] Every model is cooling down (soonest in %.0fs); not waiting.", wait)
+                return
+            logger.warning("[LLM] Every model is cooling down; waiting %.1fs for the first to recover.", wait)
+            await asyncio.sleep(wait)
+            waited = True
 
-                for _ in range(max_attempts):
-                    active_key = await pool.get_current_key()
-                    if not active_key:
-                        break
+    async def _acquire_slot(self, attempt: _Attempt) -> bool:
+        """Local per-model pacing. Waits briefly when another model can take the call instead."""
+        limiter_key = f"{attempt.provider}:{attempt.model}"
+        if attempt.can_fail_over:
+            acquired = await rate_limiter.acquire(limiter_key, timeout=settings.LLM_RATE_LIMIT_MAX_WAIT_S)
+            if not acquired:
+                logger.warning("[%s] Local pacing full; trying the next model instead of waiting.", attempt.model)
+            return acquired
+        await rate_limiter.acquire(limiter_key)
+        return True
 
-                    key_mask = f"{active_key[:8]}...{active_key[-4:]}" if len(active_key) > 12 else active_key[:6] + "..."
-                    start_t = time.perf_counter()
+    def _completion_kwargs(self, attempt: _Attempt, timeout: float) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"model": attempt.model, "api_key": attempt.key, "timeout": timeout}
+        if _supports_reasoning_effort(attempt.model) and settings.LLM_REASONING_EFFORT:
+            kwargs["reasoning_effort"] = settings.LLM_REASONING_EFFORT
+        return kwargs
 
-                    # Acquire rate-limiter token for this provider before dispatching request
-                    if not await self._acquire_provider_slot(provider_name, cascade):
-                        skip_provider = True
-                        break
+    async def _record_usage(
+        self,
+        attempt: _Attempt,
+        p_tok: int,
+        c_tok: int,
+        user_id: Optional[uuid.UUID],
+        session: Optional[AsyncSession],
+    ) -> Any:
+        free = is_free_tier_model(attempt.model)
+        cost_calc = cost_tracker.calculate_cost(attempt.model, p_tok, c_tok, is_free_tier=free)
+        try:
+            await cost_tracker.record_usage(
+                provider=attempt.provider,
+                model=attempt.model,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                user_id=user_id,
+                is_free_tier=free,
+                session=session,
+            )
+        except Exception as cost_err:
+            logger.warning("Failed to record token usage metrics: %s", cost_err)
+        return cost_calc
 
-                    try:
-                        raw_response = await litellm.acompletion(
-                            model=target_model,
-                            messages=messages,
-                            api_key=active_key,
-                            temperature=temperature,
-                            timeout=20.0,
-                        )
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        response = cast(ModelResponse, raw_response)
+    @staticmethod
+    def _usage(response: Any) -> Tuple[int, int, int]:
+        usage = getattr(response, "usage", None)
+        p_tok = getattr(usage, "prompt_tokens", 0) or 0
+        c_tok = getattr(usage, "completion_tokens", 0) or 0
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", 0) if details is not None else 0
+        if isinstance(details, dict):
+            cached = details.get("cached_tokens", 0)
+        try:
+            cached = int(cached or 0)
+        except (TypeError, ValueError):
+            cached = 0
+        return int(p_tok), int(c_tok), cached
 
-                        # Track token consumption and commercial value
-                        usage = getattr(response, "usage", None)
-                        p_tok = getattr(usage, "prompt_tokens", 0) or 0
-                        c_tok = getattr(usage, "completion_tokens", 0) or 0
-                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
+    async def _on_success(self, attempt: _Attempt, response: Any = None) -> None:
+        self.health.record_success(attempt.model, attempt.key, headers_from_response(response) if response is not None else None)
+        await attempt.pool.mark_success(attempt.key)
 
-                        try:
-                            await cost_tracker.record_usage(
-                                provider=provider_name,
-                                model=target_model,
-                                prompt_tokens=p_tok,
-                                completion_tokens=c_tok,
-                                user_id=user_id,
-                                is_free_tier=is_free_tier_model(target_model),
-                                session=session,
-                            )
-                        except Exception as cost_err:
-                            logger.warning("Failed to record token usage metrics: %s", cost_err)
-
-                        choice = response.choices[0]
-                        content = getattr(choice.message, "content", "") or ""
-
-                        # Log to dedicated test/general LLM interaction log file
-                        log_llm_interaction(
-                            provider=provider_name,
-                            model=target_model,
-                            user_prompt=prompt,
-                            response_content=content.strip(),
-                            system_prompt=system_prompt,
-                            api_key_masked=key_mask,
-                            prompt_tokens=p_tok,
-                            completion_tokens=c_tok,
-                            latency_ms=latency_ms,
-                            status="SUCCESS (HTTP 200)",
-                            caller="generate_text",
-                            estimated_cost=cost_calc.cost,
-                            transparency_badge=cost_calc.transparency_badge.value,
-                        )
-
-                        await pool.mark_success(active_key)
-                        return content.strip()
-                    except Exception as exc:
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        await self._handle_key_failure(
-                            provider_name=provider_name,
-                            pool=pool,
-                            active_key=active_key,
-                            key_mask=key_mask,
-                            target_model=target_model,
-                            prompt=prompt,
-                            system_prompt=system_prompt,
-                            latency_ms=latency_ms,
-                            exc=exc,
-                            caller="generate_text",
-                        )
-
-                logger.warning("[%s] Model %s failed across all keys. Trying next provider model.", provider_name, target_model)
-
-            logger.warning("[%s] All models exhausted for %s. Cascading to next provider.", provider_name, provider_name)
-
-        raise RuntimeError("All configured LLM providers (Groq, OpenRouter, Gemini) failed.")
+    async def _on_failure(
+        self,
+        attempt: _Attempt,
+        exc: Exception,
+        prompt: str,
+        system_prompt: Optional[str],
+        latency_ms: float,
+        caller: str,
+        error_prefix: str = "Error",
+    ) -> str:
+        kind = self.health.record_failure(attempt.model, attempt.key, exc)
+        await self._handle_key_failure(
+            provider_name=attempt.provider,
+            pool=attempt.pool,
+            active_key=attempt.key,
+            key_mask=attempt.key_mask,
+            target_model=attempt.model,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            latency_ms=latency_ms,
+            exc=exc,
+            caller=caller,
+            error_prefix=error_prefix,
+        )
+        return kind
 
     @staticmethod
     async def _handle_key_failure(
@@ -342,11 +427,8 @@ class LLMService:
         caller: str,
         error_prefix: str = "Error",
     ) -> None:
-        """Logs key failure, handles upstream 429 cooldowns, and rotates unhealthy keys."""
-        err_str = str(exc).lower()
-        is_schema_glitch = _is_json_schema_glitch(exc)
-        is_perm = any(code in err_str for code in ["401", "403", "unauthorized", "invalid_api_key"])
-        is_rate_limit = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
+        """Logs the failure, blacklists dead keys, and demotes failing keys within the provider pool."""
+        kind = classify_failure(exc)
         log_llm_interaction(
             provider=provider_name,
             model=target_model,
@@ -358,15 +440,15 @@ class LLMService:
             status=f"FAILED ({type(exc).__name__})",
             caller=caller,
         )
-        if is_schema_glitch:
-            logger.warning(
-                "[%s] %s structured JSON glitch on model %s (%s). Preserving healthy key order.",
-                provider_name,
-                caller,
-                target_model,
-                type(exc).__name__,
-            )
+        if kind == "schema" or _is_json_schema_glitch(exc):
+            logger.warning("[%s] %s JSON reply rejected on %s; key order kept.", provider_name, caller, target_model)
             return
+        if kind in ("timeout", "server", "model_gone"):
+            # The model or provider failed, not the key: model_health handles the cooldown.
+            logger.warning("[%s] %s %s on %s.", provider_name, caller, kind, target_model)
+            return
+        is_perm = kind == "auth"
+        is_rate_limit = kind == "rate_limit"
         logger.warning(
             "[%s] %s key failed (%s) on model %s. Demoting key to back of pool.",
             provider_name,
@@ -374,15 +456,89 @@ class LLMService:
             "Permanent Auth Error" if is_perm else ("Rate Limit" if is_rate_limit else "Provider Error"),
             target_model,
         )
-        await pool.rotate_key(
-            failed_key=active_key,
-            is_permanent=is_perm,
-            cooldown_seconds=60.0 if is_rate_limit else 120.0,
-        )
-        # Only pause the whole provider if no other key/org in the pool is currently ready.
+        await pool.rotate_key(failed_key=active_key, is_permanent=is_perm, cooldown_seconds=60.0 if is_rate_limit else 120.0)
         if is_rate_limit and not await pool.has_ready_key():
-            headers = getattr(exc, "headers", None)
-            await rate_limiter.handle_upstream_rate_limit(provider_name, headers=headers)
+            await rate_limiter.handle_upstream_rate_limit(f"{provider_name}:{target_model}", headers=headers_from_exception(exc))
+
+    @staticmethod
+    def _build_messages(prompt: str, system_prompt: Optional[str]) -> List[Dict[str, str]]:
+        messages: List[Dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        return messages
+
+    def _log_success(
+        self,
+        attempt: _Attempt,
+        prompt: str,
+        system_prompt: Optional[str],
+        content: Any,
+        p_tok: int,
+        c_tok: int,
+        cached: int,
+        latency_ms: float,
+        status: str,
+        caller: str,
+        cost_calc: Any,
+    ) -> None:
+        if cached:
+            status = f"{status} cached={cached}/{p_tok}"
+        log_llm_interaction(
+            provider=attempt.provider,
+            model=attempt.model,
+            user_prompt=prompt,
+            response_content=content,
+            system_prompt=system_prompt,
+            api_key_masked=attempt.key_mask,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=latency_ms,
+            status=status,
+            caller=caller,
+            estimated_cost=cost_calc.cost,
+            transparency_badge=cost_calc.transparency_badge.value,
+        )
+
+    # ---- public API ------------------------------------------------------------------------------
+    async def generate_text(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        user_id: Optional[uuid.UUID] = None,
+        session: Optional[AsyncSession] = None,
+        role: str = ROLE_HELPER,
+    ) -> str:
+        """Plain text completion with per-model failover. Raises RuntimeError if every model fails."""
+        if not self.is_configured():
+            logger.warning("No LLM API keys configured. LLM text generation unavailable.")
+            return ""
+        messages = self._build_messages(prompt, system_prompt)
+        async for attempt in self._plan_attempts(model, role):
+            if not await self._acquire_slot(attempt):
+                continue
+            start_t = time.perf_counter()
+            try:
+                response = cast(
+                    ModelResponse,
+                    await litellm.acompletion(
+                        messages=messages,
+                        temperature=temperature,
+                        **self._completion_kwargs(attempt, settings.LLM_TEXT_TIMEOUT_S),
+                    ),
+                )
+                latency_ms = (time.perf_counter() - start_t) * 1000
+                p_tok, c_tok, cached = self._usage(response)
+                cost_calc = await self._record_usage(attempt, p_tok, c_tok, user_id, session)
+                content = (getattr(response.choices[0].message, "content", "") or "").strip()
+                self._log_success(attempt, prompt, system_prompt, content, p_tok, c_tok, cached, latency_ms, "SUCCESS (HTTP 200)", "generate_text", cost_calc)
+                await self._on_success(attempt, response)
+                return content
+            except Exception as exc:
+                await self._on_failure(attempt, exc, prompt, system_prompt, (time.perf_counter() - start_t) * 1000, "generate_text")
+        raise RuntimeError("All configured LLM providers (Groq, OpenRouter, Gemini) failed.")
 
     async def generate_stream(
         self,
@@ -393,192 +549,107 @@ class LLMService:
         temperature: float = 0.2,
         user_id: Optional[uuid.UUID] = None,
         session: Optional[AsyncSession] = None,
+        role: str = ROLE_SYNTHESIS,
     ) -> AsyncIterator[str]:
         """
-        Executes streaming text generation cascading through Groq -> OpenRouter -> Gemini.
-        Yields token deltas as they arrive from the upstream LLM.
-        Tracks token consumption and records commercial cost upon stream completion.
+        Streams token deltas. Until the first token arrives a failed or slow model is swapped for the
+        next one (first-token timeout LLM_STREAM_FIRST_TOKEN_TIMEOUT_S); after that the stream is
+        committed to its model, because tokens already shown cannot be taken back.
         """
         if not self.is_configured():
             logger.warning("No LLM API keys configured. LLM streaming unavailable.")
             return
+        formatted_messages = list(messages) if messages is not None else self._build_messages(prompt, system_prompt)
 
-        formatted_messages = list(messages) if messages is not None else []
-        if not formatted_messages:
-            if system_prompt:
-                formatted_messages.append({"role": "system", "content": system_prompt})
-            formatted_messages.append({"role": "user", "content": prompt})
-
-        cascade = self._get_provider_cascade()
-        allowed_models = set(cascade_models())
-        if model and model not in allowed_models:
-            logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
-
-        for provider_name, pool, provider_models in cascade:
-            if not pool.has_keys():
+        async for attempt in self._plan_attempts(model, role):
+            if not await self._acquire_slot(attempt):
                 continue
-
-            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
-                models_to_try = [model] + [m for m in provider_models if m != model]
-            else:
-                models_to_try = list(provider_models)
-
-            skip_provider = False
-            for target_model in models_to_try:
-                if skip_provider:
-                    break
-                max_attempts = await pool.pool_size()
-
-                for _ in range(max_attempts):
-                    active_key = await pool.get_current_key()
-                    if not active_key:
-                        break
-
-                    key_mask = f"{active_key[:8]}...{active_key[-4:]}" if len(active_key) > 12 else active_key[:6] + "..."
-                    start_t = time.perf_counter()
-
-                    if not await self._acquire_provider_slot(provider_name, cascade):
-                        skip_provider = True
-                        break
-
+            start_t = time.perf_counter()
+            started = False
+            collected: List[str] = []
+            try:
+                stream_resp = await litellm.acompletion(
+                    messages=formatted_messages,
+                    temperature=temperature,
+                    stream=True,
+                    **self._completion_kwargs(attempt, settings.LLM_STREAM_TIMEOUT_S),
+                )
+                iterator = stream_resp.__aiter__()
+                while True:
                     try:
-                        stream_resp = await litellm.acompletion(
-                            model=target_model,
-                            messages=formatted_messages,
-                            api_key=active_key,
-                            temperature=temperature,
-                            stream=True,
-                            timeout=30.0,
-                        )
+                        if started:
+                            chunk = await iterator.__anext__()
+                        else:
+                            chunk = await asyncio.wait_for(iterator.__anext__(), timeout=settings.LLM_STREAM_FIRST_TOKEN_TIMEOUT_S)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError as first_token_timeout:
+                        raise litellm.Timeout(
+                            message=f"No first token within {settings.LLM_STREAM_FIRST_TOKEN_TIMEOUT_S}s",
+                            model=attempt.model,
+                            llm_provider=attempt.provider,
+                        ) from first_token_timeout
+                    choices = getattr(chunk, "choices", None)
+                    if not choices:
+                        continue
+                    content = getattr(getattr(choices[0], "delta", None), "content", "") or ""
+                    if content:
+                        started = True
+                        collected.append(content)
+                        yield content
 
-                        collected_tokens: List[str] = []
-                        async for chunk in stream_resp:
-                            choices = getattr(chunk, "choices", None)
-                            if choices:
-                                delta = getattr(choices[0], "delta", None)
-                                content = getattr(delta, "content", "") or ""
-                                if content:
-                                    collected_tokens.append(content)
-                                    yield content
+                latency_ms = (time.perf_counter() - start_t) * 1000
+                full_content = "".join(collected)
+                from backend.services.orchestration.memory_service import estimate_token_count
 
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        full_content = "".join(collected_tokens)
-                        from backend.services.orchestration.memory_service import estimate_token_count
-                        p_tok = sum(estimate_token_count(m.get("content", "")) for m in formatted_messages)
-                        c_tok = estimate_token_count(full_content)
-                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
-
-                        try:
-                            await cost_tracker.record_usage(
-                                provider=provider_name,
-                                model=target_model,
-                                prompt_tokens=p_tok,
-                                completion_tokens=c_tok,
-                                user_id=user_id,
-                                is_free_tier=is_free_tier_model(target_model),
-                                session=session,
-                            )
-                        except Exception as cost_err:
-                            logger.warning("Failed to record streaming token usage metrics: %s", cost_err)
-
-                        log_llm_interaction(
-                            provider=provider_name,
-                            model=target_model,
-                            user_prompt=prompt,
-                            response_content=full_content.strip(),
-                            system_prompt=system_prompt,
-                            api_key_masked=key_mask,
-                            prompt_tokens=p_tok,
-                            completion_tokens=c_tok,
-                            latency_ms=latency_ms,
-                            status="SUCCESS (STREAMED 200)",
-                            caller="generate_stream",
-                            estimated_cost=cost_calc.cost,
-                            transparency_badge=cost_calc.transparency_badge.value,
-                        )
-                        await pool.mark_success(active_key)
-                        return
-
-                    except Exception as exc:
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        await self._handle_key_failure(
-                            provider_name=provider_name,
-                            pool=pool,
-                            active_key=active_key,
-                            key_mask=key_mask,
-                            target_model=target_model,
-                            prompt=prompt,
-                            system_prompt=system_prompt,
-                            latency_ms=latency_ms,
-                            exc=exc,
-                            caller="generate_stream",
-                            error_prefix="Stream Error",
-                        )
-
-                logger.warning("[%s] Model %s stream failed across all keys. Trying next candidate model.", provider_name, target_model)
-
-            logger.warning("[%s] All stream models exhausted for %s. Cascading to next provider.", provider_name, provider_name)
-
+                p_tok = sum(estimate_token_count(m.get("content", "")) for m in formatted_messages)
+                c_tok = estimate_token_count(full_content)
+                cost_calc = await self._record_usage(attempt, p_tok, c_tok, user_id, session)
+                self._log_success(attempt, prompt, system_prompt, full_content.strip(), p_tok, c_tok, 0, latency_ms, "SUCCESS (STREAMED 200)", "generate_stream", cost_calc)
+                await self._on_success(attempt, stream_resp)
+                return
+            except Exception as exc:
+                await self._on_failure(
+                    attempt, exc, prompt, system_prompt, (time.perf_counter() - start_t) * 1000, "generate_stream", error_prefix="Stream Error"
+                )
+                if started:
+                    raise
         raise RuntimeError("All configured LLM providers failed to stream response.")
 
     async def _invoke_and_parse_structured(
         self,
-        target_model: str,
+        attempt: _Attempt,
         messages: List[Dict[str, str]],
-        active_key: str,
         response_model: Type[T],
         response_format: Any,
         temperature: float,
-        provider_name: str,
         user_id: Optional[uuid.UUID],
         session: Optional[AsyncSession],
-    ) -> Tuple[T, int, int, Any]:
-        """Invokes structured completion, records token cost, and validates against response_model."""
-        raw_response = await litellm.acompletion(
-            model=target_model,
-            messages=messages,
-            api_key=active_key,
-            response_format=response_format,
-            temperature=temperature,
-            timeout=20.0,
+    ) -> Tuple[T, int, int, int, Any, Any]:
+        """One structured completion, validated against response_model."""
+        response = cast(
+            ModelResponse,
+            await litellm.acompletion(
+                messages=messages,
+                response_format=response_format,
+                temperature=temperature,
+                **self._completion_kwargs(attempt, settings.LLM_STRUCTURED_TIMEOUT_S),
+            ),
         )
-        response = cast(ModelResponse, raw_response)
+        p_tok, c_tok, cached = self._usage(response)
+        cost_calc = await self._record_usage(attempt, p_tok, c_tok, user_id, session)
 
-        usage = getattr(response, "usage", None)
-        p_tok = getattr(usage, "prompt_tokens", 0) or 0
-        c_tok = getattr(usage, "completion_tokens", 0) or 0
-        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
-
+        raw_content = (getattr(response.choices[0].message, "content", "") or "{}").strip()
+        if "```" in raw_content:
+            raw_content = re.sub(r"^```(?:json)?\s*\n?|\n?```$", "", raw_content).strip()
         try:
-            await cost_tracker.record_usage(
-                provider=provider_name,
-                model=target_model,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                user_id=user_id,
-                is_free_tier=is_free_tier_model(target_model),
-                session=session,
-            )
-        except Exception as cost_err:
-            logger.warning("Failed to record structured token usage metrics: %s", cost_err)
-
-        choice = response.choices[0]
-        raw_content = getattr(choice.message, "content", "") or "{}"
-        raw_content_clean = raw_content.strip()
-
-        if "```" in raw_content_clean:
-            raw_content_clean = re.sub(r"^```(?:json)?\s*\n?|\n?```$", "", raw_content_clean).strip()
-
-        try:
-            parsed = response_model.model_validate_json(raw_content_clean)
+            parsed = response_model.model_validate_json(raw_content)
         except Exception:
-            json_match = re.search(r"(\{.*\})", raw_content_clean, re.DOTALL)
-            if json_match:
-                parsed = response_model.model_validate_json(json_match.group(1))
-            else:
+            json_match = re.search(r"(\{.*\})", raw_content, re.DOTALL)
+            if not json_match:
                 raise
-
-        return parsed, p_tok, c_tok, cost_calc
+            parsed = response_model.model_validate_json(json_match.group(1))
+        return parsed, p_tok, c_tok, cached, cost_calc, response
 
     @staticmethod
     def _build_json_object_fallback_messages(
@@ -587,15 +658,10 @@ class LLMService:
     ) -> List[Dict[str, str]]:
         """Appends compact JSON Schema instructions when falling back to json_object mode."""
         schema_json = json.dumps(response_model.model_json_schema(), separators=(",", ":"))
-        schema_instruction = (
-            f"\nRespond ONLY with a valid JSON object matching this exact JSON Schema: {schema_json}"
-        )
+        schema_instruction = f"\nRespond ONLY with a valid JSON object matching this exact JSON Schema: {schema_json}"
         fallback_messages = list(messages)
         if fallback_messages and fallback_messages[0].get("role") == "system":
-            fallback_messages[0] = {
-                "role": "system",
-                "content": fallback_messages[0]["content"] + schema_instruction,
-            }
+            fallback_messages[0] = {"role": "system", "content": fallback_messages[0]["content"] + schema_instruction}
         else:
             fallback_messages.insert(0, {"role": "system", "content": schema_instruction.strip()})
         return fallback_messages
@@ -609,142 +675,66 @@ class LLMService:
         temperature: float = 0.0,
         user_id: Optional[uuid.UUID] = None,
         session: Optional[AsyncSession] = None,
+        role: str = ROLE_PLANNER,
     ) -> Optional[T]:
         """
-        Executes schema-constrained structured output cascading through Groq -> OpenRouter -> Gemini.
-        Guarantees that the returned object is a strictly validated instance of response_model.
-        Tracks token consumption and equivalent commercial cost.
+        Structured output validated against response_model.
+
+        On Groq models that support it (LLM_STRICT_SCHEMA_MODELS) the request uses strict json_schema,
+        so the decoder can only emit JSON that fits the schema. Other models get the schema without
+        strict mode; if a reply still fails validation, the same key is retried once in json_object
+        mode before moving to the next model. Returns None if every model fails.
         """
         if not self.is_configured():
             logger.warning("No LLM API keys configured. Structured generation unavailable.")
             return None
+        messages = self._build_messages(prompt, system_prompt)
+        caller = f"generate_structured<{response_model.__name__}>"
 
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        cascade = self._get_provider_cascade()
-        allowed_models = set(cascade_models())
-        if model and model not in allowed_models:
-            logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
-
-        for provider_name, pool, provider_models in cascade:
-            if not pool.has_keys():
+        async for attempt in self._plan_attempts(model, role):
+            if not await self._acquire_slot(attempt):
                 continue
-
-            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
-                models_to_try = [model] + [m for m in provider_models if m != model]
-            else:
-                models_to_try = list(provider_models)
-
-            skip_provider = False
-            for target_model in models_to_try:
-                if skip_provider:
-                    break
-                max_attempts = await pool.pool_size()
-
-                for _ in range(max_attempts):
-                    active_key = await pool.get_current_key()
-                    if not active_key:
-                        break
-
-                    key_mask = f"{active_key[:8]}...{active_key[-4:]}" if len(active_key) > 12 else active_key[:6] + "..."
-                    start_t = time.perf_counter()
-
-                    # Acquire rate-limiter token for this provider before dispatching structured request
-                    if not await self._acquire_provider_slot(provider_name, cascade):
-                        skip_provider = True
-                        break
-
+            start_t = time.perf_counter()
+            strict = _supports_strict_schema(attempt.model)
+            response_format: Any = strict_response_format(response_model) if strict else response_model
+            try:
+                parsed, p_tok, c_tok, cached, cost_calc, response = await self._invoke_and_parse_structured(
+                    attempt, messages, response_model, response_format, temperature, user_id, session
+                )
+                self._log_success(
+                    attempt, prompt, system_prompt, parsed, p_tok, c_tok, cached,
+                    (time.perf_counter() - start_t) * 1000,
+                    "SUCCESS (HTTP 200 strict)" if strict else "SUCCESS (HTTP 200)", caller, cost_calc,
+                )
+                await self._on_success(attempt, response)
+                return parsed
+            except Exception as exc:
+                if _is_json_schema_glitch(exc):
+                    logger.warning("[%s] %s schema reply rejected (strict=%s); retrying in json_object mode.", attempt.model, caller, strict)
                     try:
-                        parsed, p_tok, c_tok, cost_calc = await self._invoke_and_parse_structured(
-                            target_model=target_model,
-                            messages=messages,
-                            active_key=active_key,
-                            response_model=response_model,
-                            response_format=response_model,
-                            temperature=temperature,
-                            provider_name=provider_name,
-                            user_id=user_id,
-                            session=session,
+                        parsed, p_tok, c_tok, cached, cost_calc, response = await self._invoke_and_parse_structured(
+                            attempt,
+                            self._build_json_object_fallback_messages(messages, response_model),
+                            response_model,
+                            {"type": "json_object"},
+                            temperature,
+                            user_id,
+                            session,
                         )
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        log_llm_interaction(
-                            provider=provider_name,
-                            model=target_model,
-                            user_prompt=prompt,
-                            response_content=parsed,
-                            system_prompt=system_prompt,
-                            api_key_masked=key_mask,
-                            prompt_tokens=p_tok,
-                            completion_tokens=c_tok,
-                            latency_ms=latency_ms,
-                            status="SUCCESS (HTTP 200)",
-                            caller=f"generate_structured<{response_model.__name__}>",
-                            estimated_cost=cost_calc.cost,
-                            transparency_badge=cost_calc.transparency_badge.value,
+                        self._log_success(
+                            attempt, prompt, system_prompt, parsed, p_tok, c_tok, cached,
+                            (time.perf_counter() - start_t) * 1000, "SUCCESS (HTTP 200 json_object fallback)", caller, cost_calc,
                         )
-                        await pool.mark_success(active_key)
+                        await self._on_success(attempt, response)
                         return parsed
-                    except Exception as exc:
-                        # Retry once on the same healthy key in json_object mode if strict schema decoding glitched.
-                        if _is_json_schema_glitch(exc):
-                            try:
-                                fallback_messages = self._build_json_object_fallback_messages(messages, response_model)
-                                parsed, p_tok, c_tok, cost_calc = await self._invoke_and_parse_structured(
-                                    target_model=target_model,
-                                    messages=fallback_messages,
-                                    active_key=active_key,
-                                    response_model=response_model,
-                                    response_format={"type": "json_object"},
-                                    temperature=temperature,
-                                    provider_name=provider_name,
-                                    user_id=user_id,
-                                    session=session,
-                                )
-                                latency_ms = (time.perf_counter() - start_t) * 1000
-                                log_llm_interaction(
-                                    provider=provider_name,
-                                    model=target_model,
-                                    user_prompt=prompt,
-                                    response_content=parsed,
-                                    system_prompt=system_prompt,
-                                    api_key_masked=key_mask,
-                                    prompt_tokens=p_tok,
-                                    completion_tokens=c_tok,
-                                    latency_ms=latency_ms,
-                                    status="SUCCESS (HTTP 200 json_object fallback)",
-                                    caller=f"generate_structured<{response_model.__name__}>",
-                                    estimated_cost=cost_calc.cost,
-                                    transparency_badge=cost_calc.transparency_badge.value,
-                                )
-                                await pool.mark_success(active_key)
-                                return parsed
-                            except Exception as fallback_exc:
-                                exc = fallback_exc
-
-                        latency_ms = (time.perf_counter() - start_t) * 1000
-                        await self._handle_key_failure(
-                            provider_name=provider_name,
-                            pool=pool,
-                            active_key=active_key,
-                            key_mask=key_mask,
-                            target_model=target_model,
-                            prompt=prompt,
-                            system_prompt=system_prompt,
-                            latency_ms=latency_ms,
-                            exc=exc,
-                            caller=f"generate_structured<{response_model.__name__}>",
-                        )
-                        if _is_json_schema_glitch(exc):
-                            break
-
-                logger.warning("[%s] Structured model %s exhausted across all keys. Trying next candidate model.", provider_name, target_model)
-
-            logger.warning("[%s] All structured attempts exhausted for %s. Cascading to next provider.", provider_name, provider_name)
-
+                    except Exception as fallback_exc:
+                        exc = fallback_exc
+                await self._on_failure(attempt, exc, prompt, system_prompt, (time.perf_counter() - start_t) * 1000, caller)
         return None
+
+    def health_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """Current cooldowns per model and key (key ids are hashed), for the admin panel and debugging."""
+        return self.health.snapshot()
 
 
 llm_service = LLMService()

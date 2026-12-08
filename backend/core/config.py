@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     GROQ_MODELS: list[str] = [
         "groq/qwen/qwen3.8-27b",
         "groq/openai/gpt-oss-120b",
+        "groq/openai/gpt-oss-20b",
     ]
     OPENROUTER_FREE_MODELS: list[str] = [
         "openrouter/nvidia/nemotron-3.5-lightning:free",
@@ -90,6 +91,29 @@ class Settings(BaseSettings):
     # every call on the same model.
     LLM_FAILOVER_ON_RATE_LIMIT: bool = True
     LLM_RATE_LIMIT_MAX_WAIT_S: float = 1.5
+
+    # Model per call role. Groq rate limits are per model, so each role gets its own budget:
+    # helpers (titles, summaries, CRAG rewrites, memory, feasibility) never slow the planner or
+    # the answer. Each list is tried in order before the rest of the cascade.
+    # Evals set LLM_ROLE_ROUTING=false to keep the plain cascade order.
+    LLM_ROLE_ROUTING: bool = True
+    PLANNER_MODELS: list[str] = ["groq/openai/gpt-oss-120b", "groq/qwen/qwen3.8-27b"]
+    HELPER_MODELS: list[str] = ["groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"]
+    SYNTHESIS_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
+    # Groq models whose strict json_schema mode is enforced while decoding, so replies always fit
+    # the schema. qwen3.8-27b accepts strict=true but still returned "Failed to generate JSON" in a
+    # live check on 2026-12-08, so it is not listed and planner/helper calls prefer gpt-oss.
+    LLM_STRICT_SCHEMA_MODELS: list[str] = [
+        "groq/openai/gpt-oss-120b",
+        "groq/openai/gpt-oss-20b",
+    ]
+    LLM_REASONING_EFFORT: str = "low"  # gpt-oss only; keeps routing calls fast
+    LLM_STRUCTURED_TIMEOUT_S: float = 12.0
+    LLM_TEXT_TIMEOUT_S: float = 15.0
+    LLM_STREAM_TIMEOUT_S: float = 30.0
+    LLM_STREAM_FIRST_TOKEN_TIMEOUT_S: float = 8.0
+    # When every model is cooling down, wait at most this long for the first one to recover.
+    LLM_MAX_COOLDOWN_WAIT_S: float = 6.0
 
     # Account and abuse limits
     DEFAULT_ORGANIZATION_PASSWORD: str = "REDACTED_DEFAULT_PASSWORD"  # override in .env; users must change it on first login

@@ -17,7 +17,6 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from backend.core.config import settings
 from backend.services.orchestration.llm_service import llm_service
 
 logger = logging.getLogger(__name__)
@@ -47,7 +46,7 @@ async def asks_to_skip_review(user_message: str) -> Optional[bool]:
             prompt=f"<message>\n{user_message}\n</message>",
             response_model=ApprovalBypassVerdict,
             system_prompt=_SYSTEM_PROMPT,
-            model=settings.FAST_ROUTING_MODEL,
+            role="planner",
             temperature=0.0,
         )
     except Exception as exc:

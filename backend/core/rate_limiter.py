@@ -156,6 +156,10 @@ class RateLimiter:
 
     def _get_config(self, provider: str) -> ProviderRateConfig:
         key = provider.lower()
+        # Per-model buckets ("groq:openai/gpt-oss-20b") use their provider's limits; each model
+        # gets its own bucket because providers like Groq count limits per model.
+        if key not in RATE_LIMIT_CONFIGS and ":" in key:
+            key = key.split(":", 1)[0]
         if key in RATE_LIMIT_CONFIGS:
             cfg = RATE_LIMIT_CONFIGS[key]
             return ProviderRateConfig(

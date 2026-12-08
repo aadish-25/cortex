@@ -5,7 +5,6 @@ import uuid
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.config import settings
 from backend.models.memory import (
     MemoryCategory,
     MemorySourceType,
@@ -77,7 +76,7 @@ async def execute_explicit_command(
                 prompt=prompt,
                 response_model=ExplicitMemoryCommandPlan,
                 system_prompt=EXPLICIT_COMMAND_SYSTEM_PROMPT_V1,
-                model=settings.FAST_ROUTING_MODEL,
+                role="planner",
                 temperature=0.0,
                 user_id=user.id,
                 session=session,

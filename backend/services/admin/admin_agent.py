@@ -21,7 +21,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from backend.core.config import settings
 from backend.models.chat import ToolAction
 from backend.models.document import Document
 from backend.models.enums import AuditCategory, Role
@@ -356,7 +355,7 @@ class AdminAgent:
                         "'inspect_system_health', 'inspect_audit_logs', 'get_document_status', 'trigger_reindex', or 'unknown'. "
                         "Extract optional audit category or document UUID/filename identifier if mentioned."
                     ),
-                    model=settings.FAST_ROUTING_MODEL,
+                    role="helper",
                 )
                 if selection and selection.tool_name in {"inspect_system_health", "inspect_audit_logs", "get_document_status", "trigger_reindex"}:
                     tool_name = selection.tool_name
