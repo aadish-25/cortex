@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 # Fallback in-memory buffer if Redis is unreachable: {stream_key: [{"id": ..., "event": ..., "data": ...}]}
 _IN_MEMORY_STREAM_FALLBACK: Dict[str, List[Dict[str, str]]] = {}
 _fallback_id_counter = 0
+_IN_MEMORY_STREAM_OWNERS: Dict[str, str] = {}
 
 
 class RedisManager:
@@ -76,6 +77,28 @@ class RedisManager:
                 finally:
                     self._client = None
                     self._is_connected = False
+
+    async def set_stream_owner(self, stream_key: str, user_id: str, ttl_seconds: int = 900) -> None:
+        """Records which user started a stream so only that user can replay it."""
+        client = await self.get_client()
+        if client is not None:
+            try:
+                await client.set(f"{stream_key}:owner", user_id, ex=ttl_seconds)
+                return
+            except Exception as e:
+                logger.warning("Failed to record stream owner for %s (%s); using memory.", stream_key, e)
+        _IN_MEMORY_STREAM_OWNERS[stream_key] = user_id
+
+    async def get_stream_owner(self, stream_key: str) -> Optional[str]:
+        client = await self.get_client()
+        if client is not None:
+            try:
+                owner = await client.get(f"{stream_key}:owner")
+                if owner is not None:
+                    return owner.decode() if isinstance(owner, bytes) else str(owner)
+            except Exception as e:
+                logger.warning("Failed to read stream owner for %s (%s)", stream_key, e)
+        return _IN_MEMORY_STREAM_OWNERS.get(stream_key)
 
     async def append_stream_event(
         self,

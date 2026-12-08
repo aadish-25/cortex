@@ -6,7 +6,7 @@ from sqlmodel import select
 
 from backend.models.enums import AuditCategory
 from backend.models.user import User
-from backend.core.security import create_access_token, verify_password
+from backend.core.security import burn_password_check, create_access_token, verify_password
 from backend.services.auth.audit_service import log_audit_event
 
 
@@ -26,7 +26,10 @@ async def authenticate_user(
     result = await session.execute(statement)
     user = result.scalars().first()
 
-    # 2. Check credentials (constant time verification via bcrypt)
+    # 2. Check credentials. Unknown users still pay for one bcrypt check so response
+    # time does not reveal which usernames exist.
+    if user is None:
+        burn_password_check(password)
     if not user or not verify_password(password, user.hashed_password):
         await log_audit_event(
             session=session,

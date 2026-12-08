@@ -14,6 +14,7 @@ from sqlmodel import col, delete, select, update
 
 from backend.core.config import settings
 from backend.core.model_catalog import is_selectable_model, selectable_models
+from backend.core.request_limiter import enforce_chat_limit
 from backend.core.security import get_current_user
 from backend.db.database import get_db
 from backend.db.qdrant import get_qdrant_client
@@ -47,7 +48,7 @@ def _validate_selected_model(value: Optional[str]) -> Optional[str]:
 
 
 class ChatMessageRequest(BaseModel):
-    message: str = Field(..., min_length=1, description="Raw user query text")
+    message: str = Field(..., min_length=1, max_length=settings.MAX_CHAT_MESSAGE_CHARS, description="Raw user query text")
     conversation_id: Optional[uuid.UUID] = Field(default=None, description="Existing conversation session ID")
     selected_model: Optional[str] = Field(default=None, description="Dynamic model selection override (Decision D30)")
     message_id: Optional[uuid.UUID] = Field(
@@ -152,6 +153,8 @@ async def send_chat_message(
       - 'done': Final message ID and conversation ID
     Supports reconnection replay from Redis Stream buffer via 'Last-Event-ID'.
     """
+    if not last_event_id:
+        await enforce_chat_limit(str(current_user.id))
     client = get_qdrant_client()
     if payload.conversation_id:
         owner_result = await db_session.execute(
@@ -378,6 +381,8 @@ async def regenerate_assistant_message(
     current_user: User = Depends(get_current_user),
 ):
     """Generate another assistant variant linked to the original user turn."""
+    if not last_event_id:
+        await enforce_chat_limit(str(current_user.id))
     target_result = await db_session.execute(
         select(Message).where(Message.id == assistant_message_id, Message.sender == "assistant")
     )

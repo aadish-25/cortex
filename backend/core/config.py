@@ -91,6 +91,15 @@ class Settings(BaseSettings):
     LLM_FAILOVER_ON_RATE_LIMIT: bool = True
     LLM_RATE_LIMIT_MAX_WAIT_S: float = 1.5
 
+    # Account and abuse limits
+    DEFAULT_ORGANIZATION_PASSWORD: str = "REDACTED_DEFAULT_PASSWORD"  # override in .env; users must change it on first login
+    LOGIN_RATE_LIMIT_ATTEMPTS: int = 10       # per client IP + identifier
+    LOGIN_RATE_LIMIT_WINDOW_S: int = 300
+    CHAT_RATE_LIMIT_MESSAGES: int = 30        # per user
+    CHAT_RATE_LIMIT_WINDOW_S: int = 60
+    MAX_CHAT_MESSAGE_CHARS: int = 8000
+    ENFORCE_REQUEST_LIMITS_IN_TESTS: bool = False
+
     # Internal pipeline constants
     QDRANT_COLLECTION: str = "cortex_documents"
     QDRANT_USER_MEMORIES_COLLECTION: str = "cortex_user_memories"
