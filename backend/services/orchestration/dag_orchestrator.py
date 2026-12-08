@@ -29,6 +29,24 @@ from backend.services.retrieval.updating_policy_probe import probe_updating_poli
 
 logger = logging.getLogger(__name__)
 
+# Fallback parsers for when a task arrives without the planner's typed fields (offline planner,
+# reflection omissions, unit tests). They only accept unambiguous forms: "#12" or "issue 12",
+# never the first bare number (which picked 25 out of "aadish-25/cortex-testing issue #6").
+_HASH_NUMBER_RE = re.compile(r"(?<![\w/])#(\d+)\b")
+_ISSUE_WORD_NUMBER_RE = re.compile(r"\b(?:issue|pr|pull\s+request)\s+#?(\d+)\b", re.IGNORECASE)
+_JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")  # case-sensitive: "covid-19" is not a key
+_JIRA_KEY_RE_ANYCASE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", re.IGNORECASE)
+_REPO_PATH_RE = re.compile(
+    r"((?:[\w\-.]+/)*[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
+    re.IGNORECASE,
+)
+_FILENAME_TOKEN_RE = re.compile(r"([\w\-.]+\.(?:docx|pdf|md|txt|gdoc|png|jpg|jpeg|webp|csv))", re.IGNORECASE)
+
+
+def _number_from_text(text: str) -> Optional[int]:
+    match = _HASH_NUMBER_RE.search(text or "") or _ISSUE_WORD_NUMBER_RE.search(text or "")
+    return int(match.group(1)) if match else None
+
 
 @dataclass
 class OrchestratorResponse:
@@ -238,11 +256,11 @@ async def execute_task(
 
     # 3. Direct Chat / General Chit-Chat / Assistant Capabilities / Personal Preferences
     elif task.type == PlanTaskType.DIRECT_CHAT:
-        if task.query and any(w in task.query.lower() for w in ("mean", "clarif", "couldn't get", "rephrase")):
+        if task.needs_clarification and task.clarification_question:
             return (
                 f"DIRECT_CHAT_CONTEXT:\n"
-                f"Clarification Request: {task.query}\n"
-                "Please present this clarification question directly, politely, and concisely to the user."
+                f"Clarification Request: {task.clarification_question}\n"
+                "Ask the user this clarification question directly and concisely."
             ), []
         return (
             "DIRECT_CHAT_CONTEXT:\n"
@@ -259,12 +277,13 @@ async def execute_task(
 
     # 4. Structured SQL / Ticket Lookup (Phase 4.1 Bounded Parameterized Queries + Jira Read)
     elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
-        key_flags = re.IGNORECASE if task.tool_action == ToolAction.JIRA_GET_ISSUE else 0
-        jira_key_match = re.search(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", task.query or "", flags=key_flags)
-        if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and jira_key_match):
+        # Case-insensitive only when the planner already said this is a Jira lookup
+        key_re = _JIRA_KEY_RE_ANYCASE if task.tool_action == ToolAction.JIRA_GET_ISSUE else _JIRA_KEY_RE
+        jira_key_match = None if task.jira_key else key_re.search(task.query or "")
+        if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and (task.jira_key or jira_key_match)):
             from backend.models.enums import Role
             from backend.services.integrations.jira_service import jira_service
-            jira_key = (jira_key_match.group(1) if jira_key_match else (task.query or "")).strip().upper()
+            jira_key = (task.jira_key or (jira_key_match.group(1) if jira_key_match else (task.query or ""))).strip().upper()
             details = await jira_service.get_issue_details(jira_key)
             if details.get("status") != "SUCCESS":
                 return {
@@ -299,6 +318,9 @@ async def execute_task(
             session=session,
             user=user,
             query=task.query,
+            tool_action=task.tool_action.value if task.tool_action else None,
+            ticket_id=task.ticket_id,
+            department=task.department,
         )
         return {
             "status": "LOOKUP_RESOLVED",
@@ -374,7 +396,7 @@ async def execute_task(
             q_lower = task.query.lower()
             if any(w in q_lower for w in ["pull request", "pr ", "prs"]):
                 action = ToolAction.GITHUB_LIST_PRS
-            elif re.search(r"\bissue\s*#?\d+|#\d+", q_lower):
+            elif task.issue_number or _number_from_text(task.query):
                 action = ToolAction.GITHUB_GET_ISSUE
             elif any(w in q_lower for w in ["issue", "issues", "bug", "bugs"]):
                 action = (
@@ -389,9 +411,8 @@ async def execute_task(
             gh_result = await github_service.list_pull_requests()
             citations = [pr.get("html_url") for pr in gh_result.get("pull_requests", []) if pr.get("html_url")]
         elif action == ToolAction.GITHUB_GET_ISSUE:
-            issue_match = re.search(r"#?(\d+)", task.query)
-            if issue_match:
-                issue_num = int(issue_match.group(1))
+            issue_num = task.issue_number or _number_from_text(task.query)
+            if issue_num:
                 gh_result = await github_service.get_issue(issue_number=issue_num)
             elif upstream_ctx.issue_numbers:
                 gh_result = await github_service.get_issue(issue_number=upstream_ctx.issue_numbers[0])
@@ -407,24 +428,15 @@ async def execute_task(
                     gh_result["repo_files"] = repo_files
         elif action == ToolAction.GITHUB_READ_FILE:
             raw_path = task.query.strip()
-            # Extract clean file path if query contains surrounding natural language
-            path_match = re.search(
-                r"((?:[\w\-.]+/)*[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
-                raw_path,
-                re.IGNORECASE,
-            )
-            clean_path = path_match.group(1) if path_match else raw_path
+            path_match = None if task.file_path else _REPO_PATH_RE.search(raw_path)
+            clean_path = task.file_path or (path_match.group(1) if path_match else raw_path)
 
             # Prefer structured upstream file_paths before scanning chat history
             if ("." not in clean_path or "/" not in clean_path) and upstream_ctx.file_paths:
                 clean_path = upstream_ctx.file_paths[0]
             elif ("." not in clean_path or "/" not in clean_path) and history:
                 recent_history_text = " ".join(m.content for m in history[-4:])
-                hist_matches = re.findall(
-                    r"((?:[\w\-.]+/)+[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
-                    recent_history_text,
-                    re.IGNORECASE,
-                )
+                hist_matches = [p for p in _REPO_PATH_RE.findall(recent_history_text) if "/" in p]
                 if hist_matches:
                     clean_path = sorted(hist_matches, key=lambda p: ("/" in p, len(p)), reverse=True)[0]
 
@@ -434,9 +446,9 @@ async def execute_task(
             gh_result = await github_service.get_commit_history(limit=10)
             citations = [f"https://github.com/{gh_result.get('repository')}/commit/{c.get('sha')}" for c in gh_result.get("commits", []) if c.get("sha")]
         elif action == ToolAction.GITHUB_ISSUE_COMMENTS:
-            issue_match = re.search(r"#?(\d+)", task.query)
-            if issue_match:
-                issue_num = int(issue_match.group(1))
+            issue_num = task.issue_number or _number_from_text(task.query)
+            if issue_num:
+                pass
             elif upstream_ctx.issue_numbers:
                 issue_num = upstream_ctx.issue_numbers[0]
             else:
@@ -447,9 +459,9 @@ async def execute_task(
             gh_result = await github_service.get_issue_comments(issue_number=issue_num)
             citations = [f"https://github.com/{gh_result.get('repository')}/issues/{issue_num}"]
         elif action == ToolAction.GITHUB_PR_DIFF:
-            pr_match = re.search(r"#?(\d+)", task.query)
-            if pr_match:
-                pr_num = int(pr_match.group(1))
+            pr_num = task.pr_number or _number_from_text(task.query)
+            if pr_num:
+                pass
             elif upstream_ctx.pr_numbers:
                 pr_num = upstream_ctx.pr_numbers[0]
             else:
@@ -501,7 +513,7 @@ async def execute_task(
             q_lower = q_raw.lower()
             if not q_raw:
                 action = ToolAction.DRIVE_LIST
-            elif re.search(r"\.(docx|pdf|md|txt|gdoc|png|jpg|jpeg|webp|csv)\b", q_lower) or any(
+            elif task.file_name or _FILENAME_TOKEN_RE.search(q_lower) or any(
                 w in q_lower for w in ["open", "read", "tell me more", "summarize", "summary", "explain", "content", "inside", "details", "about "]
             ):
                 action = ToolAction.DRIVE_READ_FILE
@@ -535,8 +547,10 @@ async def execute_task(
             return drive_result, citations
 
         # For drive_search / drive_read_file, extract exact filename token if present in query or upstream
-        file_match = re.search(r"([A-Za-z0-9_\-\. ]+\.(?:docx|pdf|md|txt|gdoc|png|jpg|jpeg|webp|csv))", q_raw, re.IGNORECASE)
-        if file_match:
+        file_match = None if task.file_name else _FILENAME_TOKEN_RE.search(q_raw)
+        if task.file_name:
+            search_term = task.file_name
+        elif file_match:
             search_term = file_match.group(1).strip()
         elif upstream_ctx.drive_file_names:
             search_term = upstream_ctx.drive_file_names[0]
@@ -838,21 +852,35 @@ def _should_reflect_after_round(
         if isinstance(output, dict) and output.get("status") == "ACTION_DRAFT_PENDING":
             return False
 
-    terminal_types = {PlanTaskType.DIRECT_CHAT, PlanTaskType.ADMIN_OPERATION, PlanTaskType.ACTION_WORKFLOW}
-    if all(t.type in terminal_types for t in plan.tasks):
-        return False
+    return not all(_task_is_settled(t, task_outputs.get(t.id), single_task=len(plan.tasks) == 1) for t in plan.tasks)
 
-    if all(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks):
-        all_strong = all(
-            isinstance(task_outputs.get(t.id), SearchResult)
-            and task_outputs[t.id].confidence == ConfidenceLevel.HIGH
-            and len(task_outputs[t.id].chunks) >= 2
-            for t in plan.tasks
-        )
-        if all_strong:
-            return False
 
-    return True
+# List-style GitHub/Drive reads that fully answer a request when they are the only task.
+_SELF_CONTAINED_LIST_ACTIONS = {
+    ToolAction.GITHUB_LIST_ISSUES,
+    ToolAction.GITHUB_LIST_PRS,
+    ToolAction.GITHUB_COMMIT_HISTORY,
+    ToolAction.GITHUB_WORKFLOW_STATUS,
+    ToolAction.DRIVE_LIST,
+}
+
+
+def _task_is_settled(task: PlanTask, output: Any, single_task: bool) -> bool:
+    """True when another reflection round cannot add anything for this task."""
+    if task.type in {PlanTaskType.DIRECT_CHAT, PlanTaskType.ADMIN_OPERATION, PlanTaskType.ACTION_WORKFLOW}:
+        return True
+    if isinstance(output, dict):
+        status = output.get("status")
+        if status == "ACCESS_DENIED":
+            return True
+        if status == "LOOKUP_RESOLVED" and output.get("intent") != "JIRA_ISSUE":
+            # SQL records are complete; a Jira ticket may reference a GitHub issue worth fetching
+            return True
+    if isinstance(output, SearchResult):
+        return output.confidence == ConfidenceLevel.HIGH and len(output.chunks) >= 2
+    if single_task and task.tool_action in _SELF_CONTAINED_LIST_ACTIONS:
+        return isinstance(output, dict) and output.get("status") not in {"ERROR", "INVALID_QUERY"}
+    return False
 
 
 def _format_observations_for_reflection(plan: ExecutionPlan, task_outputs: Dict[int, Any]) -> str:

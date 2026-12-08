@@ -297,16 +297,50 @@ async def classify_sql_lookup_intent(query: str) -> Tuple[SQLLookupIntent, Dict[
     return SQLLookupIntent.UNKNOWN, {}
 
 
+_ACTION_TO_INTENT = {
+    "sql_my_tickets": SQLLookupIntent.MY_TICKETS,
+    "sql_ticket_status": SQLLookupIntent.TICKET_STATUS,
+    "sql_leave_balance": SQLLookupIntent.LEAVE_BALANCE,
+    "sql_department_head": SQLLookupIntent.DEPARTMENT_HEAD,
+    "sql_profile": SQLLookupIntent.USER_PROFILE,
+}
+
+
+def intent_from_planner(
+    tool_action: Optional[str],
+    query: str,
+    ticket_id: Optional[str] = None,
+    department: Optional[str] = None,
+) -> Optional[Tuple[SQLLookupIntent, Dict[str, Any]]]:
+    """Maps the planner's typed SQL sub-action to a handler without another LLM call."""
+    intent = _ACTION_TO_INTENT.get(tool_action or "")
+    if intent is None:
+        return None
+    params: Dict[str, Any] = {}
+    if intent == SQLLookupIntent.TICKET_STATUS:
+        match = UUID_PATTERN.search(ticket_id or "") or UUID_PATTERN.search(query or "")
+        if match:
+            params["ticket_id"] = uuid.UUID(match.group(1))
+    elif intent == SQLLookupIntent.DEPARTMENT_HEAD and department:
+        params["department"] = department.strip()
+    return intent, params
+
+
 async def execute_sql_lookup(
     session: AsyncSession,
     user: User,
     query: str,
+    tool_action: Optional[str] = None,
+    ticket_id: Optional[str] = None,
+    department: Optional[str] = None,
 ) -> SQLLookupResult:
     """
     Main entrypoint for structured SQL lookups in the DAG orchestrator.
-    Executes typed, role-isolated parameterized queries and returns a sanitized result.
+    Uses the planner's typed sub-action when present; the separate intent classifier only runs
+    for callers that do not provide one (offline fallback, direct API use).
     """
-    intent, params = await classify_sql_lookup_intent(query)
+    planned = intent_from_planner(tool_action, query, ticket_id=ticket_id, department=department)
+    intent, params = planned if planned else await classify_sql_lookup_intent(query)
     logger.info("Structured SQL lookup executed: intent=%s", intent)
 
     if intent == SQLLookupIntent.MY_TICKETS:
