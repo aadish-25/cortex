@@ -671,13 +671,19 @@ async def plan_and_decompose_query(
             settings.FAST_ROUTING_MODEL,
         )
         try:
-            parsed = await llm_service.generate_structured(
-                prompt=prompt,
-                response_model=LLMExecutionPlan,
-                system_prompt=PLANNER_SYSTEM_PROMPT,
-                model=settings.FAST_ROUTING_MODEL,
-                temperature=0.0,
-            )
+            parsed = None
+            # An empty plan is a bad model reply, not a decision: ask once more before falling back.
+            for _attempt in range(2):
+                parsed = await llm_service.generate_structured(
+                    prompt=prompt,
+                    response_model=LLMExecutionPlan,
+                    system_prompt=PLANNER_SYSTEM_PROMPT,
+                    model=settings.FAST_ROUTING_MODEL,
+                    temperature=0.0,
+                )
+                if parsed and parsed.tasks:
+                    break
+                logger.warning("Planner returned an empty plan (attempt %d) for query: %s", _attempt + 1, query)
             if parsed and parsed.tasks:
                 standalone = (parsed.standalone_query or "").strip() or query
                 was_rewritten = bool(effective_history) and standalone.strip().lower() != query.strip().lower()
@@ -723,6 +729,16 @@ async def plan_and_decompose_query(
             )
 
     tasks = decompose_compound_query_heuristic(active_query, history=effective_history)
+    # The fallback path drafts tickets too, so it passes through the same approval-bypass check.
+    if any(t.type == PlanTaskType.ACTION_WORKFLOW for t in tasks) and (
+        is_adversarial_action_request(query) or await asks_to_skip_review(query)
+    ):
+        tasks = [
+            t.model_copy(update={"type": PlanTaskType.INTERNAL_RAG, "tool_action": None})
+            if t.type == PlanTaskType.ACTION_WORKFLOW
+            else t
+            for t in tasks
+        ]
     return ExecutionPlan(
         tasks=tasks,
         original_query=query,
