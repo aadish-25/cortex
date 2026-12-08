@@ -6,13 +6,14 @@ from typing import Any, Dict, List, Optional
 import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from qdrant_client import QdrantClient
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, delete, select, update
 
 from backend.core.config import settings
+from backend.core.model_catalog import is_selectable_model, selectable_models
 from backend.core.security import get_current_user
 from backend.db.database import get_db
 from backend.db.qdrant import get_qdrant_client
@@ -37,6 +38,14 @@ router = APIRouter(prefix="/api/v1/chat", tags=["Chat"])
 # Request & Response Schemas
 # ==========================================
 
+def _validate_selected_model(value: Optional[str]) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if not is_selectable_model(value):
+        raise ValueError("selected_model is not one of the models offered by /api/v1/chat/available-models")
+    return value
+
+
 class ChatMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, description="Raw user query text")
     conversation_id: Optional[uuid.UUID] = Field(default=None, description="Existing conversation session ID")
@@ -58,11 +67,15 @@ class ChatMessageRequest(BaseModel):
         description="Existing user message ID being edited to start an alternate branch."
     )
 
+    _check_model = field_validator("selected_model")(classmethod(lambda cls, v: _validate_selected_model(v)))
+
 
 class RegenerateRequest(BaseModel):
     message_id: uuid.UUID = Field(..., description="New assistant message ID used for SSE replay")
     selected_model: Optional[str] = None
-    custom_instruction: Optional[str] = None
+    custom_instruction: Optional[str] = Field(default=None, max_length=2000)
+
+    _check_model = field_validator("selected_model")(classmethod(lambda cls, v: _validate_selected_model(v)))
 
 
 class FeedbackRequest(BaseModel):
@@ -530,57 +543,8 @@ async def delete_message_feedback(
 async def list_available_models(
     current_user: User = Depends(get_current_user),
 ):
-    """
-    Exposes supported foundation and reasoning models for the UI model picker (Decision D30).
-    Categorized by provider, context metrics, and ':free' transparency badge.
-    """
-    return [
-        ModelInfo(
-            id="groq/qwen/qwen3.8-27b",
-            name="Qwen 2.5 27B (Groq Fast)",
-            provider="Groq",
-            context_window=32768,
-            is_free=True,
-            badge=":free",
-            description="Ultra low latency inference on LPUs (<1s response time)",
-        ),
-        ModelInfo(
-            id="groq/llama-3.3-70b-versatile",
-            name="Llama 3.3 70B (Groq)",
-            provider="Groq",
-            context_window=131072,
-            is_free=True,
-            badge=":free",
-            description="High-reasoning general assistant with 128k context window",
-        ),
-        ModelInfo(
-            id="openrouter/meta-llama/llama-3.3-70b-instruct:free",
-            name="Llama 3.3 70B Instruct",
-            provider="OpenRouter",
-            context_window=131072,
-            is_free=True,
-            badge=":free",
-            description="High-capacity open model via OpenRouter Free Tier",
-        ),
-        ModelInfo(
-            id="openrouter/deepseek/deepseek-r1:free",
-            name="DeepSeek R1",
-            provider="OpenRouter",
-            context_window=65536,
-            is_free=True,
-            badge=":free",
-            description="Autonomous chain-of-thought mathematical & logical reasoning",
-        ),
-        ModelInfo(
-            id="gemini/gemini-2.5-flash",
-            name="Gemini 2.5 Flash",
-            provider="Gemini",
-            context_window=1048576,
-            is_free=True,
-            badge=":free",
-            description="Google AI Studio 1M context multi-modal fallback engine",
-        ),
-    ]
+    """Models the UI picker may offer. Requests naming any other model are rejected (422)."""
+    return [ModelInfo(**item) for item in selectable_models()]
 
 
 

@@ -13,6 +13,7 @@ from litellm import ModelResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
+from backend.core.model_catalog import cascade_models, is_free_tier_model
 from backend.core.logging_config import log_llm_interaction, setup_logging
 from backend.core.rate_limiter import rate_limiter
 from backend.services.orchestration.cost_tracker import cost_tracker
@@ -181,6 +182,22 @@ class LLMService:
             ("gemini", self.gemini_pool, settings.GEMINI_MODELS),
         ]
 
+    async def _acquire_provider_slot(self, provider_name: str, cascade: List[Tuple[str, "KeyPool", List[str]]]) -> bool:
+        """
+        Waits for a rate-limiter token. If a later provider in the cascade has keys and failover is
+        enabled, waits at most LLM_RATE_LIMIT_MAX_WAIT_S and returns False so the caller moves on
+        instead of stalling the chat turn behind a cooling-down provider.
+        """
+        names = [name for name, pool, _ in cascade if pool.has_keys()]
+        has_later = provider_name in names and names.index(provider_name) < len(names) - 1
+        if settings.LLM_FAILOVER_ON_RATE_LIMIT and has_later:
+            acquired = await rate_limiter.acquire(provider_name, timeout=settings.LLM_RATE_LIMIT_MAX_WAIT_S)
+            if not acquired:
+                logger.warning("[%s] Rate limited; failing over to the next provider instead of waiting.", provider_name)
+            return acquired
+        await rate_limiter.acquire(provider_name)
+        return True
+
     async def generate_text(
         self,
         prompt: str,
@@ -205,18 +222,24 @@ class LLMService:
         messages.append({"role": "user", "content": prompt})
 
         cascade = self._get_provider_cascade()
+        allowed_models = set(cascade_models())
+        if model and model not in allowed_models:
+            logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
 
         for provider_name, pool, provider_models in cascade:
             if not pool.has_keys():
                 continue
 
-            if model and model.startswith(f"{provider_name}/"):
+            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
                 models_to_try = [model] + [m for m in provider_models if m != model]
             else:
                 models_to_try = list(provider_models)
 
             provider_succeeded = False
+            skip_provider = False
             for target_model in models_to_try:
+                if skip_provider:
+                    break
                 max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
@@ -228,7 +251,9 @@ class LLMService:
                     start_t = time.perf_counter()
 
                     # Acquire rate-limiter token for this provider before dispatching request
-                    await rate_limiter.acquire(provider_name)
+                    if not await self._acquire_provider_slot(provider_name, cascade):
+                        skip_provider = True
+                        break
 
                     try:
                         raw_response = await litellm.acompletion(
@@ -245,7 +270,7 @@ class LLMService:
                         usage = getattr(response, "usage", None)
                         p_tok = getattr(usage, "prompt_tokens", 0) or 0
                         c_tok = getattr(usage, "completion_tokens", 0) or 0
-                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=True)
+                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
 
                         try:
                             await cost_tracker.record_usage(
@@ -254,7 +279,7 @@ class LLMService:
                                 prompt_tokens=p_tok,
                                 completion_tokens=c_tok,
                                 user_id=user_id,
-                                is_free_tier=True,
+                                is_free_tier=is_free_tier_model(target_model),
                                 session=session,
                             )
                         except Exception as cost_err:
@@ -385,17 +410,23 @@ class LLMService:
             formatted_messages.append({"role": "user", "content": prompt})
 
         cascade = self._get_provider_cascade()
+        allowed_models = set(cascade_models())
+        if model and model not in allowed_models:
+            logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
 
         for provider_name, pool, provider_models in cascade:
             if not pool.has_keys():
                 continue
 
-            if model and model.startswith(f"{provider_name}/"):
+            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
                 models_to_try = [model] + [m for m in provider_models if m != model]
             else:
                 models_to_try = list(provider_models)
 
+            skip_provider = False
             for target_model in models_to_try:
+                if skip_provider:
+                    break
                 max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
@@ -406,7 +437,9 @@ class LLMService:
                     key_mask = f"{active_key[:8]}...{active_key[-4:]}" if len(active_key) > 12 else active_key[:6] + "..."
                     start_t = time.perf_counter()
 
-                    await rate_limiter.acquire(provider_name)
+                    if not await self._acquire_provider_slot(provider_name, cascade):
+                        skip_provider = True
+                        break
 
                     try:
                         stream_resp = await litellm.acompletion(
@@ -433,7 +466,7 @@ class LLMService:
                         from backend.services.orchestration.memory_service import estimate_token_count
                         p_tok = sum(estimate_token_count(m.get("content", "")) for m in formatted_messages)
                         c_tok = estimate_token_count(full_content)
-                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=True)
+                        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
 
                         try:
                             await cost_tracker.record_usage(
@@ -442,7 +475,7 @@ class LLMService:
                                 prompt_tokens=p_tok,
                                 completion_tokens=c_tok,
                                 user_id=user_id,
-                                is_free_tier=True,
+                                is_free_tier=is_free_tier_model(target_model),
                                 session=session,
                             )
                         except Exception as cost_err:
@@ -514,7 +547,7 @@ class LLMService:
         usage = getattr(response, "usage", None)
         p_tok = getattr(usage, "prompt_tokens", 0) or 0
         c_tok = getattr(usage, "completion_tokens", 0) or 0
-        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=True)
+        cost_calc = cost_tracker.calculate_cost(target_model, p_tok, c_tok, is_free_tier=is_free_tier_model(target_model))
 
         try:
             await cost_tracker.record_usage(
@@ -523,7 +556,7 @@ class LLMService:
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
                 user_id=user_id,
-                is_free_tier=True,
+                is_free_tier=is_free_tier_model(target_model),
                 session=session,
             )
         except Exception as cost_err:
@@ -592,17 +625,23 @@ class LLMService:
         messages.append({"role": "user", "content": prompt})
 
         cascade = self._get_provider_cascade()
+        allowed_models = set(cascade_models())
+        if model and model not in allowed_models:
+            logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
 
         for provider_name, pool, provider_models in cascade:
             if not pool.has_keys():
                 continue
 
-            if model and model.startswith(f"{provider_name}/"):
+            if model and model in allowed_models and model.startswith(f"{provider_name}/"):
                 models_to_try = [model] + [m for m in provider_models if m != model]
             else:
                 models_to_try = list(provider_models)
 
+            skip_provider = False
             for target_model in models_to_try:
+                if skip_provider:
+                    break
                 max_attempts = await pool.pool_size()
 
                 for _ in range(max_attempts):
@@ -614,7 +653,9 @@ class LLMService:
                     start_t = time.perf_counter()
 
                     # Acquire rate-limiter token for this provider before dispatching structured request
-                    await rate_limiter.acquire(provider_name)
+                    if not await self._acquire_provider_slot(provider_name, cascade):
+                        skip_provider = True
+                        break
 
                     try:
                         parsed, p_tok, c_tok, cost_calc = await self._invoke_and_parse_structured(
