@@ -22,6 +22,7 @@ from backend.models.audit import AuditLog
 from backend.models.chat import MessageFeedback
 from backend.models.document import Document
 from backend.models.enums import AuditCategory, ClearanceLevel, DocumentStatus
+from backend.models.query_quality import QueryQualityLog
 from backend.models.token_usage import TokenUsageLog
 from backend.services.admin.admin_service import (
     get_document_status,
@@ -241,12 +242,12 @@ async def test_get_query_and_feedback_analytics(async_session_factory):
         await session.refresh(m1)
         await session.refresh(m2)
 
-        # 1. Add audit query event
-        q_log = AuditLog(
-            event_tag="CHAT_QUERY",
-            category=AuditCategory.QUERY,
-            status_code=200,
-            details="User asked policy question",
+        # 1. Add a query to the quality telemetry ledger that query analytics counts
+        q_log = QueryQualityLog(
+            user_id=user.id,
+            conversation_id=conv.id,
+            query_preview="User asked policy question",
+            confidence="HIGH",
         )
         session.add(q_log)
 
