@@ -29,6 +29,11 @@ def _use_separate_test_database() -> None:
         if not base.drivername.startswith("postgresql") or not base.database:
             return
         test_url = base.set(database=f"{base.database}_test").render_as_string(hide_password=False)
+    # Under pytest-xdist each worker gets its own database, so parallel workers never share rows.
+    worker = os.getenv("PYTEST_XDIST_WORKER")
+    if worker:
+        worker_url = make_url(test_url)
+        test_url = worker_url.set(database=f"{worker_url.database}_{worker}").render_as_string(hide_password=False)
     settings.DATABASE_URL = test_url
     os.environ["DATABASE_URL"] = test_url
 
@@ -85,7 +90,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def setup_database():
     """Migrate the test database once per session and seed the demo accounts the tests log in as."""
     asyncio.run(init_db())
-    if settings.DATABASE_URL.rstrip("/").endswith("_test") or os.getenv("TEST_DATABASE_URL"):
+    db_name = settings.DATABASE_URL.rstrip("/").rsplit("/", 1)[-1].split("?", 1)[0]
+    worker = os.getenv("PYTEST_XDIST_WORKER", "")
+    if worker and db_name.endswith(f"_{worker}"):
+        db_name = db_name[: -len(worker) - 1]
+    if db_name.endswith("_test") or os.getenv("TEST_DATABASE_URL"):
         from scripts.seed_users import seed_users
 
         # Fixture password the auth tests expect; only ever applied to the test database
