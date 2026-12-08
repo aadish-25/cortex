@@ -10,8 +10,53 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # Ensure project root is in sys.path for pytest (Problem 2 in PROBLEMS_ENCOUNTERED.md)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from backend.core.logging_config import setup_logging
-from backend.db.database import async_session, init_db
+from backend.core.config import settings
+
+
+def _use_separate_test_database() -> None:
+    """
+    Points the test run at its own database so tests never write to the dev database.
+    TEST_DATABASE_URL wins; otherwise a Postgres DATABASE_URL gets a `_test` suffix on its
+    database name, and that database is created if missing. Set CORTEX_TESTS_USE_DEV_DB=1 to opt out.
+    """
+    if os.getenv("CORTEX_TESTS_USE_DEV_DB", "").lower() in {"1", "true", "yes"}:
+        return
+    from sqlalchemy.engine import make_url
+
+    test_url = os.getenv("TEST_DATABASE_URL")
+    if not test_url:
+        base = make_url(settings.DATABASE_URL)
+        if not base.drivername.startswith("postgresql") or not base.database:
+            return
+        test_url = base.set(database=f"{base.database}_test").render_as_string(hide_password=False)
+    settings.DATABASE_URL = test_url
+    os.environ["DATABASE_URL"] = test_url
+
+    url = make_url(test_url)
+    if not url.drivername.startswith("postgresql"):
+        return
+
+    import asyncpg
+
+    async def _ensure_exists() -> None:
+        conn = await asyncpg.connect(
+            user=url.username, password=url.password, host=url.host or "localhost",
+            port=url.port or 5432, database="postgres",
+        )
+        try:
+            exists = await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", url.database)
+            if not exists:
+                await conn.execute(f'CREATE DATABASE "{url.database}"')
+        finally:
+            await conn.close()
+
+    asyncio.run(_ensure_exists())
+
+
+_use_separate_test_database()
+
+from backend.core.logging_config import setup_logging  # noqa: E402
+from backend.db.database import async_session, init_db  # noqa: E402
 
 # Initialize structured test logging into cortex/logs/test/
 setup_logging(mode="test")
@@ -38,8 +83,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(scope="session", autouse=True)
 def setup_database():
-    """Ensure database tables and schema migrations are initialized ONCE per test session."""
+    """Migrate the test database once per session and seed the demo accounts the tests log in as."""
     asyncio.run(init_db())
+    if settings.DATABASE_URL.rstrip("/").endswith("_test") or os.getenv("TEST_DATABASE_URL"):
+        from scripts.seed_users import seed_users
+
+        # Fixture password the auth tests expect; only ever applied to the test database
+        settings.CORTEX_BOOTSTRAP_ADMIN_PASSWORD = os.getenv("TEST_ADMIN_PASSWORD", "admin123")
+        asyncio.run(seed_users())
 
 
 @pytest.fixture
