@@ -341,6 +341,15 @@ class ChatService:
             # Reconnect to the original stream. Never re-run the query on a cache miss:
             # that would append a duplicate user turn and trigger a second LLM response.
             logger.info("Following existing chat stream after event %s", last_event_id)
+            owner = await redis_manager.get_stream_owner(stream_key)
+            if owner != str(user.id):
+                # Same response whether the stream is missing or belongs to someone else
+                yield format_sse_frame("error", {
+                    "code": "STREAM_EXPIRED_OR_UNAVAILABLE",
+                    "retryable": False,
+                    "message": "The original response stream is no longer available. Reload the conversation to view its saved state.",
+                })
+                return
             async for eid, ev_type, ev_data in redis_manager.iter_stream_events_after(
                 stream_key=stream_key,
                 last_event_id=last_event_id,
@@ -349,6 +358,18 @@ class ChatService:
                 if ev_type in {"done", "error", "interrupted", "session_terminated"}:
                     return
             return
+
+        if message_id is not None:
+            existing_owner = await redis_manager.get_stream_owner(stream_key)
+            if existing_owner is not None and existing_owner != str(user.id):
+                # A client-chosen message_id must not attach to another user's stream
+                yield format_sse_frame("error", {
+                    "code": "INVALID_MESSAGE_ID",
+                    "retryable": False,
+                    "message": "This message ID is already in use. Send the message again without it.",
+                })
+                return
+        await redis_manager.set_stream_owner(stream_key, str(user.id))
 
         # 2. Get or create conversation session
         conversation = await memory_service.get_or_create_conversation(

@@ -1,8 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
+from backend.core.request_limiter import enforce_login_limit
 from backend.core.security import (
     DEFAULT_ORGANIZATION_PASSWORD,
     DEFAULT_ORGANIZATION_PASSWORDS,
@@ -121,11 +122,14 @@ async def register_account(
 async def login(
     payload: LoginRequest,
     response: Response,
+    request: Request,
     session: AsyncSession = Depends(get_db),
 ):
     """
     Authenticate user via username or email, issue JWT, and set secure httpOnly cookie.
+    Limited per client IP and identifier to slow password guessing.
     """
+    await enforce_login_limit(request, payload.identifier)
     user, token = await authenticate_user(
         session=session,
         identifier=payload.identifier,

@@ -35,7 +35,18 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     )
 
 
-DEFAULT_ORGANIZATION_PASSWORD = "REDACTED_DEFAULT_PASSWORD"
+_DUMMY_PASSWORD_HASH: Optional[str] = None
+
+
+def burn_password_check(plain_password: str) -> None:
+    """Runs one bcrypt check against a throwaway hash so unknown usernames take as long as wrong passwords."""
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password(uuid.uuid4().hex)
+    verify_password(plain_password, _DUMMY_PASSWORD_HASH)
+
+
+DEFAULT_ORGANIZATION_PASSWORD = settings.DEFAULT_ORGANIZATION_PASSWORD
 DEFAULT_ORGANIZATION_PASSWORDS = {DEFAULT_ORGANIZATION_PASSWORD}
 
 # Thread-safe in-memory cache of default password verification results.
