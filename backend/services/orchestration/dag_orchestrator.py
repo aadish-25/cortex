@@ -262,17 +262,23 @@ async def execute_task(
                 f"Clarification Request: {task.clarification_question}\n"
                 "Ask the user this clarification question directly and concisely."
             ), []
+        from backend.services.integrations.github_service import github_service
+        from backend.services.integrations.google_drive_service import google_drive_service
+        capabilities = ["- Search and cite internal company documents scoped to the user's department and clearance."]
+        if google_drive_service.authorize_access(user)[0]:
+            capabilities.append(
+                "- List, search, and read text from Google Drive files (Google Docs, PDF, DOCX, Markdown, TXT). "
+                "Images cannot be viewed, only linked."
+            )
+        if github_service.authorize_access(user)[0]:
+            capabilities.append("- Inspect GitHub issues, pull requests, commits, and repository code.")
+        capabilities.append("- Look up the user's leave balance, tickets, and profile, and draft Jira tickets for approval.")
+        capabilities.append("- Remember personal preferences in the user's Memories.")
         return (
             "DIRECT_CHAT_CONTEXT:\n"
-            "You are Cortex, an enterprise AI workspace assistant.\n"
-            "Your live capabilities:\n"
-            "- Search and cite internal company documents scoped to the user's department & clearance.\n"
-            "- List, search, and read text from Google Drive files (Google Docs, PDF, DOCX, Markdown, TXT). "
-            "Note: You cannot visually open or inspect image files (PNG/JPG/etc.), though you can provide their Drive link.\n"
-            "- Inspect GitHub issues, pull requests, and repository code.\n"
-            "- Look up structured HR/leave/ticket records and draft Jira workflow tickets.\n"
-            "- Remember persistent personal preferences and facts in the user's Memories.\n"
-            "Respond naturally, directly, and helpfully to the user's message."
+            "Cortex can do the following for this user:\n"
+            + "\n".join(capabilities)
+            + "\nAnswer the user's message naturally and briefly."
         ), []
 
     # 4. Structured SQL / Ticket Lookup (Phase 4.1 Bounded Parameterized Queries + Jira Read)
