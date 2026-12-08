@@ -11,8 +11,13 @@ from backend.core.config import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_MINILM_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
-# Cap ORT threads (max 4) and disable spin-waiting to cut CPU contention under concurrent load
-_DEFAULT_ONNX_THREADS: int = max(2, min(4, (os.cpu_count() or 4) // 2))
+# ONNX threads: half the logical cores, at most 8, with spin-waiting off so parallel tasks don't
+# fight for the CPU. Measured on a 16-thread Windows machine (25 candidates, cortex_documents):
+# 4 threads 615 ms, 8 threads 500 ms per rerank at batch 64.
+_DEFAULT_ONNX_THREADS: int = max(2, min(8, (os.cpu_count() or 4) // 2))
+# Small batches pad each (query, passage) pair to a shorter length. Same scores (checked: max
+# difference 0.0), and 8 threads at batch 4 took 309 ms instead of 500 ms at batch 64.
+RERANK_BATCH_SIZE: int = 4
 _DEFAULT_ORT_SESSION_OPTIONS: Dict[str, str] = {"session.intra_op.allow_spinning": "0"}
 
 # Per-model sigmoid thresholds (HIGH_THRESHOLD, FUZZY_THRESHOLD) calibrated for MiniLM.
@@ -171,7 +176,7 @@ def rerank_chunks(
     passages = [c.get("stamped_content") or c.get("text", "") for c in candidates]
 
     # Generate cross-encoder raw logits and sigmoid-normalize to [0, 1] probabilities
-    raw_scores = list(reranker.rerank(query, passages))
+    raw_scores = list(reranker.rerank(query, passages, batch_size=RERANK_BATCH_SIZE))
 
     scored_list: List[ScoredChunk] = []
     for candidate, score in zip(candidates, raw_scores):
