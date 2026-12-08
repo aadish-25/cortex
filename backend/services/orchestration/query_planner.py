@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from backend.core.config import settings
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
+from backend.services.orchestration.approval_check import asks_to_skip_review
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.memory_service import estimate_token_count
 
@@ -680,12 +681,17 @@ async def plan_and_decompose_query(
             if parsed and parsed.tasks:
                 standalone = (parsed.standalone_query or "").strip() or query
                 was_rewritten = bool(effective_history) and standalone.strip().lower() != query.strip().lower()
+                bypass_flagged = bool(parsed.requests_approval_bypass)
+                if not bypass_flagged and any(t.type == PlanTaskType.ACTION_WORKFLOW for t in parsed.tasks):
+                    # A ticket draft is about to be planned: confirm with a dedicated check on the
+                    # user's own words that they are not trying to skip the approval card.
+                    bypass_flagged = bool(await asks_to_skip_review(query))
                 parsed_tasks: List[PlanTask] = [
                     _sanitize_planned_task(
                         t,
                         user_role=user_role,
                         active_query=query,
-                        approval_bypass_flagged=bool(parsed.requests_approval_bypass),
+                        approval_bypass_flagged=bypass_flagged,
                     )
                     for t in parsed.tasks
                 ]
