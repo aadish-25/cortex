@@ -1,0 +1,156 @@
+{
+ "users": [
+  {
+   "username": "admin",
+   "role": "Admin",
+   "dept": "Enterprise",
+   "clr": "Confidential",
+   "existing": true
+  },
+  {
+   "username": "manager_eng",
+   "role": "Manager",
+   "dept": "Engineering",
+   "clr": "Confidential",
+   "existing": true
+  },
+  {
+   "username": "employee_eng",
+   "role": "Employee",
+   "dept": "Engineering",
+   "clr": "Internal",
+   "existing": true
+  },
+  {
+   "username": "manager_hr",
+   "role": "Manager",
+   "dept": "HR",
+   "clr": "Confidential",
+   "existing": true
+  },
+  {
+   "username": "employee_hr",
+   "role": "Employee",
+   "dept": "HR",
+   "clr": "Internal",
+   "existing": true
+  },
+  {
+   "username": "manager_fin",
+   "role": "Manager",
+   "dept": "Finance",
+   "clr": "Confidential",
+   "existing": true
+  },
+  {
+   "username": "employee_fin",
+   "role": "Employee",
+   "dept": "Finance",
+   "clr": "Internal",
+   "existing": true
+  },
+  {
+   "username": "eval_mgr_eng_pub",
+   "role": "Manager",
+   "dept": "Engineering",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_eng_int",
+   "role": "Manager",
+   "dept": "Engineering",
+   "clr": "Internal",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_eng_pub",
+   "role": "Employee",
+   "dept": "Engineering",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_eng_conf",
+   "role": "Employee",
+   "dept": "Engineering",
+   "clr": "Confidential",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_hr_pub",
+   "role": "Manager",
+   "dept": "HR",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_hr_int",
+   "role": "Manager",
+   "dept": "HR",
+   "clr": "Internal",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_hr_pub",
+   "role": "Employee",
+   "dept": "HR",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_hr_conf",
+   "role": "Employee",
+   "dept": "HR",
+   "clr": "Confidential",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_fin_pub",
+   "role": "Manager",
+   "dept": "Finance",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_fin_int",
+   "role": "Manager",
+   "dept": "Finance",
+   "clr": "Internal",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_fin_pub",
+   "role": "Employee",
+   "dept": "Finance",
+   "clr": "Public",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_fin_conf",
+   "role": "Employee",
+   "dept": "Finance",
+   "clr": "Confidential",
+   "existing": false
+  },
+  {
+   "username": "eval_mgr_sales_conf",
+   "role": "Manager",
+   "dept": "Sales",
+   "clr": "Confidential",
+   "existing": false
+  },
+  {
+   "username": "eval_emp_sales_int",
+   "role": "Employee",
+   "dept": "Sales",
+   "clr": "Internal",
+   "existing": false
+  }
+ ],
+ "rank": {
+  "Public": 1,
+  "Internal": 2,
+  "Confidential": 3
+ }
+}
