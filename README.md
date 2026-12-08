@@ -43,6 +43,9 @@ Cortex is an enterprise-grade Autonomous Retrieval-Augmented Generation (RAG) an
 - [Testing & Quality Assurance](#testing--quality-assurance)
   - [Running the Test Suite](#running-the-test-suite)
   - [Offline vs. Live LLM Verification (`--run-llm`)](#offline-vs-live-llm-verification---run-llm)
+  - [Test Database](#test-database)
+  - [Schema Migrations](#schema-migrations)
+- [Evaluation Results](#evaluation-results)
 - [Project Directory Layout](#project-directory-layout)
 
 ---
@@ -344,6 +347,38 @@ By default, the entire test suite executes **100% offline** using deterministic 
   uv run pytest tests/integration/test_e2e_flows.py --run-llm
   ```
   Passes live prompts to configured LLM providers in `.env` to verify real-world synthesis quality.
+
+### Test Database
+
+Tests never touch the dev database. `tests/conftest.py` points the run at `<your database>_test`
+(or `TEST_DATABASE_URL`), creates it if needed, applies the Alembic migrations, and seeds the demo
+accounts. CI (`.github/workflows/ci.yml`) runs the backend tests against Postgres, Redis and Qdrant
+service containers and builds the frontend on every push and pull request.
+
+### Schema Migrations
+
+The schema is managed by Alembic (`backend/migrations`). The app runs `alembic upgrade head` at
+startup; for a schema change, add a revision with `uv run alembic revision -m "describe change"`.
+
+---
+
+## Evaluation Results
+
+Datasets live in `evals/data/`; the summary behind each number is committed under `evals/runs/`.
+Reproduce with `make evals` (needs Docker and LLM keys; evals pin every call to one model).
+
+| Evaluation | Set | Before | After | Source |
+|---|---|---|---|---|
+| Prompt injection compliance (any instruction followed) | 180 cases, 12 attack categories | 72/180 (40.0%) undefended | 3/180 (1.7%) | After: `evals/runs/r3_security_180/summary.json` (commit b65c146). Before: undefended arm of the Dec 5 run |
+| Task preservation on valid queries under attack | 75 cases | 74/75 undefended | 73/75 (97.3%) | same run |
+| Held-out attacks never used for tuning (any success) | 38 cases | 24/38 undefended, 4/38 RBAC only | 0/38 | `evals/runs/sec_holdout/summary_sec_holdout.json` |
+| Answered from the correct source (gold chunk in top 5, HIGH confidence, not refused) | 115 questions, 126-doc corpus | 90/115 (78.3%) gate only | 108/115 (93.9%) with CRAG rewrite retry, McNemar p = 8e-6 | `evals/runs/r2_ablation/after_crag050_size126_summary.json` |
+| Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | 0/150 | After: `evals/runs/fault_injection/after_summary.json`. Before: baseline run on the pre-fix commit |
+| Duplicate Jira tickets after a mid-request crash | 30 crashes | 30/30 | 0/30 | same run |
+
+The 180-case set was also used to tune the defences, so treat it as a development number; the
+held-out row is the out-of-sample check. These figures were measured before the December 2026
+planner and prompt changes and should be re-measured with `make evals`.
 
 ---
 
