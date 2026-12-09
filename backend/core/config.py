@@ -97,12 +97,13 @@ class Settings(BaseSettings):
     # the answer. Each list is tried in order before the rest of the cascade.
     # Evals set LLM_ROLE_ROUTING=false to keep the plain cascade order.
     LLM_ROLE_ROUTING: bool = True
-    PLANNER_MODELS: list[str] = ["groq/openai/gpt-oss-120b", "groq/qwen/qwen3.8-27b"]
-    HELPER_MODELS: list[str] = ["groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b"]
+    PLANNER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
+    HELPER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"]
     SYNTHESIS_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
     # Groq models whose strict json_schema mode is enforced while decoding, so replies always fit
     # the schema. qwen3.8-27b accepts strict=true but still returned "Failed to generate JSON" in a
-    # live check on 2026-12-08, so it is not listed and planner/helper calls prefer gpt-oss.
+    # live check on 2026-12-08, so it is not listed. Qwen stays first for every role; gpt-oss is
+    # the fallback when Qwen is rate-limited or failing.
     LLM_STRICT_SCHEMA_MODELS: list[str] = [
         "groq/openai/gpt-oss-120b",
         "groq/openai/gpt-oss-20b",

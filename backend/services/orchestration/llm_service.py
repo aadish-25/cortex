@@ -19,6 +19,11 @@ from backend.core.model_catalog import cascade_models, is_free_tier_model
 from backend.core.logging_config import log_llm_interaction, setup_logging
 from backend.core.rate_limiter import rate_limiter
 from backend.services.orchestration.cost_tracker import cost_tracker
+from backend.services.orchestration.structured_output import (
+    failed_generation_text,
+    flat_schema,
+    parse_structured_reply,
+)
 from backend.services.orchestration.model_health import (
     classify_failure,
     headers_from_exception,
@@ -212,6 +217,15 @@ def strict_response_format(response_model: Type[BaseModel]) -> Dict[str, Any]:
     js["strict"] = True
     fmt["json_schema"] = js
     return fmt
+
+
+def _flat_response_format(response_model: Type[BaseModel]) -> Dict[str, Any]:
+    """Non-strict json_schema with the flattened schema: small enough for Qwen to follow, and no
+    $defs indirection. Replies are still validated (and repaired) locally."""
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": response_model.__name__, "schema": flat_schema(response_model)},
+    }
 
 
 def _supports_strict_schema(model: str) -> bool:
@@ -696,7 +710,7 @@ class LLMService:
                 continue
             start_t = time.perf_counter()
             strict = _supports_strict_schema(attempt.model)
-            response_format: Any = strict_response_format(response_model) if strict else response_model
+            response_format: Any = strict_response_format(response_model) if strict else _flat_response_format(response_model)
             try:
                 parsed, p_tok, c_tok, cached, cost_calc, response = await self._invoke_and_parse_structured(
                     attempt, messages, response_model, response_format, temperature, user_id, session
@@ -710,6 +724,17 @@ class LLMService:
                 return parsed
             except Exception as exc:
                 if _is_json_schema_glitch(exc):
+                    # Groq returns the rejected reply with the error; most are almost-JSON that a
+                    # local repair turns into a valid object without another request.
+                    salvaged = parse_structured_reply(failed_generation_text(exc), response_model)
+                    if salvaged is not None:
+                        cost_calc = cost_tracker.calculate_cost(attempt.model, 0, 0, is_free_tier=is_free_tier_model(attempt.model))
+                        self._log_success(
+                            attempt, prompt, system_prompt, salvaged, 0, 0, 0,
+                            (time.perf_counter() - start_t) * 1000, "SUCCESS (repaired rejected reply)", caller, cost_calc,
+                        )
+                        await self._on_success(attempt, None)
+                        return salvaged
                     logger.warning("[%s] %s schema reply rejected (strict=%s); retrying in json_object mode.", attempt.model, caller, strict)
                     try:
                         parsed, p_tok, c_tok, cached, cost_calc, response = await self._invoke_and_parse_structured(
