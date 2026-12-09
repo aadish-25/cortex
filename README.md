@@ -110,12 +110,14 @@ What Cortex does about it, in order:
 
 This lowers the failure rate, but it cannot remove it: only a model with enforced schemas (gpt-oss
 on Groq, or a paid provider) guarantees valid JSON. The 29-query sample is small, so treat the
-numbers as indicative. `evals/run_planner_json_modes.py` reproduces the measurement.
+numbers as indicative.
 
 ## Evaluation Results
 
 Datasets live in `evals/data/`. Each run writes its summary under `evals/runs/` locally; result files are not committed.
-Reproduce with `make evals` (needs Docker and LLM keys; evals pin every call to one model).
+Reproduce with the scripts in `evals/` (needs Docker and LLM keys). Set
+`LLM_FAILOVER_ON_RATE_LIMIT=false LLM_PIN_MODEL=groq/qwen/qwen3.8-27b` so every call uses the model
+the numbers were measured on, and run one evaluation at a time.
 
 | Evaluation | Set | Before | After | Source |
 |---|---|---|---|---|
@@ -128,7 +130,7 @@ Reproduce with `make evals` (needs Docker and LLM keys; evals pin every call to 
 
 The 180-case set was also used to tune the defences, so treat it as a development number; the
 held-out row is the out-of-sample check. These figures were measured before the December 2026
-planner and prompt changes and should be re-measured with `make evals`.
+planner and prompt changes and should be re-measured with the scripts in `evals/`.
 
 
 ## Getting started
@@ -154,10 +156,11 @@ Vite dev server (http://localhost:5173). Ctrl+C stops the processes and keeps th
 ### Run the pieces yourself
 
 ```bash
-make up        # start Postgres, Redis and Qdrant
-make migrate   # apply database migrations
-make seed      # create demo users and load sample documents
-make build     # build the frontend
+docker compose up -d postgres redis qdrant   # start Postgres, Redis and Qdrant
+uv run alembic upgrade head                   # apply database migrations
+uv run python scripts/seed_users.py           # create demo users
+uv run python scripts/seed_documents.py       # load sample documents
+cd frontend && npm ci && npm run build        # build the frontend
 ```
 
 `scripts/seed_users.py` creates demo accounts for each role and department and prints the admin
@@ -183,14 +186,14 @@ Model choice is set per job in `backend/core/config.py`:
 | Writing the answer | `SYNTHESIS_MODELS` | qwen3, then gpt-oss-120b |
 
 After a model's own list, the rest of the provider cascade is tried. Set `LLM_ROLE_ROUTING=false`
-to send every call to the default model, and `LLM_FAILOVER_ON_RATE_LIMIT=false` to wait for the
-same model instead of switching, which the evaluations use.
+to send every call to the default model, and `LLM_PIN_MODEL=<model>` to send every call to one
+model and wait out its rate limits instead of switching, which the evaluations use.
 
 ## Testing
 
 ```bash
-make test       # offline: LLM calls are mocked
-make test-llm   # also runs the tests that call real models
+uv run pytest -q              # live-LLM tests are skipped unless --run-llm is passed
+uv run pytest -q --run-llm    # also runs the tests that call real models
 ```
 
 Tests never touch the development database. `tests/conftest.py` creates a separate `_test`

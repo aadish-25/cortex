@@ -59,3 +59,8 @@ Thumbs.db
 # Original uploaded documents (local development storage)
 /storage/
 !/storage/**/.gitkeep
+# Local-only helpers and one-off investigation scripts (kept on the laptop, not on GitHub)
+Makefile
+evals/run_planner_equivalence.py
+evals/run_planner_json_modes.py
+evals/data/changes_log.md
