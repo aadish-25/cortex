@@ -1,7 +1,8 @@
 # Common tasks. Evals need Docker (Postgres, Redis, Qdrant) and LLM keys in .env.
-# Set LLM_FAILOVER_ON_RATE_LIMIT=false (done below) so every eval call stays on one model.
+# EVAL_ENV pins every eval call to the model the published numbers were measured on
+# (no role routing, no failover). Run evals one at a time, not alongside the test suite.
 
-EVAL_ENV = LLM_FAILOVER_ON_RATE_LIMIT=false
+EVAL_ENV = LLM_FAILOVER_ON_RATE_LIMIT=false LLM_PIN_MODEL=groq/qwen/qwen3.8-27b
 
 .PHONY: up migrate seed test test-llm build eval-security eval-holdout eval-crag evals
 

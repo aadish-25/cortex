@@ -1,7 +1,7 @@
 from enum import Enum
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 import uuid
 
 from pydantic import BaseModel
@@ -30,6 +30,9 @@ class SQLLookupIntent(str, Enum):
 
 
 class SQLLookupClassification(BaseModel):
+    # Every field required in the schema sent to Qwen (see structured_output.flat_schema).
+    schema_require_all: ClassVar[bool] = True
+
     intent: SQLLookupIntent
     ticket_id: Optional[str] = None
     department: Optional[str] = None

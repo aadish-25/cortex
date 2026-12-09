@@ -93,3 +93,39 @@ async def test_attempts_skip_cooling_model_and_return_to_it_after_recovery(monke
     async for attempt in svc._plan_attempts(None, "planner"):
         assert attempt.model == "groq/primary"
         break
+
+
+@pytest.mark.asyncio
+async def test_pinned_model_never_fails_over_and_waits_out_its_cooldown(monkeypatch):
+    from backend.core.config import settings
+    from backend.services.orchestration import llm_service as llm_mod
+    from backend.services.orchestration.llm_service import KeyPool, LLMService
+    from backend.services.orchestration.model_health import ModelHealthRegistry
+
+    svc = LLMService()
+    svc.health = ModelHealthRegistry()
+    svc.groq_pool = KeyPool("Groq", "k1")
+    svc.openrouter_pool = KeyPool("OpenRouter", "")
+    svc.gemini_pool = KeyPool("Gemini", "")
+    monkeypatch.setattr(settings, "GROQ_MODELS", ["groq/primary", "groq/backup"])
+    monkeypatch.setattr(settings, "HELPER_MODELS", ["groq/backup"])
+    monkeypatch.setattr(settings, "LLM_PIN_MODEL", "groq/primary")
+    monkeypatch.setattr(settings, "LLM_PIN_MAX_WAITS", 3)
+
+    # Role routing and an explicit override are both ignored while pinned.
+    assert [m for _, _, m in svc._ordered_models("groq/backup", "helper")] == ["groq/primary"]
+
+    slept: list[float] = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+        svc.health = ModelHealthRegistry()  # cooldown over
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    svc.health._cool_key("groq/primary", "k1", 30, "test")
+    attempts = []
+    async for a in svc._plan_attempts(None, "helper"):
+        attempts.append(a.model)
+        break
+    assert attempts == ["groq/primary"]
+    assert len(slept) == 1

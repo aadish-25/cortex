@@ -285,6 +285,14 @@ class LLMService:
         if model and model not in by_model and model not in cascade_models():
             logger.warning("Ignoring model override %r: not in the configured provider cascade", model)
 
+        pin = settings.LLM_PIN_MODEL.strip()
+        if pin:
+            # Evals: every call goes to this one model, whatever the caller or role asks for.
+            if pin not in by_model:
+                logger.error("LLM_PIN_MODEL %r is not in the configured provider cascade", pin)
+                return []
+            return [by_model[pin]]
+
         preferred: List[str] = []
         if model and model in by_model:
             preferred.append(model)
@@ -306,7 +314,10 @@ class LLMService:
         """Yields (model, key) attempts in order, skipping cooling ones; waits only when none is ready."""
         ordered = self._ordered_models(model, role)
         tried: set[tuple[str, str]] = set()
-        waited = False
+        waited = 0
+        # A pinned model has nowhere else to go, so wait out its cooldowns (and retry its keys)
+        # several times instead of giving up after one wait.
+        max_waits = settings.LLM_PIN_MAX_WAITS if settings.LLM_PIN_MODEL.strip() else 1
         while ordered:
             progressed = False
             for idx, (provider, pool, m) in enumerate(ordered):
@@ -330,16 +341,21 @@ class LLMService:
                 for _, pool, m in ordered
                 if (untried := [k for k in pool.valid_keys if (m, k) not in tried])
             ]
-            if not waits or waited:
+            if max_waits > 1 and waited < max_waits and not waits:
+                # Pinned: every key was tried and failed; let the soonest cooldown pass, then retry all.
+                waits = [self.health.soonest_wait(m, list(pool.valid_keys)) for _, pool, m in ordered]
+                tried.clear()
+            if not waits or waited >= max_waits:
                 return
-            cap = settings.LLM_MAX_COOLDOWN_WAIT_S if settings.LLM_FAILOVER_ON_RATE_LIMIT else 120.0
+            failover = settings.LLM_FAILOVER_ON_RATE_LIMIT and max_waits == 1
+            cap = settings.LLM_MAX_COOLDOWN_WAIT_S if failover else 120.0
             wait = min(waits)
             if wait > cap:
                 logger.error("[LLM] Every model is cooling down (soonest in %.0fs); not waiting.", wait)
                 return
             logger.warning("[LLM] Every model is cooling down; waiting %.1fs for the first to recover.", wait)
-            await asyncio.sleep(wait)
-            waited = True
+            await asyncio.sleep(max(wait, 1.0) if max_waits > 1 else wait)
+            waited += 1
 
     async def _acquire_slot(self, attempt: _Attempt) -> bool:
         """Local per-model pacing. Waits briefly when another model can take the call instead."""
