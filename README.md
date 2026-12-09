@@ -12,6 +12,7 @@ stream over Server-Sent Events.
 
 - [What it does](#what-it-does)
 - [How a question is answered](#how-a-question-is-answered)
+- [Known limitation: malformed JSON from Qwen](#known-limitation-malformed-json-from-qwen)
 - [Evaluation results](#evaluation-results)
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
@@ -84,6 +85,33 @@ flowchart LR
 
 If the connection drops, the client can reconnect and replay the stream from Redis.
 
+## Known limitation: malformed JSON from Qwen
+
+Cortex asks the model for structured output in a few places, most importantly the planner, which
+returns a plan as JSON. Qwen 3.8 on Groq has no strict schema mode, so unlike gpt-oss it is not
+forced to produce valid JSON. Now and then it returns something that only looks like JSON: a
+misspelled field name, a missing bracket, or text that trails off. Groq rejects such a reply with a
+`json_validate_failed` error. On a 29-query sample, about one planner call in four failed on its
+first try before the measures below.
+
+What Cortex does about it, in order:
+
+1. **Small schema.** The model is given a flattened schema where only the fields it must fill in
+   are required, so there is less to get wrong.
+2. **Local repair.** Groq returns the rejected text with the error. Cortex fixes quotes, commas,
+   brackets, fenced or `<think>` wrappers and Qwen's native tool-call text, renames a field that is
+   a typo of a real one, and turns `"t1"` into `1`. A repaired reply is checked against the full
+   schema before it is used, and nothing is invented: text that is not recoverable stays rejected.
+3. **One retry** in plain JSON mode on the same model.
+4. **Next model.** If that also fails, the call moves to the next model in the role's list, and the
+   cooldown tracking sends later calls back to Qwen once it recovers.
+5. **Heuristic planner.** If every model fails, a rule-based planner answers so the user still gets
+   a reply.
+
+This lowers the failure rate, but it cannot remove it: only a model with enforced schemas (gpt-oss
+on Groq, or a paid provider) guarantees valid JSON. The 29-query sample is small, so treat the
+numbers as indicative. `evals/run_planner_json_modes.py` reproduces the measurement.
+
 ## Evaluation Results
 
 Datasets live in `evals/data/`. Each run writes its summary under `evals/runs/` locally; result files are not committed.
@@ -150,8 +178,8 @@ Model choice is set per job in `backend/core/config.py`:
 
 | Job | Setting | Default order |
 |---|---|---|
-| Planning and structured decisions | `PLANNER_MODELS` | gpt-oss-120b, then qwen3 |
-| Small helper calls (grading, titles, summaries) | `HELPER_MODELS` | gpt-oss-20b, then gpt-oss-120b |
+| Planning and structured decisions | `PLANNER_MODELS` | qwen3, then gpt-oss-120b |
+| Small helper calls (grading, titles, summaries) | `HELPER_MODELS` | qwen3, then gpt-oss-20b |
 | Writing the answer | `SYNTHESIS_MODELS` | qwen3, then gpt-oss-120b |
 
 After a model's own list, the rest of the provider cascade is tried. Set `LLM_ROLE_ROUTING=false`
