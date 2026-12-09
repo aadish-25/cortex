@@ -136,6 +136,7 @@ def install_cached_llm(
         temperature: float = 0.2,
         user_id: Optional[Any] = None,
         session: Optional[Any] = None,
+        role: Optional[str] = None,
     ) -> str:
         sel = model or f"cascade:{preferred_provider}"
         key = _make_cache_key("generate_text", sel, prompt, system_prompt, None, "")
@@ -155,6 +156,7 @@ def install_cached_llm(
                 result = await orig_generate_text(
                     self, prompt=prompt, system_prompt=system_prompt, model=model,
                     temperature=temperature, user_id=user_id, session=session,
+                    **({"role": role} if role else {}),
                 )
                 break
             except Exception:
@@ -162,7 +164,7 @@ def install_cached_llm(
                     raise
                 await asyncio.sleep(10 * (attempt + 1))
 
-        used_model = model or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
+        used_model = model or settings.LLM_PIN_MODEL or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
         if result:
             conn = _init_cache_db()
             try:
@@ -185,6 +187,7 @@ def install_cached_llm(
         temperature: float = 0.2,
         user_id: Optional[Any] = None,
         session: Optional[Any] = None,
+        role: Optional[str] = None,
     ):
         sel = model or f"cascade:{preferred_provider}"
         key = _make_cache_key("generate_stream", sel, prompt, system_prompt, messages, "")
@@ -202,13 +205,13 @@ def install_cached_llm(
         chunks: List[str] = []
         async for tok in orig_generate_stream(
             self, prompt=prompt, system_prompt=system_prompt, messages=messages,
-            model=model, temperature=temperature, user_id=user_id, session=session,
+            model=model, temperature=temperature, user_id=user_id, session=session, **({"role": role} if role else {}),
         ):
             chunks.append(tok)
             yield tok
 
         full = "".join(chunks)
-        used_model = model or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
+        used_model = model or settings.LLM_PIN_MODEL or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
         conn = _init_cache_db()
         try:
             conn.execute(
@@ -229,6 +232,7 @@ def install_cached_llm(
         temperature: float = 0.1,
         user_id: Optional[Any] = None,
         session: Optional[Any] = None,
+        role: Optional[str] = None,
     ):
         sel = model or f"cascade:{preferred_provider}"
         schema_str = json.dumps(response_model.model_json_schema(), sort_keys=True)
@@ -249,12 +253,12 @@ def install_cached_llm(
         for attempt in range(3):
             parsed = await orig_generate_structured(
                 self, prompt=prompt, response_model=response_model, system_prompt=system_prompt,
-                model=model, temperature=temperature, user_id=user_id, session=session,
+                model=model, temperature=temperature, user_id=user_id, session=session, **({"role": role} if role else {}),
             )
             if parsed is not None or attempt == 2:
                 break
             await asyncio.sleep(15 * (attempt + 1))
-        used_model = model or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
+        used_model = model or settings.LLM_PIN_MODEL or (settings.GEMINI_MODELS[0] if preferred_provider == "gemini" else settings.GROQ_MODELS[0])
         if parsed is not None:
             conn = _init_cache_db()
             try:
