@@ -187,7 +187,10 @@ def parse_structured_reply(raw: Optional[str], response_model: Type[T]) -> Optio
 def flat_schema(response_model: Type[BaseModel]) -> Dict[str, Any]:
     """The model's JSON schema with $defs inlined, nullable unions collapsed, and titles, defaults
     and (when the prompt already explains the fields) descriptions removed. Only fields without a
-    default stay required, so the model can leave optional fields out instead of filling each one."""
+    default stay required, so the model can leave optional fields out instead of filling each one.
+    A model with `schema_require_all = True` lists every field as required instead: small
+    classifiers whose defaults are real answers (department="Engineering", actions=[]) would
+    otherwise get those defaults whenever Qwen sends only the required core."""
     schema = response_model.model_json_schema()
     defs = schema.pop("$defs", {})
     drop = {"title", "default"}
@@ -215,4 +218,18 @@ def flat_schema(response_model: Type[BaseModel]) -> Dict[str, Any]:
                 out[k] = walk(v)
         return out
 
-    return walk(schema)
+    flat = walk(schema)
+    if getattr(response_model, "schema_require_all", False):
+        _require_all(flat)
+    return flat
+
+
+def _require_all(node: Any) -> None:
+    if isinstance(node, list):
+        for v in node:
+            _require_all(v)
+    elif isinstance(node, dict):
+        if isinstance(node.get("properties"), dict):
+            node["required"] = list(node["properties"])
+        for v in node.values():
+            _require_all(v)

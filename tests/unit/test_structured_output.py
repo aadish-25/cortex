@@ -111,3 +111,16 @@ def test_flat_schema_inlines_defs_and_keeps_only_required_core():
     assert schema["properties"]["items"]["items"]["required"] == ["id", "kind"]
     assert "title" not in str(schema)
     assert schema["properties"]["items"]["items"]["properties"]["note"]["type"] == "string"
+
+
+def test_require_all_lists_every_field_at_every_level():
+    from typing import ClassVar
+
+    class StrictPlan(Plan):
+        schema_require_all: ClassVar[bool] = True
+
+    schema = flat_schema(StrictPlan)
+    assert schema["required"] == ["standalone_query", "items"]
+    assert schema["properties"]["items"]["items"]["required"] == ["id", "kind", "note"]
+    # The default behaviour is unchanged for everything else.
+    assert flat_schema(Plan)["required"] == ["items"]

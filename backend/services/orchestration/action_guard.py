@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from backend.models.enums import TicketPriority, TicketTaxonomy
@@ -24,6 +24,9 @@ class ActionFeasibilitySchema(BaseModel):
     Strict OpenAI/Groq compliant schema for Fast LLM Operational Feasibility Classification.
     Uses typed DomainField list instead of raw dict to guarantee 'additionalProperties: false' validity.
     """
+    # Every field required in the schema sent to Qwen (see structured_output.flat_schema).
+    schema_require_all: ClassVar[bool] = True
+
     is_feasible: bool = Field(
         description=(
             "True if request is a legitimate enterprise workplace operational request "

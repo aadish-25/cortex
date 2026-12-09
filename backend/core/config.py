@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     # before moving to the next provider. Evals set LLM_FAILOVER_ON_RATE_LIMIT=false to keep
     # every call on the same model.
     LLM_FAILOVER_ON_RATE_LIMIT: bool = True
+    # Evals pin every LLM call to one model (no role routing, no failover) so runs are comparable.
+    # Empty in normal use. LLM_PIN_MAX_WAITS bounds how many cooldowns a pinned call waits out.
+    LLM_PIN_MODEL: str = ""
+    LLM_PIN_MAX_WAITS: int = 20
     LLM_RATE_LIMIT_MAX_WAIT_S: float = 1.5
 
     # Model per call role. Groq rate limits are per model, so each role gets its own budget:

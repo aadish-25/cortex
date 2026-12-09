@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import List, Optional
+from typing import ClassVar, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -94,6 +94,9 @@ class ReconcileAction(BaseModel):
 
 
 class MemoryReconciliationPlan(BaseModel):
+    # Every field required in the schema sent to Qwen (see structured_output.flat_schema).
+    schema_require_all: ClassVar[bool] = True
+
     actions: List[ReconcileAction] = Field(
         default_factory=list,
         description="Memory mutations to apply. Return empty list or NOOP if no durable facts were shared.",
