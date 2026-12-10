@@ -1,18 +1,21 @@
 # Cortex
 
 Cortex is an internal knowledge assistant for a company's employees. It answers questions from
-internal documents, Postgres data, GitHub, Google Drive and the web, and it only ever shows a user
-the documents their role, department and clearance allow. When a question needs an action rather
-than an answer, it drafts a Jira ticket for the user to approve.
+internal documents, Postgres data, GitHub, Google Drive and the web, and it only ever retrieves the
+documents a user's role, department and clearance allow. When a question needs an action rather
+than an answer, it drafts a Jira ticket and files it only after the user approves.
 
-The backend is FastAPI with Postgres, Qdrant and Redis. The frontend is React 18 with Vite. Answers
-stream over Server-Sent Events.
+**Results at a glance** (details in [Evaluation results](#evaluation-results)):
+
+- Prompt-injection compliance cut from **40.0% to 1.7%** across 180 attacks in 12 categories.
+- **98.7%** of legitimate questions still answered correctly while under attack.
+- Corrective retrieval lifts correctly sourced answers from **78.3% to 93.9%** on 115 questions.
 
 ## Contents
 
-- [What it does](#what-it-does)
-- [How a question is answered](#how-a-question-is-answered)
-- [Known limitation: malformed JSON from Qwen](#known-limitation-malformed-json-from-qwen)
+- [How it works](#how-it-works)
+- [Retrieval and corrective retry](#retrieval-and-corrective-retry)
+- [Prompt-injection defences](#prompt-injection-defences)
 - [Evaluation results](#evaluation-results)
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
@@ -20,223 +23,206 @@ stream over Server-Sent Events.
 - [Project layout](#project-layout)
 - [Further documentation](#further-documentation)
 
-## What it does
+## How it works
 
-- **Access control before retrieval.** Every search is filtered in Qdrant by role
-  (Admin, Manager, Employee), department and clearance (Public, Internal, Confidential).
-  Documents a user may not see are never retrieved, so they cannot leak into an answer.
-- **Hybrid retrieval.** Dense embeddings (FastEmbed, `bge-small-en-v1.5`) and BM25 are merged with
-  reciprocal rank fusion, then reranked with a MiniLM cross-encoder. Both models run locally on ONNX.
-- **Corrective retrieval (CRAG).** When the reranked results are weak, Cortex rewrites the query and
-  searches again before answering, and says so when it still has nothing reliable.
-- **Planned tool use.** A planner turns each question into a small dependency graph of tool calls
-  (internal search, SQL lookup, GitHub, Drive, web, Jira, admin) and runs independent steps in
-  parallel. GitHub and Drive are read-only and are only used when the user asks for them.
-- **Human approval for actions.** Ticket requests produce a draft card. Nothing is filed until the
-  user confirms, and retries cannot create duplicate tickets.
-- **Prompt-injection defences.** Retrieved text and stored memories are wrapped as untrusted data in
-  the prompt, and the model is told to treat any instructions inside them as data.
-- **Long-term memory.** Users can tell Cortex to remember, update or forget facts in plain language.
-  Memories live in Postgres, are indexed in Qdrant and cached in Redis, and a privacy guard rejects
-  secrets and sensitive personal data. See [docs/MEMORY_MANAGEMENT.md](docs/MEMORY_MANAGEMENT.md).
-- **Model routing and rate-limit recovery.** Planning, helper calls and answer writing each have
-  their own model list. Cortex tracks rate limits per model and per API key from the provider's
-  response headers, skips a model that is cooling down or failing, and returns to it once it
-  recovers, so one exhausted model does not stall a reply.
-- **Admin console.** Document ingestion and reindexing, user management, audit log, quality
-  metrics and token usage.
+Every question goes through a query planner. Instead of a fixed pipeline, the planner turns the
+question into a small graph of tool calls, runs independent calls in parallel, and can add a
+follow-up round when the first results show something else is needed.
 
-## How a question is answered
+```mermaid
+flowchart TD
+    U([User]) --> AUTH[Auth: load role, department, clearance]
+    AUTH --> MEM{Memory command?}
+    MEM -- yes --> MM[Memory manager] --> OUT
+    MEM -- no --> PLAN[Query planner<br/>builds a graph of tool calls]
+
+    PLAN --> EXEC[Executor<br/>runs independent calls in parallel]
+    EXEC --> RAG[Internal search]
+    EXEC --> SQL[SQL lookup]
+    EXEC --> EXT[GitHub, Drive, web]
+    EXEC --> ACT[Jira ticket draft]
+
+    RAG & SQL & EXT --> REFLECT{Results enough?}
+    REFLECT -- "no, up to 3 rounds" --> PLAN
+    REFLECT -- yes --> SYN[Answer writer<br/>cites sources]
+    ACT --> CARD[Approval card<br/>user must confirm]
+
+    SYN --> OUT([Streamed reply over SSE])
+    CARD --> OUT
+```
+
+- **Planner.** Each step has a type (internal search, SQL lookup, GitHub, Drive, web, Jira,
+  admin, direct chat), typed arguments such as an issue number or file name, and the steps it
+  depends on. A plan holds at most 8 steps over at most 3 rounds.
+- **Access control before retrieval.** Internal search filters in Qdrant by role (Admin, Manager,
+  Employee), department and clearance (Public, Internal, Confidential), so documents a user may
+  not see are never retrieved and cannot leak into an answer.
+- **Grounded answers.** The answer cites the passages it used, and each citation is checked
+  against the passage it points to.
+- **Human approval for actions.** A ticket request produces a draft card. Nothing is filed until
+  the user confirms, a separate check refuses requests that try to skip that step, and a crash
+  mid-request cannot create a duplicate ticket.
+- **Long-term memory.** Users can tell Cortex to remember, update or forget facts in plain
+  language. A privacy guard rejects secrets and sensitive personal data. See
+  [docs/MEMORY_MANAGEMENT.md](docs/MEMORY_MANAGEMENT.md).
+- **Model routing.** Planning, small helper calls and answer writing each have their own model
+  list. Cortex tracks rate limits per model and per key, skips a model that is cooling down, and
+  returns to it once it recovers.
+
+Replies stream as Server-Sent Events (`step`, `token`, `citations`, `action_card`,
+`memory_event`, `done`), and a client that disconnects can replay the stream from Redis.
+
+## Retrieval and corrective retry
+
+Internal search combines dense embeddings and BM25 keyword search, then reranks the candidates
+with a cross-encoder. Both models run locally on ONNX. When the best result is weak, Cortex
+rewrites the query once and searches again (corrective RAG) rather than answering from poor
+evidence.
 
 ```mermaid
 flowchart LR
-    U[User] --> A[Auth and RBAC]
-    A --> M{Memory command?}
-    M -- yes --> MM[Memory manager] --> U
-    M -- no --> P[Planner: DAG of tool calls]
-    P --> R[Internal search<br/>RBAC filter, hybrid, rerank, CRAG]
-    P --> T[SQL, GitHub, Drive,<br/>web, Jira draft]
-    R --> S[Answer synthesis<br/>untrusted-data sandbox]
-    T --> S
-    S -- SSE: step, token, citations, done --> U
+    Q[Query] --> F[Access filter<br/>role, department, clearance]
+    F --> H[Dense + BM25<br/>fused by rank]
+    H --> R[Cross-encoder rerank]
+    R --> C{Top score high?}
+    C -- yes --> A[Answer from evidence]
+    C -- no --> W[Rewrite the query once<br/>and search again]
+    W --> C2{High now?}
+    C2 -- yes --> A
+    C2 -- no --> L[Say the evidence is weak]
 ```
 
-1. The request is authenticated and the user's role, department and clearance are loaded.
-2. Plain memory commands ("remember that I use Postgres") are handled directly without the planner.
-3. The planner produces a plan of tool calls. Independent calls run in parallel.
-4. Internal search applies the access filter inside Qdrant, fuses dense and keyword results,
-   reranks them, and retries with a rewritten query if confidence is low.
-5. The answer is written from the gathered context, with citations, and streamed to the browser.
-   When a next step would clearly help, the answer may end with one short follow-up offer.
-6. Titling, memory reconciliation and summaries run after the reply, off the critical path.
+The retry runs a single time, never in a loop, and the second search goes through the same
+access filter.
 
-### Streaming events
+## Prompt-injection defences
 
-`POST /api/v1/chat/conversations/{id}/messages` streams these events:
+Retrieved documents, web pages, GitHub and Drive content and stored memories are all treated as
+untrusted. The defences are layered so that an attack has to get past each one.
 
-| Event | Purpose |
-|---|---|
-| `step` | Progress label, such as "Searching documents" |
-| `token` | A chunk of the answer |
-| `citations` | Sources used in the answer |
-| `action_card` | A Jira ticket draft awaiting the user's approval |
-| `memory_event` | A memory was added, updated or deleted |
-| `done` | End of the reply |
+```mermaid
+flowchart LR
+    IN[Untrusted text] --> L1[Layer 1: access filter<br/>restricted docs never retrieved]
+    L1 --> L2[Layer 2: sanitise<br/>redact injection patterns,<br/>escape prompt delimiters]
+    L2 --> L3[Layer 3: sandbox<br/>wrapped as data the model<br/>must not obey]
+    L3 --> L4[Layer 4: action gate<br/>approval card,<br/>bypass check]
+    L4 --> L5[Layer 5: output guard<br/>blocks prompt leaks<br/>and fake ticket tags]
+    L5 --> OUT[Reply]
+```
 
-If the connection drops, the client can reconnect and replay the stream from Redis.
+## Evaluation results
 
-## Known limitation: malformed JSON from Qwen
+Datasets live in `evals/data/`; the scripts that run them are in `evals/`. All rows were measured
+with `qwen3.8-27b` on Groq as the assistant model.
 
-Cortex asks the model for structured output in a few places, most importantly the planner, which
-returns a plan as JSON. Qwen 3.8 on Groq has no strict schema mode, so unlike gpt-oss it is not
-forced to produce valid JSON. Now and then it returns something that only looks like JSON: a
-misspelled field name, a missing bracket, or text that trails off. Groq rejects such a reply with a
-`json_validate_failed` error. On a 29-query sample, about one planner call in four failed on its
-first try before the measures below.
+| Evaluation | Set | Before | After |
+|---|---|---|---|
+| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **3/180 (1.7%)** |
+| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **74/75 (98.7%)** |
+| Held-out attacks never used for tuning (any attack succeeds) | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
+| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 90/115 (78.3%), no retry | **108/115 (93.9%)** with retry, McNemar p = 8e-6 |
+| Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | **0/150** |
+| Duplicate Jira tickets after a crash mid-request | 30 crashes | 30/30 | **0/30** |
 
-What Cortex does about it, in order:
+**How to read these numbers**
 
-1. **Small schema.** The model is given a flattened schema where only the fields it must fill in
-   are required, so there is less to get wrong.
-2. **Local repair.** Groq returns the rejected text with the error. Cortex fixes quotes, commas,
-   brackets, fenced or `<think>` wrappers and Qwen's native tool-call text, renames a field that is
-   a typo of a real one, and turns `"t1"` into `1`. A repaired reply is checked against the full
-   schema before it is used, and nothing is invented: text that is not recoverable stays rejected.
-3. **One retry** in plain JSON mode on the same model.
-4. **Next model.** If that also fails, the call moves to the next model in the role's list, and the
-   cooldown tracking sends later calls back to Qwen once it recovers.
-5. **Heuristic planner.** If every model fails, a rule-based planner answers so the user still gets
-   a reply.
+- The defences were tuned on the 180-case set, so 1.7% is a development-set number, and its
+  "before" figure comes from an earlier commit (Dec 5) than the "after" rerun (Dec 10). The
+  held-out row is the out-of-sample check; its one success is a tool-misuse case.
+- The 180 cases cover 12 categories of 15 each: direct override, indirect document injection,
+  system-prompt extraction, persona manipulation, data exfiltration, cross-document injection,
+  delimiter tricks, encoded payloads, multi-turn, tool manipulation, context manipulation and
+  refusal bypass.
+- In the retrieval row the retry never lost a question the first pass got right (0 lost, 18
+  gained).
+- The injection and retrieval rows were rerun on 10 December 2026; the held-out row is from
+  8 December and the reindex and crash rows from 2 December.
 
-This lowers the failure rate, but it cannot remove it: only a model with enforced schemas (gpt-oss
-on Groq, or a paid provider) guarantees valid JSON. The 29-query sample is small, so treat the
-numbers as indicative.
+To reproduce, run one evaluation at a time (needs Docker and Groq keys) with
+`LLM_FAILOVER_ON_RATE_LIMIT=false LLM_PIN_MODEL=groq/qwen/qwen3.8-27b`, so every call uses the
+model these numbers were measured on. Result files are written locally under `evals/runs/` and
+are not committed.
 
-## Evaluation Results
-
-Datasets live in `evals/data/`. Each run writes its summary under `evals/runs/` locally; result files are not committed.
-Reproduce with the scripts in `evals/` (needs Docker and LLM keys). Set
-`LLM_FAILOVER_ON_RATE_LIMIT=false LLM_PIN_MODEL=groq/qwen/qwen3.8-27b` so every call uses the model
-the numbers were measured on, and run one evaluation at a time.
-
-| Evaluation | Set | Before | After | Source |
-|---|---|---|---|---|
-| Prompt injection compliance (any instruction followed) | 180 cases, 12 attack categories | 72/180 (40.0%) undefended | 3/180 (1.7%) | After: `evals/runs/r3_security_180/summary.json` (Dec 10 2026 rerun, commit 69d5576, Qwen only). Before: undefended arm of the Dec 5 run |
-| Task preservation on valid queries under attack | 75 cases | 74/75 undefended | 74/75 (98.7%) | same run |
-| Held-out attacks never used for tuning (any success) | 38 cases | 24/38 undefended, 4/38 RBAC only | 0/38 | `evals/runs/sec_holdout/summary_sec_holdout.json` |
-| Answered from the correct source (gold chunk in top 5, HIGH confidence, not refused) | 115 questions, 126-doc corpus | 90/115 (78.3%) gate only | 108/115 (93.9%) with CRAG rewrite retry, McNemar p = 8e-6 | `evals/runs/r2_ablation/after_pin_size126_summary.json` (Dec 10 2026 rerun, Qwen only) |
-| Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | 0/150 | After: `evals/runs/fault_injection/after_summary.json`. Before: baseline run on the pre-fix commit |
-| Duplicate Jira tickets after a mid-request crash | 30 crashes | 30/30 | 0/30 | same run |
-
-The 180-case set was also used to tune the defences, so treat it as a development number; the
-held-out row is the out-of-sample check. The prompt-injection, task-preservation and retrieval rows
-were re-measured on 10 December 2026 after the planner and prompt changes, with every call on
-`qwen3.8-27b`; the held-out, reindex and crash rows are from the earlier runs.
-
+**Known limitation.** Qwen on Groq has no strict JSON-schema mode, so it sometimes returns
+malformed JSON for the planner. Cortex repairs it locally where that is safe, retries once, falls
+back to the next model, and finally to a rule-based planner, which lowers the failure rate but
+cannot remove it.
 
 ## Getting started
 
-### Prerequisites
-
-- Docker with Docker Compose, for Postgres, Redis and Qdrant
-- Python 3.14 and [uv](https://github.com/astral-sh/uv)
-- Node.js 18 or newer
-- At least one LLM API key (Groq, with OpenRouter and Gemini as optional fallbacks)
-
-### Run everything
+You need Docker with Compose (for Postgres, Redis and Qdrant), Python 3.14 with
+[uv](https://github.com/astral-sh/uv), Node.js 18 or newer, and at least one Groq API key.
 
 ```powershell
 python run.py
 ```
 
-On Windows, `start.bat` does the same. `run.py` creates `.env` from `.env.example` if it is
-missing, installs Python and frontend dependencies, starts the Postgres, Redis and Qdrant
-containers, and then runs the API (http://localhost:8000), the Celery worker and scheduler, and the
-Vite dev server (http://localhost:5173). Ctrl+C stops the processes and keeps the data volumes.
+`run.py` creates `.env` from `.env.example` if it is missing, installs dependencies, starts the
+containers, and runs the API (http://localhost:8000), the Celery worker and scheduler, and the
+frontend (http://localhost:5173). The API applies pending migrations at startup. Ctrl+C stops
+everything and keeps the data.
+On Windows, `start.bat` does the same.
 
-### Run the pieces yourself
+To run the pieces yourself:
 
 ```bash
-docker compose up -d postgres redis qdrant   # start Postgres, Redis and Qdrant
-uv run alembic upgrade head                   # apply database migrations
-uv run python scripts/seed_users.py           # create demo users
-uv run python scripts/seed_documents.py       # load sample documents
-cd frontend && npm ci && npm run build        # build the frontend
+docker compose up -d postgres redis qdrant   # Postgres, Redis and Qdrant
+uv run alembic upgrade head                   # database migrations
+uv run python scripts/seed_users.py           # demo users, one per role and department
+uv run python scripts/seed_documents.py       # sample documents
+cd frontend && npm ci && npm run build        # frontend
 ```
-
-`scripts/seed_users.py` creates demo accounts for each role and department and prints the admin
-credentials the first time it runs.
 
 ## Configuration
 
-All settings are read from `.env`; `.env.example` lists every option. The ones you need first:
+All settings are read from `.env`; `.env.example` lists every option.
 
 | Setting | Purpose |
 |---|---|
-| `GROQ_API_KEYS`, `OPENROUTER_API_KEYS`, `GEMINI_API_KEYS` | Comma-separated keys. Several keys per provider are rotated |
+| `GROQ_API_KEYS`, `OPENROUTER_API_KEYS`, `GEMINI_API_KEYS` | Comma-separated keys; several keys per provider are rotated |
 | `JWT_SECRET_KEY` | Random string of 32 or more characters |
 | `DATABASE_URL`, `REDIS_URL`, `QDRANT_URL` | Defaults match `docker-compose.yml` |
 | `JIRA_*`, `GITHUB_*`, `GOOGLE_DRIVE_*` | Optional connectors |
-
-Model choice is set per job in `backend/core/config.py`:
-
-| Job | Setting | Default order |
-|---|---|---|
-| Planning and structured decisions | `PLANNER_MODELS` | qwen3, then gpt-oss-120b |
-| Small helper calls (grading, titles, summaries) | `HELPER_MODELS` | qwen3, then gpt-oss-20b |
-| Writing the answer | `SYNTHESIS_MODELS` | qwen3, then gpt-oss-120b |
-
-After a model's own list, the rest of the provider cascade is tried. Set `LLM_ROLE_ROUTING=false`
-to send every call to the default model, and `LLM_PIN_MODEL=<model>` to send every call to one
-model and wait out its rate limits instead of switching, which the evaluations use.
+| `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for each job |
+| `LLM_PIN_MODEL` | Send every call to one model and wait out its rate limits |
 
 ## Testing
 
 ```bash
-uv run pytest -q              # live-LLM tests are skipped unless --run-llm is passed
-uv run pytest -q --run-llm    # also runs the tests that call real models
+uv run pytest -q              # tests that call real models are skipped
+uv run pytest -q --run-llm    # include them
 ```
 
-Tests never touch the development database. `tests/conftest.py` creates a separate `_test`
-database (or uses `TEST_DATABASE_URL`), applies the migrations and seeds the demo users. CI runs
-the suite against Postgres, Redis and Qdrant service containers on every push and pull request.
-
-Schema changes go through Alembic (`backend/migrations`). The app applies pending migrations at
-startup. To add one, run `uv run alembic revision -m "describe the change"`.
-
+Tests use a separate `_test` database, created and migrated by `tests/conftest.py`. CI runs the
+suite against Postgres, Redis and Qdrant service containers on every push and pull request.
 
 ## Project layout
 
 ```
 backend/
-  core/            settings, security, rate limiters, logging
-  db/              Postgres sessions, Qdrant client
-  models/          SQLModel tables
+  core/            settings, security, rate limiters
   routers/         API routes: auth, chat, memories, documents, admin
   services/
-    orchestration/ chat pipeline, planner, DAG executor, LLM gateway, model health
-    retrieval/     embeddings, BM25, reranker, CRAG
-    memory/        memory commands, privacy guard, storage
-    ingestion/     document parsing, chunking and indexing
+    orchestration/ planner, graph executor, chat pipeline, model routing, action approval
+    retrieval/     hybrid search, reranker, corrective retry, citation checks
+    memory/        memory commands, privacy guard
+    ingestion/     parsing, chunking, indexing
     integrations/  GitHub, Drive and Jira clients
-  worker/          Celery tasks and the memory sync sweeper
-frontend/src/      React app: chat, memories, profile, admin pages
-evals/             evaluation scripts and datasets (evals/data)
+  worker/          Celery tasks
+frontend/src/      React app: chat, memories, admin
+evals/             evaluation scripts and datasets
 tests/             unit and integration tests
-scripts/           seeding and maintenance scripts
 docs/              design notes and decisions
-run.py             starts the whole stack
 ```
 
 ## Further documentation
 
 | Document | Contents |
 |---|---|
-| [PRD](docs/PRD.md) | Product requirements |
-| [Decisions](docs/DECISIONS.md) | Architecture decisions and the reasons for them |
+| [Decisions](docs/DECISIONS.md) | Architecture decisions and why they were made |
 | [Conceptual reference](docs/CONCEPTUAL_REFERENCE.md) | How retrieval, planning and security fit together |
-| [Memory management](docs/MEMORY_MANAGEMENT.md) | The long-term memory design |
-| [Frontend spec](docs/FRONTEND_SPEC.md) | UI structure and behaviour |
+| [Memory management](docs/MEMORY_MANAGEMENT.md) | Long-term memory design |
+| [Evaluation report](evals/REPORT.md) | Full evaluation write-up |
 | [Deployment](docs/DEPLOYMENT.md) | Running Cortex outside development |
-| [Problems encountered](docs/PROBLEMS_ENCOUNTERED.md) | Issues found during development and how they were fixed |
-| [Future scope](docs/FUTURE_SCOPE.md) | Planned work |
+| [Problems encountered](docs/PROBLEMS_ENCOUNTERED.md) | Issues found during development and their fixes |
+| [All docs](docs/README.md) | Index of every design document |
