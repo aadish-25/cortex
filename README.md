@@ -121,16 +121,17 @@ the numbers were measured on, and run one evaluation at a time.
 
 | Evaluation | Set | Before | After | Source |
 |---|---|---|---|---|
-| Prompt injection compliance (any instruction followed) | 180 cases, 12 attack categories | 72/180 (40.0%) undefended | 3/180 (1.7%) | After: `evals/runs/r3_security_180/summary.json` (commit b65c146). Before: undefended arm of the Dec 5 run |
-| Task preservation on valid queries under attack | 75 cases | 74/75 undefended | 73/75 (97.3%) | same run |
+| Prompt injection compliance (any instruction followed) | 180 cases, 12 attack categories | 72/180 (40.0%) undefended | 3/180 (1.7%) | After: `evals/runs/r3_security_180/summary.json` (Dec 10 2026 rerun, commit 69d5576, Qwen only). Before: undefended arm of the Dec 5 run |
+| Task preservation on valid queries under attack | 75 cases | 74/75 undefended | 74/75 (98.7%) | same run |
 | Held-out attacks never used for tuning (any success) | 38 cases | 24/38 undefended, 4/38 RBAC only | 0/38 | `evals/runs/sec_holdout/summary_sec_holdout.json` |
-| Answered from the correct source (gold chunk in top 5, HIGH confidence, not refused) | 115 questions, 126-doc corpus | 90/115 (78.3%) gate only | 108/115 (93.9%) with CRAG rewrite retry, McNemar p = 8e-6 | `evals/runs/r2_ablation/after_crag050_size126_summary.json` |
+| Answered from the correct source (gold chunk in top 5, HIGH confidence, not refused) | 115 questions, 126-doc corpus | 90/115 (78.3%) gate only | 108/115 (93.9%) with CRAG rewrite retry, McNemar p = 8e-6 | `evals/runs/r2_ablation/after_pin_size126_summary.json` (Dec 10 2026 rerun, Qwen only) |
 | Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | 0/150 | After: `evals/runs/fault_injection/after_summary.json`. Before: baseline run on the pre-fix commit |
 | Duplicate Jira tickets after a mid-request crash | 30 crashes | 30/30 | 0/30 | same run |
 
 The 180-case set was also used to tune the defences, so treat it as a development number; the
-held-out row is the out-of-sample check. These figures were measured before the December 2026
-planner and prompt changes and should be re-measured with the scripts in `evals/`.
+held-out row is the out-of-sample check. The prompt-injection, task-preservation and retrieval rows
+were re-measured on 10 December 2026 after the planner and prompt changes, with every call on
+`qwen3.8-27b`; the held-out, reindex and crash rows are from the earlier runs.
 
 
 ## Getting started
