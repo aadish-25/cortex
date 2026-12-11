@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import uuid
 
 from qdrant_client import QdrantClient
-from sqlalchemy import func
+from sqlalchemy import update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, or_, select
 
@@ -53,11 +53,37 @@ class MemoryStore:
     async def get_active_non_pref_count(self, session: AsyncSession, user_id: uuid.UUID) -> int:
         return await get_cached_active_non_pref_count(session, user_id)
 
-    async def _upsert_qdrant_point(self, client: Optional[QdrantClient], memory: UserMemory) -> bool:
+    async def upsert_point(self, client: Optional[QdrantClient], memory: UserMemory) -> bool:
+        """Writes one memory's vector to Qdrant. Used by writes here and by the sync sweeper."""
         return await upsert_qdrant_memory_point(client, self.collection_name, memory)
 
-    async def _delete_qdrant_points(self, client: Optional[QdrantClient], point_ids: Sequence[str]) -> bool:
+    async def delete_points(self, client: Optional[QdrantClient], point_ids: Sequence[str]) -> bool:
+        """Removes memory vectors from Qdrant. Used by deletes here and by the sync sweeper."""
         return await delete_qdrant_memory_points(client, self.collection_name, point_ids)
+
+    # Old private names, kept so nothing outside breaks.
+    _upsert_qdrant_point = upsert_point
+    _delete_qdrant_points = delete_points
+
+    async def detach_conversation(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        message_ids: Sequence[uuid.UUID] = (),
+    ) -> None:
+        """Clears memory links to a conversation that is about to be deleted. Memories stay;
+        only their source pointers go. Does not commit: it joins the caller's transaction."""
+        await session.execute(
+            update(UserMemory)
+            .where(UserMemory.source_conversation_id == conversation_id)
+            .values(source_conversation_id=None)
+        )
+        if message_ids:
+            await session.execute(
+                update(UserMemory)
+                .where(UserMemory.source_message_id.in_(list(message_ids)))
+                .values(source_message_id=None)
+            )
 
     async def create_memory(
         self,
