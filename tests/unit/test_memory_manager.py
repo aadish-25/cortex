@@ -658,7 +658,7 @@ async def test_answer_style_goes_to_response_style_not_memories(manager, mem_qdr
     user = await _make_user("Meera")
     async with async_session() as session:
         decision = TurnMemoryDecision(
-            style_update=ResponseStyleUpdate(format="bullets", length="detailed"),
+            style_update=ResponseStyleUpdate(format="bullets", length="detailed", applies_from_now_on=True),
             is_pure_memory_command=True,
         )
         with _llm(decision):

@@ -112,7 +112,9 @@ is_pure_memory_command=false.
 
 1. style_update: how the user wants answers written (length, bullets or prose, tone, small format
    wishes such as "include code examples"). Fill it only when the user says they want this from now
-   on, including slang or typos ("i like bullet points in asnwer"). Every field is "unchanged"
+   on, including slang or typos ("i like bullet points in asnwer"). Set applies_from_now_on=true only
+   for a lasting wish. A one-word follow-up such as "detailed" or "shorter" right after an answer,
+   or "give the last one in detail", is about that one answer: applies_from_now_on=false. Every field is "unchanged"
    unless the user asked for that exact change: "i want bullets" changes format only. A word count
    for one question ("in 120 words") is not a length preference. Never infer tone from how the user
    writes ("yo", "hi kese ho" is not a tone request). If the asked style equals the Current Answer
