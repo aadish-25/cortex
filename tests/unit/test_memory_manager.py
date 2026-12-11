@@ -189,9 +189,20 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         m_personal = await manager.store.create_memory(session, mem_qdrant, user.id, "Lives near Indiranagar.", "general")
         m_proj = await manager.store.create_memory(session, mem_qdrant, user.id, "Building Cortex AI assistant.", "project_context")
 
-        # Scenario 4: Forget coding preferences
-        plan_cat = ExplicitMemoryCommandPlan(
+        # A category with no memory ids never wipes the category: it asks which ones to delete.
+        plan_cat_only = ExplicitMemoryCommandPlan(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, category="preference")],
+            is_pure_memory_command=True,
+        )
+        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
+             patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_cat_only)):
+            res_guard = await manager.handle_explicit_command(session, mem_qdrant, user, "Forget my coding preferences.")
+        assert res_guard.deleted == []
+        assert res_guard.clarification_question is not None
+
+        # Scenario 4: Forget coding preferences (the parser names the matching memory ids)
+        plan_cat = ExplicitMemoryCommandPlan(
+            operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(m_pref.id)], category="preference")],
             is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
