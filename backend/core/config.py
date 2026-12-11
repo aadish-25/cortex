@@ -121,6 +121,12 @@ class Settings(BaseSettings):
     # When every model is cooling down, wait at most this long for the first one to recover.
     LLM_MAX_COOLDOWN_WAIT_S: float = 6.0
 
+    # LLM call log (logs/general/llm_calls.log). Off by default: prompts carry confidential
+    # document text and personal data. Metadata (model, tokens, latency, cost) is always logged.
+    LOG_LLM_PROMPTS: bool = False
+    LLM_LOG_MAX_BYTES: int = 5_000_000
+    LLM_LOG_BACKUP_COUNT: int = 3
+
     # Account and abuse limits
     # Onboarding password for new accounts. Required, and set only in .env (never in code or git):
     # every API except change-password, /auth/me and logout refuses a user still on it.

@@ -9,7 +9,7 @@ import httpx
 from backend.core.config import settings
 from backend.core.logging_config import is_test_environment
 from backend.core.rate_limiter import rate_limiter
-from backend.models.enums import TicketPriority, TicketTaxonomy
+from backend.models.enums import Role, TicketPriority, TicketTaxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -497,13 +497,31 @@ class JiraService:
             }
         return await self._make_request("GET", f"/rest/api/3/issue/{issue_key_or_id}")
 
-    async def get_issue_details(self, issue_key_or_id: str) -> Dict[str, Any]:
-        """Retrieves normalized summary, plain-text description, status, and project metadata for a Jira key."""
+    @staticmethod
+    def can_read_project(user: Any, project_key: str) -> bool:
+        """
+        Fail-closed read check: admins read everything; anyone else only reads the Jira project
+        mapped to their own department. A project with no department mapping is denied.
+        """
+        if getattr(user, "role", None) == Role.ADMIN:
+            return True
+        user_project = DEPARTMENT_PROJECT_MAP.get((getattr(user, "department", "") or "").strip().lower())
+        return bool(user_project) and user_project == (project_key or "").strip().upper()
+
+    async def get_issue_details(self, issue_key_or_id: str, user: Any) -> Dict[str, Any]:
+        """
+        Retrieves normalized summary, plain-text description, status, and project metadata for a
+        Jira key, after checking that `user` may read that project (see can_read_project).
+        """
         clean_key = (issue_key_or_id or "").strip().upper()
         if not clean_key:
             return {"status": "ERROR", "message": "Missing Jira ticket key."}
 
-        project_dept_map = {"ENG": "Engineering", "HRSD": "HR", "FNA": "Finance"}
+        # Refuse before calling Jira when the key's own project prefix is already off-limits.
+        if not self.can_read_project(user, clean_key.split("-", 1)[0]):
+            return {"status": "ACCESS_DENIED", "message": f"You do not have permission to view Jira ticket {clean_key}."}
+
+        project_dept_map = {project: dept for dept, project in (("Engineering", "ENG"), ("HR", "HRSD"), ("Finance", "FNA"))}
         if not self.is_configured:
             if is_test_environment():
                 raw = await self.get_issue(clean_key)
@@ -516,7 +534,7 @@ class JiraService:
                 logger.warning("Jira get_issue_details(%s) failed: %s", clean_key, exc)
                 return {
                     "status": "ERROR",
-                    "message": f"Jira ticket {clean_key} could not be retrieved ({str(exc)}).",
+                    "message": f"Jira ticket {clean_key} could not be retrieved.",
                 }
 
         fields = raw.get("fields") or {}
@@ -525,6 +543,9 @@ class JiraService:
         status_name = str((fields.get("status") or {}).get("name") or "Unknown").strip()
         key = str(raw.get("key") or clean_key).strip().upper()
         project_key = str((fields.get("project") or {}).get("key") or key.split("-", 1)[0]).strip().upper()
+        if not self.can_read_project(user, project_key):
+            # The issue moved or the key was an alias: check the project Jira actually reports.
+            return {"status": "ACCESS_DENIED", "message": f"You do not have permission to view Jira ticket {key}."}
         return {
             "status": "SUCCESS",
             "key": key,
