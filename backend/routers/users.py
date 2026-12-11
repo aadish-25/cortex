@@ -9,7 +9,7 @@ from sqlalchemy import case, func
 from sqlmodel import and_, col, or_, select
 
 from backend.core.config import settings
-from backend.core.security import get_current_user, hash_password, is_default_password_text, require_user_manager
+from backend.core.security import get_current_user, hash_password, is_default_password_text, require_default_organization_password, require_user_manager
 from backend.db.database import get_db
 from backend.models.enums import AuditCategory, Role
 from backend.models.user import User, UserCreate, UserRead, UserUpdate
@@ -44,7 +44,7 @@ async def create_user(
 
     # 2. Hash standard default organization password securely (enforcing company onboarding password)
     # Administrators are not allowed to choose custom passwords for employees; standard default is strictly enforced
-    hashed_pwd = await asyncio.to_thread(hash_password, settings.DEFAULT_ORGANIZATION_PASSWORD)
+    hashed_pwd = await asyncio.to_thread(hash_password, require_default_organization_password())
 
     # 3. Create user entity
     new_user = User(
@@ -291,7 +291,7 @@ async def update_user(
     if is_activating_applicant:
         # An approved applicant always starts on the organization default password (from .env) and
         # must change it on first login; the admin never chooses or sees it in the request.
-        user.hashed_password = await asyncio.to_thread(hash_password, settings.DEFAULT_ORGANIZATION_PASSWORD)
+        user.hashed_password = await asyncio.to_thread(hash_password, require_default_organization_password())
     elif payload.password:
         if admin_user.id != user.id:
             raise HTTPException(
