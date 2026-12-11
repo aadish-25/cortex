@@ -39,7 +39,7 @@ class UserCreate(SQLModel):
     name: str
     username: str
     email: str
-    password: Optional[str] = "REDACTED_DEFAULT_PASSWORD"
+    password: Optional[str] = None  # ignored: new accounts always get the .env default password
     job_title: str
     role: Role = Role.EMPLOYEE
     department: str

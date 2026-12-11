@@ -169,6 +169,7 @@ async def test_dag_strict_context_isolation():
         assert "₹2,500" in output["derived_context"]
 
 
+@pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)
 @pytest.mark.asyncio
 async def test_dag_orchestrator_end_to_end_execution():
     """

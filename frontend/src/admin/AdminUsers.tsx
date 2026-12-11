@@ -23,7 +23,6 @@ const emptyApplicantForm = {
   personal_email: '',
   email: '',
   username: '',
-  password: 'REDACTED_DEFAULT_PASSWORD',
   job_title: '',
   role: 'Employee',
   department: 'Engineering',
@@ -159,7 +158,6 @@ export function AdminUsers() {
         personal_email: user.email,
         email: suggestedEmail,
         username: suggestedUsername,
-        password: 'REDACTED_DEFAULT_PASSWORD',
         job_title: '',
         role: 'Employee',
         department: 'Engineering',
@@ -175,7 +173,9 @@ export function AdminUsers() {
     setError('')
     try {
       if (modal === 'create') {
-        const createPayload = { ...form, password: 'REDACTED_DEFAULT_PASSWORD' }
+        // The server assigns the organization default password from its .env; none is sent from here.
+        const createPayload: Record<string, unknown> = { ...form }
+        delete createPayload.password
         await api('/api/v1/users/', { method: 'POST', body: JSON.stringify(createPayload) })
         setToast('User created.')
       } else if (modal === 'edit' && selected) {
@@ -215,7 +215,6 @@ export function AdminUsers() {
         department: applicantForm.department,
         role: applicantForm.role,
         clearance_level: applicantForm.clearance_level,
-        password: applicantForm.password,
         is_active: true,
       }
       await api(`/api/v1/users/${selected.id}`, { method: 'PATCH', body: JSON.stringify(payload) })
@@ -550,7 +549,7 @@ export function AdminUsers() {
                       <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--primary)', background: 'var(--primary-soft)', padding: '2px 8px', borderRadius: 4 }}>ENFORCED BY POLICY</span>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                      <code style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', background: 'var(--surface)', padding: '4px 10px', borderRadius: 6, border: '1px solid var(--border)' }}>REDACTED_DEFAULT_PASSWORD</code>
+                      <span style={{ fontSize: 13, color: 'var(--text)' }}>The organization default password (set by your server admin in <code>.env</code>)</span>
                     </div>
                     <small style={{ display: 'block', marginTop: 6, color: 'var(--muted)', fontSize: 11, lineHeight: 1.4 }}>
                       🔒 <strong>Password security policy:</strong> Administrators cannot change or customize employee passwords. All new accounts are provisioned with the standard default password, and the employee is strictly required to set their own personal password upon initial sign-in.
@@ -676,7 +675,7 @@ export function AdminUsers() {
                 {modal === 'create' ? (
                   <>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                      <code style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)', background: 'var(--surface)', padding: '4px 10px', borderRadius: 6, border: '1px solid var(--border)' }}>REDACTED_DEFAULT_PASSWORD</code>
+                      <span style={{ fontSize: 13, color: 'var(--text)' }}>The organization default password (set by your server admin in <code>.env</code>)</span>
                     </div>
                     <small style={{ display: 'block', marginTop: 6, color: 'var(--muted)', fontSize: 11, lineHeight: 1.4 }}>
                       🔒 <strong>Standard policy:</strong> All new accounts are provisioned with the organization default password. The employee will be prompted to choose their own personal password on first login.

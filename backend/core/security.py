@@ -47,23 +47,41 @@ def burn_password_check(plain_password: str) -> None:
 
 
 DEFAULT_ORGANIZATION_PASSWORD = settings.DEFAULT_ORGANIZATION_PASSWORD
-DEFAULT_ORGANIZATION_PASSWORDS = {DEFAULT_ORGANIZATION_PASSWORD}
+DEFAULT_ORGANIZATION_PASSWORDS = frozenset(
+    {DEFAULT_ORGANIZATION_PASSWORD}
+    | {p.strip() for p in settings.RETIRED_DEFAULT_PASSWORDS.split(",") if p.strip()}
+)
+_DEFAULT_PASSWORDS_LOWER = frozenset(p.lower() for p in DEFAULT_ORGANIZATION_PASSWORDS)
 
-# Thread-safe in-memory cache of default password verification results.
+# Paths a user on a default password may still call: enough to see who they are, change the
+# password and sign out. Everything else answers 403 until the password is changed.
+PASSWORD_CHANGE_EXEMPT_PATHS = frozenset({
+    "/api/v1/auth/me",
+    "/api/v1/auth/change-password",
+    "/api/v1/auth/logout",
+})
+PASSWORD_CHANGE_REQUIRED_DETAIL = "password_change_required"
+
+# In-memory cache of "is this hash a default password" (bcrypt is ~250 ms per check).
 # Key: hashed_password (str), Value: is_default (bool)
 _DEFAULT_PASSWORD_CACHE: dict[str, bool] = {}
 
 
+def is_default_password_text(plain_password: str) -> bool:
+    """True when a plain-text password is the current or a retired organization default."""
+    return (plain_password or "").strip().lower() in _DEFAULT_PASSWORDS_LOWER
+
+
 def record_password_default_status(hashed_password: str, is_default: bool) -> None:
-    """Explicitly cache whether a password hash corresponds to the default company password."""
+    """Explicitly cache whether a password hash corresponds to a default company password."""
     if hashed_password:
         _DEFAULT_PASSWORD_CACHE[hashed_password] = is_default
 
 
 def is_default_password(hashed_password: str) -> bool:
     """
-    Return True if the user's password matches the company default password ('REDACTED_DEFAULT_PASSWORD').
-    Uses in-memory cache when available to eliminate redundant bcrypt CPU overhead.
+    Return True if the hash matches the current or a retired organization default password.
+    Blocking (bcrypt); async callers use is_default_password_async.
     """
     if not hashed_password:
         return False
@@ -71,20 +89,21 @@ def is_default_password(hashed_password: str) -> bool:
     if cached is not None:
         return cached
 
-    try:
-        is_default = verify_password(DEFAULT_ORGANIZATION_PASSWORD, hashed_password)
-    except Exception:
-        is_default = False
+    is_default = False
+    for candidate in DEFAULT_ORGANIZATION_PASSWORDS:
+        try:
+            if verify_password(candidate, hashed_password):
+                is_default = True
+                break
+        except Exception:
+            continue
 
     _DEFAULT_PASSWORD_CACHE[hashed_password] = is_default
     return is_default
 
 
 async def is_default_password_async(hashed_password: str) -> bool:
-    """
-    Asynchronously verify default password status. If uncached, executes bcrypt in a worker
-    thread via asyncio.to_thread so it never blocks the FastAPI main asyncio event loop.
-    """
+    """Same as is_default_password, with uncached bcrypt checks off the event loop."""
     if not hashed_password:
         return False
     cached = _DEFAULT_PASSWORD_CACHE.get(hashed_password)
@@ -170,6 +189,16 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been revoked",
+        )
+
+    # Onboarding lock, enforced on the server: an account still on a default password can only
+    # read its profile, change the password or log out.
+    if request.url.path.rstrip("/") not in PASSWORD_CHANGE_EXEMPT_PATHS and await is_default_password_async(
+        user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=PASSWORD_CHANGE_REQUIRED_DETAIL,
         )
 
     return user

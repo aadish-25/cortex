@@ -4,13 +4,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
 from backend.core.request_limiter import enforce_login_limit
+import asyncio
+
 from backend.core.security import (
-    DEFAULT_ORGANIZATION_PASSWORD,
-    DEFAULT_ORGANIZATION_PASSWORDS,
+    create_access_token,
     get_current_user,
     hash_password,
-    is_default_password,
     is_default_password_async,
+    is_default_password_text,
     record_password_default_status,
     verify_password,
 )
@@ -147,7 +148,7 @@ async def login(
         path="/",
     )
 
-    is_def = (payload.password == DEFAULT_ORGANIZATION_PASSWORD)
+    is_def = is_default_password_text(payload.password)
     record_password_default_status(user.hashed_password, is_def)
 
     user_read = UserRead.model_validate(user)
@@ -178,6 +179,7 @@ class ChangePasswordRequest(BaseModel):
 @router.post("/change-password")
 async def change_password(
     payload: ChangePasswordRequest,
+    response: Response,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ):
@@ -187,35 +189,57 @@ async def change_password(
     If the user currently has a default organization password (onboarding),
     current_password is not required.
     """
-    is_onboarding = is_default_password(current_user.hashed_password)
+    is_onboarding = await is_default_password_async(current_user.hashed_password)
 
     if not is_onboarding:
-        if not payload.current_password or not verify_password(payload.current_password, current_user.hashed_password):
+        if not payload.current_password or not await asyncio.to_thread(
+            verify_password, payload.current_password, current_user.hashed_password
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Current password is required and must be correct.",
             )
 
     cleaned_new = payload.new_password.strip()
-    if cleaned_new.lower() in {p.lower() for p in DEFAULT_ORGANIZATION_PASSWORDS}:
+    if is_default_password_text(cleaned_new):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This password is not allowed. You cannot keep or reuse the default company password. Please choose a unique personal password.",
         )
 
-    if verify_password(cleaned_new, current_user.hashed_password):
+    if await asyncio.to_thread(verify_password, cleaned_new, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Your new password cannot be the same as your current default password.",
         )
 
-    current_user.hashed_password = hash_password(cleaned_new)
+    current_user.hashed_password = await asyncio.to_thread(hash_password, cleaned_new)
     record_password_default_status(current_user.hashed_password, False)
+    # Every other session (including a stolen token) dies with the old password.
+    current_user.token_version = max(1, current_user.token_version) + 1
     from datetime import datetime, timezone
     current_user.updated_at = datetime.now(timezone.utc)
     session.add(current_user)
     await session.commit()
     await session.refresh(current_user)
+
+    # Keep this browser signed in with a token for the new token_version.
+    new_token = create_access_token(
+        data={
+            "sub": str(current_user.id),
+            "token_version": current_user.token_version,
+            "role": current_user.role.value,
+        }
+    )
+    response.set_cookie(
+        key="access_token",
+        value=new_token,
+        httponly=True,
+        secure=settings.ENVIRONMENT.lower() not in {"development", "dev", "test"},
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        samesite="lax",
+        path="/",
+    )
 
     await log_audit_event(
         session=session,
@@ -226,7 +250,12 @@ async def change_password(
         details="User updated personal password",
     )
 
-    return {"message": "Password changed successfully.", "must_change_password": False}
+    return {
+        "message": "Password changed successfully.",
+        "must_change_password": False,
+        "access_token": new_token,
+        "token_type": "bearer",
+    }
 
 
 @router.post("/logout")

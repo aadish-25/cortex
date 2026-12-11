@@ -80,6 +80,7 @@ def test_synthesis_prompt_allows_optional_inline_followup():
     assert "after an access notice" in sys_prompt
 
 
+@pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)
 @pytest.mark.asyncio
 async def test_stream_chat_turn_direct_chat(sample_user):
     """
