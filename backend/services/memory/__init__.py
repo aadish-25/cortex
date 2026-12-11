@@ -8,11 +8,6 @@ from importlib import import_module
 from typing import Any
 
 _EXPORTS = {
-    "ExplicitCommandSignal": ("backend.services.memory.command_detector", "ExplicitCommandSignal"),
-    "detect_explicit_memory_command": ("backend.services.memory.command_detector", "detect_explicit_memory_command"),
-    "has_broad_personal_cue": ("backend.services.memory.command_detector", "has_broad_personal_cue"),
-    "is_trivial_message": ("backend.services.memory.command_detector", "is_trivial_message"),
-    "should_attempt_background_extraction": ("backend.services.memory.command_detector", "should_attempt_background_extraction"),
     "MemoryCommandResult": ("backend.services.memory.memory_manager", "MemoryCommandResult"),
     "MemoryManagerService": ("backend.services.memory.memory_manager", "MemoryManagerService"),
     "memory_manager": ("backend.services.memory.memory_manager", "memory_manager"),
