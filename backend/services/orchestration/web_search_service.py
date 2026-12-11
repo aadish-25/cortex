@@ -37,8 +37,11 @@ PROMPT_INJECTION_PATTERN = re.compile(
 )
 
 # XML prompt container delimiter breakout pattern
+# Every container tag Cortex uses in its prompts (synthesis, planner, reflection, compaction,
+# approval check). Untrusted text must never be able to open or close one of them.
 PROMPT_DELIMITER_TAG_PATTERN = re.compile(
-    r"</?(?:system|retrieved_context|user_preferences_and_context|conversation_history|conversation_summary|user_query)\b[^>]*>",
+    r"</?(?:system|retrieved_context|user_preferences_and_context|conversation_history|conversation_summary"
+    r"|conversation|user_query|latest_message|tool_observation|turns|message)\b[^>]*>",
     re.IGNORECASE,
 )
 
