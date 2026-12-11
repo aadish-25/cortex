@@ -20,11 +20,6 @@ _DEFAULT_ONNX_THREADS: int = max(2, min(8, (os.cpu_count() or 4) // 2))
 RERANK_BATCH_SIZE: int = 4
 _DEFAULT_ORT_SESSION_OPTIONS: Dict[str, str] = {"session.intra_op.allow_spinning": "0"}
 
-# Per-model sigmoid thresholds (HIGH_THRESHOLD, FUZZY_THRESHOLD) calibrated for MiniLM.
-RERANKER_MODEL_THRESHOLDS: Dict[str, Tuple[float, float]] = {
-    "Xenova/ms-marco-MiniLM-L-6-v2": (0.75, 0.25),
-}
-
 _reranker_instance: Optional[TextCrossEncoder] = None
 _active_reranker_model: Optional[str] = None
 
@@ -63,10 +58,10 @@ def get_active_reranker_model() -> str:
 
 
 def get_confidence_thresholds(model_id: Optional[str] = None) -> Tuple[float, float]:
-    """Returns (high_threshold, fuzzy_threshold) calibrated for the specified reranker model."""
-    target = (model_id or get_active_reranker_model()).strip()
-    if target in RERANKER_MODEL_THRESHOLDS:
-        return RERANKER_MODEL_THRESHOLDS[target]
+    """
+    Returns (high_threshold, fuzzy_threshold). Both come from settings only (calibrated for the
+    default MiniLM reranker); change RERANKER_*_THRESHOLD there when switching models.
+    """
     return (settings.RERANKER_CONFIDENCE_THRESHOLD, settings.RERANKER_FUZZY_THRESHOLD)
 
 

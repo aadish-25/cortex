@@ -130,6 +130,10 @@ class RateLimiter:
         # In-memory token bucket fallback state: provider -> {tokens, last_refill, penalty_until, attempts}
         self._memory_buckets: Dict[str, Dict[str, Any]] = {}
 
+    async def warm_up(self) -> bool:
+        """Opens the shared Redis connection ahead of the first LLM call. True if Redis is reachable."""
+        return await self._get_redis() is not None
+
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         """Lazy connects to Redis or falls back to None if unavailable."""
         if self._redis_checked:

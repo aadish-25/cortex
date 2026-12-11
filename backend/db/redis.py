@@ -117,14 +117,17 @@ class RedisManager:
 
         if client is not None:
             try:
-                event_id = await client.xadd(
+                # XADD and EXPIRE go in one round trip: this runs once per streamed token.
+                pipe = client.pipeline(transaction=False)
+                pipe.xadd(
                     name=stream_key,
                     fields={"event": event_type, "data": data},
                     maxlen=1000,
                     approximate=True,
                 )
-                await client.expire(stream_key, ttl_seconds)
-                return str(event_id)
+                pipe.expire(stream_key, ttl_seconds)
+                event_id, _ = await pipe.execute()
+                return str(event_id.decode() if isinstance(event_id, bytes) else event_id)
             except Exception as e:
                 logger.warning("Failed to append event to Redis Stream %s (%s); falling back to memory.", stream_key, e)
 

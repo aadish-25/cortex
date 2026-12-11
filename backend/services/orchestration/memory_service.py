@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select, col
 
 from backend.core.config import settings
+from backend.core.tokens import estimate_token_count, get_token_encoder  # noqa: F401  re-exported
 from backend.models.chat import (
     ChatMessage,
     ChatRole,
@@ -37,35 +38,6 @@ WindowState = Tuple[Optional[Conversation], Optional[str], List[ChatMessage], in
 def _normalize_utc(dt: datetime) -> datetime:
     """Normalizes naive (SQLite) and aware (PostgreSQL) datetimes to UTC for safe comparison."""
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-
-
-_tiktoken_encoder: Any = None
-_tiktoken_attempted: bool = False
-
-
-def get_token_encoder() -> Any:
-    global _tiktoken_encoder, _tiktoken_attempted
-    if not _tiktoken_attempted:
-        _tiktoken_attempted = True
-        try:
-            import tiktoken
-            _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            _tiktoken_encoder = None
-    return _tiktoken_encoder
-
-
-def estimate_token_count(text: str) -> int:
-    """Exact token counting via tiktoken (cl100k_base) with fast heuristic fallback."""
-    if not text:
-        return 0
-    enc: Any = get_token_encoder()
-    if enc is not None:
-        try:
-            return len(enc.encode(text, disallowed_special=()))
-        except Exception:
-            pass
-    return max(1, int(len(text) / 3.8))
 
 
 class MemoryService:
@@ -233,11 +205,11 @@ class MemoryService:
         """
         Formats persistent authenticated user profile facts for system prompt injection.
         Guarantees the LLM knows the user's role, department, and clearance level.
+        The email address is left out: it goes to the LLM provider on every call and no answer needs it.
         """
         return (
             "Authenticated Employee Profile:\n"
             f"- Name: {user.name}\n"
-            f"- Email: {user.email}\n"
             f"- Department: {user.department}\n"
             f"- Role: {user.role.value if hasattr(user.role, 'value') else user.role}\n"
             f"- Clearance Level: {user.clearance_level.value if hasattr(user.clearance_level, 'value') else user.clearance_level}"
