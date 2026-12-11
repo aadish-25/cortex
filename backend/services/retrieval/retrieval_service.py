@@ -91,6 +91,8 @@ class SearchResult:
     rerank_latency_ms: float = 0.0
     crag_latency_ms: float = 0.0
     reranker_model: Optional[str] = None
+    # Set by the orchestrator once the single corrective (CRAG) pass has run for this task.
+    crag_attempted: bool = False
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:

@@ -25,16 +25,14 @@ from backend.services.orchestration.web_search_service import (
 from backend.services.retrieval.crag_service import execute_crag_recovery
 from backend.services.retrieval.reranker_service import ConfidenceLevel, ScoredChunk
 from backend.services.retrieval.retrieval_service import SearchResult, internal_knowledge_search
-from backend.services.retrieval.updating_policy_probe import probe_updating_policies
 
 logger = logging.getLogger(__name__)
 
-# Fallback parsers for when a task arrives without the planner's typed fields (offline planner,
-# reflection omissions, unit tests). They only accept unambiguous forms: "#12" or "issue 12",
+# Argument parsers for when the planner chose the tool but left a typed field empty (for example a
+# reflection task with the number only in its query). They only accept unambiguous forms: "#12" or "issue 12",
 # never the first bare number (which picked 25 out of "aadish-25/cortex-testing issue #6").
 _HASH_NUMBER_RE = re.compile(r"(?<![\w/])#(\d+)\b")
 _ISSUE_WORD_NUMBER_RE = re.compile(r"\b(?:issue|pr|pull\s+request)\s+#?(\d+)\b", re.IGNORECASE)
-_JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")  # case-sensitive: "covid-19" is not a key
 _JIRA_KEY_RE_ANYCASE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", re.IGNORECASE)
 _REPO_PATH_RE = re.compile(
     r"((?:[\w\-.]+/)*[\w\-.]+\.(?:py|ts|js|jsx|tsx|json|go|rs|md|txt|sql|html|css|yaml|yml|sh|env))",
@@ -193,9 +191,11 @@ async def execute_task(
             top_k=retrieval_top_k,
         )
 
-        # Trigger Single-Pass CRAG if score is in fuzzy zone
-        initial_rerank_ms = getattr(result, "rerank_latency_ms", 0.0)
-        if result.confidence == ConfidenceLevel.FUZZY:
+        # One corrective pass (CRAG) per task when the first search is not confident. The task is
+        # then settled whatever CRAG returns, so reflection never re-runs a search just because it
+        # came back LOW (that loop made unanswerable questions the most expensive ones).
+        if result.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW):
+            initial_rerank_ms = getattr(result, "rerank_latency_ms", 0.0)
             crag_t0 = time.perf_counter()
             result = await execute_crag_recovery(
                 client=client,
@@ -206,32 +206,7 @@ async def execute_task(
             )
             result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
             result.rerank_latency_ms = round(initial_rerank_ms + getattr(result, "rerank_latency_ms", 0.0), 2)
-        # If low confidence, try LLM-first CRAG recovery (which also runs updating policy probe on miss)
-        elif result.confidence == ConfidenceLevel.LOW:
-            from backend.services.orchestration.llm_service import llm_service
-            from backend.services.retrieval.crag_service import reformulate_query_for_crag
-            if llm_service.is_configured() or reformulate_query_for_crag(task.query).lower() != task.query.strip().lower():
-                crag_t0 = time.perf_counter()
-                result = await execute_crag_recovery(
-                    client=client,
-                    session=session,
-                    user=user,
-                    original_query=task.query,
-                    top_k=5,
-                )
-                result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
-                result.rerank_latency_ms = round(initial_rerank_ms + getattr(result, "rerank_latency_ms", 0.0), 2)
-            else:
-                probe_t0 = time.perf_counter()
-                updating_notice = await probe_updating_policies(
-                    client=client,
-                    session=session,
-                    user=user,
-                    query=task.query,
-                )
-                result.crag_latency_ms = round((time.perf_counter() - probe_t0) * 1000.0, 2)
-                if updating_notice:
-                    result.fallback_message = updating_notice
+            result.crag_attempted = True
 
         citations = [c.citation for c in result.chunks if c.citation]
         return result, citations
@@ -284,9 +259,10 @@ async def execute_task(
     # 4. Structured SQL / Ticket Lookup (Phase 4.1 Bounded Parameterized Queries + Jira Read)
     elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
         # Case-insensitive only when the planner already said this is a Jira lookup
-        key_re = _JIRA_KEY_RE_ANYCASE if task.tool_action == ToolAction.JIRA_GET_ISSUE else _JIRA_KEY_RE
-        jira_key_match = None if task.jira_key else key_re.search(task.query or "")
-        if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and (task.jira_key or jira_key_match)):
+        if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and task.jira_key):
+            # The planner chose a Jira read; the key comes from its typed field, or is parsed from
+            # the task query only when the planner left the field empty.
+            jira_key_match = None if task.jira_key else _JIRA_KEY_RE_ANYCASE.search(task.query or "")
             from backend.models.enums import Role
             from backend.services.integrations.jira_service import jira_service
             jira_key = (task.jira_key or (jira_key_match.group(1) if jira_key_match else (task.query or ""))).strip().upper()
@@ -386,8 +362,7 @@ async def execute_task(
             }, []
 
     # 6. GitHub Codebase & Issue Discovery (Phase 6.2 MCP)
-    # PRIMARY: Dispatch on LLM-emitted `task.tool_action`.
-    # FALLBACK (only when tool_action is None, e.g. offline/unit test): keyword heuristic.
+    # Dispatch on the planner's `task.tool_action`.
     elif task.type == PlanTaskType.GITHUB_SEARCH:
         from backend.services.integrations.github_service import github_service
         allowed, auth_reason = github_service.authorize_access(user)
@@ -397,21 +372,8 @@ async def execute_task(
                 "status": "ACCESS_DENIED",
                 "message": auth_reason,
             }, []
-        action = task.tool_action
-        if action is None:
-            q_lower = task.query.lower()
-            if any(w in q_lower for w in ["pull request", "pr ", "prs"]):
-                action = ToolAction.GITHUB_LIST_PRS
-            elif task.issue_number or _number_from_text(task.query):
-                action = ToolAction.GITHUB_GET_ISSUE
-            elif any(w in q_lower for w in ["issue", "issues", "bug", "bugs"]):
-                action = (
-                    ToolAction.GITHUB_ISSUES_WITH_FILES
-                    if any(w in q_lower for w in ["file", "code", "correspond", "where", "path", "module"])
-                    else ToolAction.GITHUB_LIST_ISSUES
-                )
-            else:
-                action = ToolAction.GITHUB_SEARCH_CODE
+        # The planner always picks the sub-action; a missing one means a plain code search.
+        action = task.tool_action or ToolAction.GITHUB_SEARCH_CODE
 
         if action == ToolAction.GITHUB_LIST_PRS:
             gh_result = await github_service.list_pull_requests()
@@ -501,8 +463,7 @@ async def execute_task(
         ), []
 
     # 8. Google Drive Shared Documents Discovery & Content Extraction (Phase 6.2 MCP)
-    # PRIMARY: Dispatch on LLM-emitted `task.tool_action` ('drive_list', 'drive_search', 'drive_read_file').
-    # FALLBACK (only when tool_action is None, e.g. offline/unit test): regex/keyword heuristic.
+    # Dispatch on the planner's `task.tool_action` ('drive_list', 'drive_search', 'drive_read_file').
     elif task.type == PlanTaskType.DRIVE_SEARCH:
         from backend.services.integrations.google_drive_service import google_drive_service
         allowed, auth_reason = google_drive_service.authorize_access(user)
@@ -516,15 +477,8 @@ async def execute_task(
         action = task.tool_action
 
         if action is None:
-            q_lower = q_raw.lower()
-            if not q_raw:
-                action = ToolAction.DRIVE_LIST
-            elif task.file_name or _FILENAME_TOKEN_RE.search(q_lower) or any(
-                w in q_lower for w in ["open", "read", "tell me more", "summarize", "summary", "explain", "content", "inside", "details", "about "]
-            ):
-                action = ToolAction.DRIVE_READ_FILE
-            else:
-                action = ToolAction.DRIVE_SEARCH
+            # The planner always picks the sub-action; a missing one means a search (or a listing).
+            action = ToolAction.DRIVE_SEARCH if q_raw else ToolAction.DRIVE_LIST
 
         if action == ToolAction.DRIVE_LIST:
             drive_result = await google_drive_service.search_files(query="")
@@ -533,7 +487,7 @@ async def execute_task(
             return drive_result, citations
 
         # If upstream task already discovered Drive file IDs and this is a read step, read directly
-        if (action == ToolAction.DRIVE_READ_FILE or action is None) and upstream_ctx.drive_file_ids:
+        if action == ToolAction.DRIVE_READ_FILE and upstream_ctx.drive_file_ids:
             upstream_id = upstream_ctx.drive_file_ids[0]
             upstream_name = upstream_ctx.drive_file_names[0] if upstream_ctx.drive_file_names else upstream_id
             read_res = await google_drive_service.read_file_text(upstream_id)
@@ -883,6 +837,10 @@ def _task_is_settled(task: PlanTask, output: Any, single_task: bool) -> bool:
             # SQL records are complete; a Jira ticket may reference a GitHub issue worth fetching
             return True
     if isinstance(output, SearchResult):
+        # A search that already had its corrective pass is final: another round would only
+        # rephrase the same question and pay for CRAG again.
+        if output.crag_attempted:
+            return True
         return output.confidence == ConfidenceLevel.HIGH and len(output.chunks) >= 2
     if single_task and task.tool_action in _SELF_CONTAINED_LIST_ACTIONS:
         return isinstance(output, dict) and output.get("status") not in {"ERROR", "INVALID_QUERY"}

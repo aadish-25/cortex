@@ -271,31 +271,12 @@ async def classify_sql_lookup_intent(query: str) -> Tuple[SQLLookupIntent, Dict[
 
             return intent, params
     except Exception as e:
-        logger.warning("LLM SQL lookup classification failed (%s), falling back to heuristic parsing.", e)
+        logger.warning("LLM SQL lookup classification failed: %s", e)
 
-    # Robust heuristic fallback in case LLM is unreachable
-    # -------------------------------------------------------------------------------
-    q = query.lower().strip()
+    # No keyword fallback: an exact ticket UUID is unambiguous, anything else is UNKNOWN and the
+    # user gets the "could not determine" answer instead of a guessed lookup.
     if explicit_uuid:
         return SQLLookupIntent.TICKET_STATUS, {"ticket_id": explicit_uuid}
-
-    if any(w in q for w in ["ticket", "jira", "tkt", "tkts", "raised", "raise", "bugs", "issues", "issue", "bug"]):
-        return SQLLookupIntent.MY_TICKETS, {}
-
-    if any(phrase in q for phrase in ["leave", "leaves", "vacation", "holiday", "sick leave", "casual leave", "paid leave", "time off"]):
-        return SQLLookupIntent.LEAVE_BALANCE, {}
-
-    dept_match = re.search(r"\b(?:head of|manager of|leads?|director of)\s+([a-zA-Z\s]+)", q)
-    if dept_match:
-        return SQLLookupIntent.DEPARTMENT_HEAD, {"department": dept_match.group(1).strip()}
-
-    for known_dept in ["engineering", "hr", "finance", "human resources", "it", "operations"]:
-        if known_dept in q and any(w in q for w in ["head", "lead", "leader", "manager", "director", "chief"]):
-            return SQLLookupIntent.DEPARTMENT_HEAD, {"department": known_dept}
-
-    if any(phrase in q for phrase in ["who am i", "my profile", "my department", "my clearance", "my job title", "my email", "my username"]):
-        return SQLLookupIntent.USER_PROFILE, {}
-
     return SQLLookupIntent.UNKNOWN, {}
 
 

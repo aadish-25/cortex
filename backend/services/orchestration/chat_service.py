@@ -19,9 +19,9 @@ from backend.db.redis import redis_manager
 from backend.models.chat import ChatMessage, ChatRole, Conversation, Message, PlanTaskType, ToolAction
 from backend.models.query_quality import QueryQualityLog
 from backend.models.user import User
-from backend.services.memory.command_detector import is_trivial_message
 from backend.services.memory.memory_manager import memory_manager
 from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+from backend.services.orchestration.query_planner import PlannerUnavailableError
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.memory_service import estimate_token_count, memory_service
 from backend.services.orchestration.web_search_service import (
@@ -86,18 +86,6 @@ def format_sse_frame(event: str, data: Any, event_id: Optional[str] = None) -> s
     frame += f"event: {event}\ndata: {payload}\n\n"
     return frame
 
-
-
-def should_search_archival_memory(query: str) -> bool:
-    """
-    Zero-LLM-cost retrieval eligibility check.
-    Local ONNX FastEmbed + Qdrant search takes ~25ms and costs $0, so we run semantic
-    memory retrieval for any non-trivial message whenever the user has active memories
-    (handled by `memory_manager.retrieve_relevant_memories` with Redis count fast-exit).
-    """
-    if not query or not query.strip():
-        return False
-    return not is_trivial_message(query)
 
 
 def build_sandboxed_prompt(
@@ -591,7 +579,7 @@ class ChatService:
                     user=user,
                     query=effective_query,
                     history=chat_history,
-                    retrieval_top_k=7 if parent_message_id else 5,
+                    retrieval_top_k=5,
                     input_latency_ms=input_latency_ms,
                     memory_latency_ms=memory_latency_ms,
                     on_step=_emit_runtime_step,
@@ -607,9 +595,16 @@ class ChatService:
                 yield format_sse_frame("step", live_step, event_id=eid)
 
             orch_res = await orch_task
+        except PlannerUnavailableError as e:
+            logger.error("Planner unavailable: %s", e)
+            err_payload = {"error": "The assistant is temporarily unavailable. Please try again in a minute."}
+            eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
+            yield format_sse_frame("error", err_payload, event_id=eid)
+            return
         except Exception as e:
+            # Details stay in the server log; the user never sees raw exception text.
             logger.error("DAG Orchestration failed: %s", e, exc_info=True)
-            err_payload = {"error": f"Orchestration failure: {str(e)}"}
+            err_payload = {"error": "Something went wrong while answering. Please try again."}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)
             return

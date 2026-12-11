@@ -22,7 +22,6 @@ from backend.services.ingestion.document_service import (
     persist_document_file,
     record_document_processing_log,
     get_document_by_id,
-    list_documents_for_user,
     list_documents_for_user_page,
     mark_document_failed,
     register_document_upload,
