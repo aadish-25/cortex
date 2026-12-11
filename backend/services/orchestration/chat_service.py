@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import uuid
 
 from qdrant_client import QdrantClient
@@ -418,11 +418,17 @@ class ChatService:
         # 5. Retrieve Watermarked Sliding Window Context (Compact if active tokens > 8,000)
         # Emit a live 'Compacting' SSE status right BEFORE starting LLM compaction so the user
         # immediately sees that heavy memory compaction is running (like Antigravity / Claude).
-        if await memory_service.needs_compaction(
+        # The branch history is read once and shared by the compaction check and the window build.
+        window_state = await memory_service.load_window_state(
             session=session,
             conversation_id=conversation.id,
             leaf_message_id=history_leaf_id,
             empty_branch=empty_history,
+        )
+        if await memory_service.needs_compaction(
+            session=session,
+            conversation_id=conversation.id,
+            window_state=window_state,
         ):
             compacting_payload = {
                 "step": 0,
@@ -443,6 +449,7 @@ class ChatService:
             user=user,
             leaf_message_id=history_leaf_id,
             empty_branch=empty_history,
+            window_state=window_state,
         )
 
         # Resolve immediately preceding user message (excluding the current appended user turn)
@@ -561,19 +568,30 @@ class ChatService:
         yield format_sse_frame("step", planning_step_payload, event_id=eid)
 
         # 6. Fetch Two-Tier Long-Term Memory
-        mem_t0 = time.perf_counter()
         # Tier 1 (Hot Profile): Authoritative User Profile Context Block
         user_profile_context = memory_service.build_user_context_block(user)
 
-        # Tier 2 (Cold Archival): Zero-LLM-cost hybrid retrieval (Redis prefs + fast-exit + local Qdrant + PG fallback)
-        archival_memories = await memory_manager.retrieve_relevant_memories(
-            session=session,
-            client=client,
-            user=user,
-            query=effective_query,
-        )
-        memory_latency_ms = round((time.perf_counter() - mem_t0) * 1000.0, 2)
-        input_latency_ms = round(max(0.0, ((time.perf_counter() - turn_t0) * 1000.0) - memory_latency_ms), 2)
+        # Tier 2 (Cold Archival): Zero-LLM-cost hybrid retrieval (Redis prefs + fast-exit + local Qdrant + PG fallback).
+        # The planner does not read these memories (only synthesis does), so the lookup runs alongside
+        # planning and execution. It gets its own DB session: an AsyncSession must not be shared
+        # between concurrent tasks.
+        async def _retrieve_archival_memories() -> Tuple[List[str], float]:
+            mem_t0 = time.perf_counter()
+            try:
+                async with async_session() as memory_session:
+                    found = await memory_manager.retrieve_relevant_memories(
+                        session=memory_session,
+                        client=client,
+                        user=user,
+                        query=effective_query,
+                    )
+            except Exception:
+                logger.warning("Archival memory retrieval failed; answering without it", exc_info=True)
+                found = []
+            return found, round((time.perf_counter() - mem_t0) * 1000.0, 2)
+
+        memory_task = asyncio.create_task(_retrieve_archival_memories())
+        input_latency_ms = round((time.perf_counter() - turn_t0) * 1000.0, 2)
 
         # 7. Execute Bounded Iterative Plan-Execute-Reflect DAG Orchestration
         try:
@@ -591,7 +609,7 @@ class ChatService:
                     history=chat_history,
                     retrieval_top_k=5,
                     input_latency_ms=input_latency_ms,
-                    memory_latency_ms=memory_latency_ms,
+                    memory_latency_ms=0.0,
                     on_step=_emit_runtime_step,
                 )
             )
@@ -606,18 +624,25 @@ class ChatService:
 
             orch_res = await orch_task
         except PlannerUnavailableError as e:
+            memory_task.cancel()
             logger.error("Planner unavailable: %s", e)
             err_payload = {"error": "The assistant is temporarily unavailable. Please try again in a minute."}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)
             return
         except Exception as e:
+            memory_task.cancel()
             # Details stay in the server log; the user never sees raw exception text.
             logger.error("DAG Orchestration failed: %s", e, exc_info=True)
             err_payload = {"error": "Something went wrong while answering. Please try again."}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)
             return
+
+        archival_memories, memory_latency_ms = await memory_task
+        memory_node = (orch_res.dag_trace or {}).get("node_details", {}).get("memory_context")
+        if isinstance(memory_node, dict):
+            memory_node["latency_ms"] = memory_latency_ms
 
         # Persist de-identified quality telemetry AND query audit trail entry for admin review.
         is_fallback_turn = UNIFORM_FALLBACK_STRING in (orch_res.final_response or "")

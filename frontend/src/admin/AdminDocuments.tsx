@@ -173,8 +173,12 @@ export function AdminDocuments() {
     if (formValues.title.trim()) form.append('title', formValues.title.trim())
 
     try {
-      await api('/api/v1/documents/upload', { method: 'POST', body: form })
-      showToast('Document successfully indexed and published.')
+      const res = await api<{ document: { status: string } }>('/api/v1/documents/upload', { method: 'POST', body: form })
+      showToast(
+        res?.document?.status === 'UPDATING'
+          ? 'Document uploaded. Indexing is running in the background.'
+          : 'Document successfully indexed and published.'
+      )
       await load(1, undefined, true)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Document upload failed.', true)

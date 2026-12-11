@@ -95,7 +95,7 @@ async def register_account(
         username=username,
         email=identifier,
         job_title=(payload.job_title or "Pending Assignment").strip(),
-        hashed_password=hash_password(raw_password),
+        hashed_password=await asyncio.to_thread(hash_password, raw_password),
         role=Role.EMPLOYEE,
         department=(payload.department or "Unassigned").strip(),
         clearance_level=ClearanceLevel.PUBLIC,

@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from typing import Tuple, Optional
 from fastapi import HTTPException, status
@@ -28,9 +29,13 @@ async def authenticate_user(
 
     # 2. Check credentials. Unknown users still pay for one bcrypt check so response
     # time does not reveal which usernames exist.
+    # bcrypt is deliberately slow, so it runs in a worker thread instead of blocking the event loop.
     if user is None:
-        burn_password_check(password)
-    if not user or not verify_password(password, user.hashed_password):
+        await asyncio.to_thread(burn_password_check, password)
+        password_ok = False
+    else:
+        password_ok = await asyncio.to_thread(verify_password, password, user.hashed_password)
+    if not password_ok:
         await log_audit_event(
             session=session,
             event_tag="AUTH_LOGIN_FAILED",

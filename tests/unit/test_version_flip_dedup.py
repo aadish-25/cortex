@@ -130,6 +130,7 @@ async def test_upload_passes_superseded_ids_to_activate_document_version():
     with patch("backend.routers.documents.asyncio.to_thread", side_effect=fake_to_thread), \
          patch("backend.routers.documents.register_document_upload", new_callable=AsyncMock, return_value=(new_doc, True)), \
          patch("backend.routers.documents.persist_document_file", return_value=""), \
+         patch("backend.routers.documents._enqueue_ingestion", return_value=None), \
          patch("backend.routers.documents.record_document_processing_log", new_callable=AsyncMock), \
          patch("backend.routers.documents.parse_file", return_value=[ParsedSection(text="Updated", section="Policy v2")]), \
          patch("backend.routers.documents.chunk_sections", return_value=[DocumentChunk(text="Updated", section="Policy v2", page_number=None, citation="[Policy]", stamped_content="[Document: Policy | Version: 2 | Department: Engineering | Section: Policy v2]\n\nUpdated")]), \
