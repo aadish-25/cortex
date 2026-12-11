@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     FRONTEND_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     DATABASE_URL: str
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 10
     REDIS_URL: str
     QDRANT_URL: str
     QDRANT_API_KEY: str = ""

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from typing import Optional
@@ -237,7 +238,9 @@ async def upload_action_attachment(
 
     from backend.services.storage.cloudinary_service import cloudinary_service
 
-    result = cloudinary_service.upload_jira_attachment(
+    # Network upload (or disk write) is blocking, so it runs off the event loop.
+    result = await asyncio.to_thread(
+        cloudinary_service.upload_jira_attachment,
         file_bytes=content,
         username=current_user.username,
         original_filename=filename,

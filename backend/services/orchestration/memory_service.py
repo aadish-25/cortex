@@ -30,6 +30,10 @@ RAW_PRESERVED_TURNS = 4
 POST_COMPACTION_RAW_RATIO = 0.45
 
 
+# (conversation, cached_summary, unsummarized_messages, active_tokens, requires_compaction)
+WindowState = Tuple[Optional[Conversation], Optional[str], List[ChatMessage], int, bool]
+
+
 def _normalize_utc(dt: datetime) -> datetime:
     """Normalizes naive (SQLite) and aware (PostgreSQL) datetimes to UTC for safe comparison."""
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
@@ -171,6 +175,7 @@ class MemoryService:
             )
             all_rows = list((await session.execute(all_stmt)).scalars().all())
             by_id = {m.id: m for m in all_rows}
+            position = {m.id: i for i, m in enumerate(all_rows)}
             chain: List[Message] = []
             seen: set[uuid.UUID] = set()
             curr_id: Optional[uuid.UUID] = leaf_message_id
@@ -182,16 +187,15 @@ class MemoryService:
                     curr_id = node.parent_message_id
                 else:
                     # Legacy unlinked Turn 2+ message (variant_index == 1 created after an earlier assistant)
-                    prev_candidates = [
-                        m for m in all_rows
-                        if m.created_at < node.created_at
-                        and m.sender != node.sender
-                        and m.id not in seen
-                    ]
-                    if node.sender == "user" and node.variant_index == 1 and prev_candidates:
-                        curr_id = prev_candidates[-1].id
-                    else:
-                        curr_id = None
+                    # Link it to the closest earlier message from the other side. Rows are sorted by
+                    # created_at, so walk back from this row instead of rescanning the whole list.
+                    curr_id = None
+                    if node.sender == "user" and node.variant_index == 1:
+                        for i in range(position[node.id] - 1, -1, -1):
+                            m = all_rows[i]
+                            if m.created_at < node.created_at and m.sender != node.sender and m.id not in seen:
+                                curr_id = m.id
+                                break
             chain.reverse()
             if len(chain) > limit:
                 chain = chain[-limit:]
@@ -245,7 +249,7 @@ class MemoryService:
         conversation_id: uuid.UUID,
         leaf_message_id: Optional[uuid.UUID] = None,
         empty_branch: bool = False,
-    ) -> Tuple[Optional[Conversation], Optional[str], List[ChatMessage], int, bool]:
+    ) -> WindowState:
         """
         Loads conversation watermark state and splits messages into:
           - cached_summary (if previously compacted)
@@ -299,18 +303,32 @@ class MemoryService:
         )
         return conversation, cached_summary, unsummarized, active_tokens, requires_compaction
 
+    async def load_window_state(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        leaf_message_id: Optional[uuid.UUID] = None,
+        empty_branch: bool = False,
+    ) -> WindowState:
+        """Loads the branch history once so a turn can check and then build its context window from it."""
+        return await self._load_active_window_state(
+            session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
+        )
+
     async def needs_compaction(
         self,
         session: AsyncSession,
         conversation_id: uuid.UUID,
         leaf_message_id: Optional[uuid.UUID] = None,
         empty_branch: bool = False,
+        window_state: Optional[WindowState] = None,
     ) -> bool:
         """Fast DB-only pre-check so ChatService can emit a live 'Compacting' SSE event before LLM compaction starts."""
-        _, _, _, _, requires_compaction = await self._load_active_window_state(
-            session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
-        )
-        return requires_compaction
+        if window_state is None:
+            window_state = await self.load_window_state(
+                session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
+            )
+        return window_state[4]
 
     async def prepare_context_window(
         self,
@@ -319,6 +337,7 @@ class MemoryService:
         user: User,
         leaf_message_id: Optional[uuid.UUID] = None,
         empty_branch: bool = False,
+        window_state: Optional[WindowState] = None,
     ) -> Tuple[List[ChatMessage], bool]:
         """
         Constructs a ChatGPT-style watermarked context window (Decisions D28 & D37).
@@ -332,11 +351,11 @@ class MemoryService:
             the most recent raw turns intact (~45% of budget, min RAW_PRESERVED_TURNS).
           - PostgreSQL `messages` table remains 100% append-only and immutable.
         """
-        conversation, cached_summary, unsummarized, active_tokens, requires_compaction = (
-            await self._load_active_window_state(
+        if window_state is None:
+            window_state = await self.load_window_state(
                 session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
             )
-        )
+        conversation, cached_summary, unsummarized, active_tokens, requires_compaction = window_state
         if not unsummarized:
             return [], False
 
