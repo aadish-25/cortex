@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, func
 from sqlmodel import and_, col, or_, select
 
-from backend.core.config import settings
 from backend.core.security import get_current_user, hash_password, is_default_password_text, require_default_organization_password, require_user_manager
 from backend.db.database import get_db
 from backend.models.enums import AuditCategory, Role
