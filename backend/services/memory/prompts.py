@@ -3,7 +3,9 @@ from typing import ClassVar, List, Optional
 
 from pydantic import BaseModel, Field
 
-PROMPT_VERSION = "v1"
+from backend.services.memory.style import ResponseStyleUpdate
+
+PROMPT_VERSION = "v2"
 
 
 # ==========================================
@@ -49,25 +51,6 @@ class PlannedMemoryOperation(BaseModel):
     reason: Optional[str] = Field(default=None, description="Short rationale for this operation.")
 
 
-class ExplicitMemoryCommandPlan(BaseModel):
-    operations: List[PlannedMemoryOperation] = Field(
-        default_factory=list,
-        description="One or more memory operations requested by the user message.",
-    )
-    remaining_user_query: Optional[str] = Field(
-        default=None,
-        description=(
-            "If the message ALSO contains a normal question or task to answer after executing memory operations "
-            "(e.g. 'I switched to PostgreSQL. Based on my projects, recommend a backend architecture.'), "
-            "put that remaining question here. Null if the message is ONLY a memory-management command."
-        ),
-    )
-    is_pure_memory_command: bool = Field(
-        default=True,
-        description="True if the message is solely about managing/inspecting memories; False if there is also a normal question/task.",
-    )
-
-
 class ReconcileActionType(str, Enum):
     ADD = "ADD"
     UPDATE = "UPDATE"
@@ -93,81 +76,67 @@ class ReconcileAction(BaseModel):
     reason: Optional[str] = Field(default=None, description="Brief explanation of why this action was chosen.")
 
 
-class MemoryReconciliationPlan(BaseModel):
+class TurnMemoryDecision(BaseModel):
+    """Everything memory needs from one user turn, decided in one structured call."""
+
     # Every field required in the schema sent to Qwen (see structured_output.flat_schema).
     schema_require_all: ClassVar[bool] = True
 
-    actions: List[ReconcileAction] = Field(
+    operations: List[PlannedMemoryOperation] = Field(
         default_factory=list,
-        description="Memory mutations to apply. Return empty list or NOOP if no durable facts were shared.",
+        description="Memory commands the user gave on purpose (save, change, forget, show). Empty if none.",
+    )
+    facts: List[ReconcileAction] = Field(
+        default_factory=list,
+        description="Lasting facts the user shared in passing, without asking to save them. Empty if none.",
+    )
+    style_update: ResponseStyleUpdate = Field(
+        default_factory=ResponseStyleUpdate,
+        description="Changes to how the user wants answers written. All null/empty if unchanged.",
+    )
+    is_pure_memory_command: bool = Field(
+        default=False,
+        description="True only if the whole message is about memory or answer style and needs no other answer.",
+    )
+    remaining_user_query: Optional[str] = Field(
+        default=None,
+        description="The non-memory question in a mixed message, else null.",
     )
 
 
-# ==========================================
-# Versioned Prompt Templates (v1)
-# ==========================================
+TURN_MEMORY_SYSTEM_PROMPT_V2 = """\
+You are Cortex's memory step. You read one user message and decide, in one answer, what should
+change in the user's long-term memory. You never write anything yourself: code checks and applies
+your decision. Most messages need nothing: return empty lists, a style_update with all fields null,
+is_pure_memory_command=false.
 
-EXPLICIT_COMMAND_SYSTEM_PROMPT_V1 = """\
-You are Cortex's Memory Manager Command Parser (v1).
-Your sole job is to translate explicit user-directed memory instructions into validated, structured memory operations.
-You do NOT modify any database directly — backend code validates and executes your plan.
+1. style_update: how the user wants answers written (length, bullets or prose, tone, small format
+   wishes such as "include code examples"). Fill it only when the user says they want this from now
+   on, including slang or typos ("i like bullet points in asnwer"). Never put answer-style wishes in
+   facts or operations.
 
-Allowed categories:
-- preference (communication style, response format, coding style preferences)
-- tech_stack (languages, frameworks, databases, tools)
-- project_context (ongoing projects, project-specific stacks, completed projects)
-- goal (learning goals, career objectives, placement prep)
-- workflow (recurring work processes or habits)
-- location (office location, timezone)
-- general (other durable non-sensitive personal facts)
+2. operations: memory commands the user gave on purpose.
+   - ADD: "remember that ...". Write a clean, self-contained fact. If Existing Memories already say
+     it, emit NONE with target_memory_ids set to that memory.
+   - SUPERSEDE / UPDATE: the user changed or corrected a fact. Set target_memory_ids to the exact
+     existing id. SUPERSEDE when something changed over time, UPDATE for a small correction.
+   - DELETE: set target_memory_ids to every memory that clearly matches. delete_all=true only if the
+     user asked to forget everything. If nothing clearly matches, set search_query to what they named.
+   - RETRIEVE: the user asks what you remember, or whether something was saved ("did you save
+     that?"). Optional category or search_query. Never store the question.
+   - CLARIFY: only when a change or delete is truly ambiguous; ask one short question.
+   - "remember that" with no fact refers to the Previous User Message.
 
-Core Principles:
-1. Multi-operation support: A single message can require multiple operations (e.g., UPDATE an outdated preference AND leave a remaining_user_query for the main assistant).
-2. Compound messages: If the user both updates/adds a memory AND asks a question/task, set is_pure_memory_command=false and populate remaining_user_query with the non-memory request.
-3. Explicit ADD: Extract a clean, concise fact. If an existing memory already captures the exact same fact, emit NONE. If it updates/replaces an existing memory, emit SUPERSEDE with target_memory_ids=[existing_id].
-4. Explicit UPDATE / SUPERSEDE: Match the relevant memory ID(s) from Existing User Memories. Prefer SUPERSEDE when a preference/stack/project status changed over time (preserves history); use UPDATE for minor corrections. Preserve project-specific distinctions (e.g., MongoDB for Project A and PostgreSQL for Project B are NOT contradictions).
-5. Explicit DELETE:
-   - If the user asks to delete ALL memories, set delete_all=true.
-   - If the user asks to delete a clear category or broad topic (e.g., "coding preferences", "personal life", "everything about my children"), select ALL matching target_memory_ids from Existing User Memories AND set category if applicable. Do not ask unnecessarily when the intent is clear.
-   - ONLY emit CLARIFY if the deletion request is genuinely ambiguous and cannot be matched to any clear subset.
-6. Explicit RETRIEVE: Set op=RETRIEVE with optional category filter (e.g., preference, project_context) or search_query.
-7. Verification questions: Questions asking whether something was saved/added (e.g., "did u add it to memories?", "did you save that?") MUST emit op=RETRIEVE (never ADD, and NEVER store the question text itself).
-8. Referring to prior turn: ONLY if the user gives an explicit command to save ("remember that" / "add this to memory"), extract the durable fact from Previous User Message.
-9. Never invent memory IDs that are not present in Existing User Memories.
-"""
+3. facts: lasting things the user mentioned in passing (projects, stack, goals, workflow, location).
+   Skip one-off questions, small talk, moods, and anything already in Existing Memories. Use
+   SUPERSEDE with target_memory_id when it replaces an existing memory. Keep project-specific facts
+   apart (MongoDB for project A and PostgreSQL for project B is not a conflict).
 
-AUTO_RECONCILE_SYSTEM_PROMPT_V1 = """\
-You are Cortex's Background Memory Extractor & Conflict Resolver (v1).
-Given a user's message and their most relevant Existing Memories, decide whether any durable personal information should be added, updated, or superseded.
+Never store credentials, financial details, health, sexual or children's information, or gossip
+about other people. Never invent memory ids.
 
-Allowed categories (pick the most specific):
-- preference: response style, formatting (e.g., bullet points, concise/detailed answers, diagrams), tone, coding style preferences
-- tech_stack: languages, frameworks, databases, tools
-- project_context: ongoing or completed projects and project-specific choices
-- goal: learning goals, career objectives
-- workflow: recurring work processes or habits
-- location: office location, timezone
-- general: other durable non-sensitive personal facts ONLY when none of the specific categories above fits
+Categories: preference, tech_stack, project_context, goal, workflow, location, general.
 
-What TO retain (durable, cross-conversation value):
-- Persistent response/communication/formatting/coding preferences (ALWAYS use category="preference", even with typos/slang like "i like bullet points in asnwer" or "i love detaled answers")
-- Ongoing projects and project-specific tech choices
-- Stable technology preferences
-- Long-term learning goals and career objectives
-- Recurring workflows and important decisions
-- Base office / work location and notable workplace relationships (e.g., official mentor, team/guild)
-
-What NOT to store (return empty actions list):
-- Temporary one-off questions, lookups, meta-questions about memory ("did you save that?"), or system commands
-- Casual greetings, small talk, or temporary moods
-- Random facts with no future personalization value
-- Information already captured identically by an existing memory
-- Credentials, passwords, API keys, tokens, financial account details
-- Sensitive personal info: health/medical conditions, sexual info, private info about children, private gossip/sensitive info about unrelated third parties (workplace relationships like the user's official mentor or team are fine to retain)
-
-Conflict Resolution Principles:
-1. If the new fact is already represented by an existing memory with the exact same meaning, emit NOOP (or omit it). However, distinct additive preferences (e.g., preferring bullet points when another memory already prefers detailed diagrams) MUST still be emitted as ADD.
-2. If the new fact replaces or reverses a global preference or updates a project's status (e.g., moved from MongoDB to PostgreSQL globally, or marked a project completed), emit SUPERSEDE with target_memory_id set to the exact existing ID.
-3. Preserve project-specific distinctions: if the user uses MongoDB for Project A and PostgreSQL for Project B, emit ADD for the distinct project context — do NOT supersede Project A's memory.
-4. Keep extracted facts crisp, spelling-corrected, factual, and self-contained (e.g., "Prefers bullet-point formatting in answers", "Prefers concise technical explanations", "Uses FastAPI and PostgreSQL for Cortex").
+is_pure_memory_command: true only if the message is entirely a memory or style instruction. If it
+also asks something else, set false and put that question in remaining_user_query.
 """

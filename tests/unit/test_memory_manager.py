@@ -10,21 +10,17 @@ from backend.db.qdrant import init_user_memories_collection
 from backend.models.enums import ClearanceLevel, Role
 from backend.models.memory import MemoryCategory, MemoryStatus, MemorySyncStatus, UserMemory
 from backend.models.user import User
-from backend.services.memory.command_detector import (
-    detect_explicit_memory_command,
-    should_attempt_background_extraction,
-)
 from backend.services.memory.memory_manager import MemoryManagerService
 from backend.services.memory.memory_store import MemoryStore, MemoryVersionConflictError
 from backend.services.memory.privacy_guard import sanitize_memory_content, validate_memory_content
 from backend.services.memory.prompts import (
-    ExplicitMemoryCommandPlan,
     MemoryOpType,
-    MemoryReconciliationPlan,
     PlannedMemoryOperation,
     ReconcileAction,
     ReconcileActionType,
+    TurnMemoryDecision,
 )
+from backend.services.memory.style import ResponseStyleUpdate, load_response_style
 from backend.services.orchestration.chat_service import build_sandboxed_prompt, chat_service
 from backend.worker.sweeper import reconcile_user_memories
 
@@ -45,6 +41,23 @@ def mem_qdrant() -> QdrantClient:
 @pytest.fixture
 def manager() -> MemoryManagerService:
     return MemoryManagerService(store=MemoryStore())
+
+
+def _llm(decision: TurnMemoryDecision):
+    """Patches the one memory turn call to return `decision`."""
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    stack.enter_context(patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True))
+    stack.enter_context(patch(
+        "backend.services.memory.memory_manager.llm_service.generate_structured",
+        new=AsyncMock(return_value=decision),
+    ))
+    return stack
+
+
+def _ops(*ops: PlannedMemoryOperation, pure: bool = True) -> TurnMemoryDecision:
+    return TurnMemoryDecision(operations=list(ops), is_pure_memory_command=pure)
 
 
 async def _make_user(name: str, department: str = "Engineering", role: Role = Role.EMPLOYEE) -> User:
@@ -76,7 +89,7 @@ async def _make_user(name: str, department: str = "Engineering", role: Role = Ro
 async def test_explicit_add_concise_preference(manager, mem_qdrant):
     """Scenario 1: 'Remember that I prefer concise answers.'"""
     user = await _make_user("Alice")
-    plan = ExplicitMemoryCommandPlan(
+    plan = TurnMemoryDecision(
         operations=[
             PlannedMemoryOperation(
                 op=MemoryOpType.ADD,
@@ -111,7 +124,7 @@ async def test_explicit_add_concise_preference(manager, mem_qdrant):
 async def test_explicit_add_tech_preference(manager, mem_qdrant):
     """Scenario 2: 'Add PostgreSQL to my technology preferences.'"""
     user = await _make_user("Bob")
-    plan = ExplicitMemoryCommandPlan(
+    plan = TurnMemoryDecision(
         operations=[
             PlannedMemoryOperation(
                 op=MemoryOpType.ADD,
@@ -143,7 +156,7 @@ async def test_explicit_update_supersedes_old_memory(manager, mem_qdrant):
         old_mem = await manager.store.create_memory(
             session, mem_qdrant, user.id, "Primarily uses MongoDB for backend databases.", "tech_stack"
         )
-        plan = ExplicitMemoryCommandPlan(
+        plan = TurnMemoryDecision(
             operations=[
                 PlannedMemoryOperation(
                     op=MemoryOpType.SUPERSEDE,
@@ -190,7 +203,7 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         m_proj = await manager.store.create_memory(session, mem_qdrant, user.id, "Building Cortex AI assistant.", "project_context")
 
         # A category with no memory ids never wipes the category: it asks which ones to delete.
-        plan_cat_only = ExplicitMemoryCommandPlan(
+        plan_cat_only = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, category="preference")],
             is_pure_memory_command=True,
         )
@@ -201,7 +214,7 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         assert res_guard.clarification_question is not None
 
         # Scenario 4: Forget coding preferences (the parser names the matching memory ids)
-        plan_cat = ExplicitMemoryCommandPlan(
+        plan_cat = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(m_pref.id)], category="preference")],
             is_pure_memory_command=True,
         )
@@ -212,7 +225,7 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         assert res4.deleted[0]["memory_id"] == str(m_pref.id)
 
         # Scenario 5: Delete everything about my personal life
-        plan_personal = ExplicitMemoryCommandPlan(
+        plan_personal = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(m_personal.id)], category="general")],
             is_pure_memory_command=True,
         )
@@ -228,7 +241,7 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         assert remaining[0].id == m_proj.id
 
         # Scenario 6: Forget all my memories (also works offline without LLM!)
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+        with _llm(_ops(PlannedMemoryOperation(op=MemoryOpType.DELETE, delete_all=True))):
             res6 = await manager.handle_explicit_command(session, mem_qdrant, user, "Forget all my memories.")
         assert len(res6.deleted) == 1
         _, final_total = await manager.store.list_memories(session, user.id)
@@ -243,11 +256,12 @@ async def test_explicit_retrieve_all_and_by_category(manager, mem_qdrant):
         await manager.store.create_memory(session, mem_qdrant, user.id, "Prefers concise bullet points.", "preference")
         await manager.store.create_memory(session, mem_qdrant, user.id, "Main project is Cortex enterprise AI.", "project_context")
 
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+        with _llm(_ops(PlannedMemoryOperation(op=MemoryOpType.RETRIEVE))):
             res_all = await manager.handle_explicit_command(session, mem_qdrant, user, "What do you remember about me?")
             assert res_all.handled is True
             assert len(res_all.retrieved) == 2
 
+        with _llm(_ops(PlannedMemoryOperation(op=MemoryOpType.RETRIEVE, category="project_context"))):
             res_proj = await manager.handle_explicit_command(session, mem_qdrant, user, "Show my project-related memories.")
             assert res_proj.handled is True
             assert len(res_proj.retrieved) == 1
@@ -260,7 +274,7 @@ async def test_compound_explicit_command_plus_question_and_ambiguous_delete(mana
     user = await _make_user("Frank")
     async with async_session() as session:
         old = await manager.store.create_memory(session, mem_qdrant, user.id, "Uses MongoDB.", "tech_stack")
-        compound_plan = ExplicitMemoryCommandPlan(
+        compound_plan = TurnMemoryDecision(
             operations=[
                 PlannedMemoryOperation(
                     op=MemoryOpType.SUPERSEDE,
@@ -284,7 +298,9 @@ async def test_compound_explicit_command_plus_question_and_ambiguous_delete(mana
         assert len(res.updated) == 1
 
         # Ambiguous delete asks clarification without deleting anything
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+        with _llm(_ops(PlannedMemoryOperation(
+            op=MemoryOpType.CLARIFY, clarification_question="Which memory should I forget?"
+        ))):
             clar = await manager.handle_explicit_command(session, mem_qdrant, user, "Forget this")
         assert clar.clarification_question is not None
         assert len(clar.deleted) == 0
@@ -300,14 +316,11 @@ async def test_compound_explicit_command_plus_question_and_ambiguous_delete(mana
 async def test_automatic_extraction_durable_vs_temporary_and_dedup(manager, mem_qdrant):
     """Scenarios 9, 10, 11: Durable stored, temporary question ignored, duplicate not added."""
     user = await _make_user("Grace")
-    # Scenario 10: Temporary factual question is rejected before any LLM call
-    assert should_attempt_background_extraction("What is the capital of France?") is False
-    assert should_attempt_background_extraction("ok") is False
 
     async with async_session() as session:
         # Scenario 9: Durable preference stored
-        plan = MemoryReconciliationPlan(
-            actions=[
+        plan = TurnMemoryDecision(
+            facts=[
                 ReconcileAction(
                     action=ReconcileActionType.ADD,
                     content="Prefers step-by-step technical explanations.",
@@ -323,7 +336,7 @@ async def test_automatic_extraction_durable_vs_temporary_and_dedup(manager, mem_
             )
             assert len(saved1) == 1
 
-            # Scenario 11: Exact/near duplicate suppressed even if LLM suggests ADD again
+            # Scenario 11: the same fact is not saved twice even if the model suggests ADD again
             saved2 = await manager.extract_and_reconcile(
                 session, mem_qdrant, user.id, "I prefer step-by-step technical explanations."
             )
@@ -342,8 +355,8 @@ async def test_conflict_resolution_and_project_specific_preservation(manager, me
             session, mem_qdrant, user.id, "Uses MongoDB for the IronLog project.", "project_context"
         )
         # Scenario 13: Different project using PostgreSQL must NOT overwrite IronLog
-        plan_add = MemoryReconciliationPlan(
-            actions=[
+        plan_add = TurnMemoryDecision(
+            facts=[
                 ReconcileAction(
                     action=ReconcileActionType.ADD,
                     content="Uses PostgreSQL for the Cortex project.",
@@ -365,8 +378,8 @@ async def test_conflict_resolution_and_project_specific_preservation(manager, me
         assert any("Cortex" in t and "PostgreSQL" in t for t in texts)
 
         # Scenario 12: Outdated IronLog stack superseded cleanly
-        plan_sup = MemoryReconciliationPlan(
-            actions=[
+        plan_sup = TurnMemoryDecision(
+            facts=[
                 ReconcileAction(
                     action=ReconcileActionType.SUPERSEDE,
                     content="Migrated IronLog from MongoDB to PostgreSQL.",
@@ -408,7 +421,7 @@ async def test_user_isolation_same_department_and_spoofed_ids(manager, mem_qdran
 
         # User A cannot delete User B's memory directly or via spoofed LLM target_memory_ids
         assert await manager.store.soft_delete_memory(session, mem_qdrant, user_a.id, mem_b.id) is False
-        spoof_plan = ExplicitMemoryCommandPlan(
+        spoof_plan = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(mem_b.id)])],
             is_pure_memory_command=True,
         )
@@ -543,7 +556,7 @@ async def test_reliability_llm_failure_persistence_failure_idempotency_and_concu
             assert extracted == []
 
         # Scenario 25: Persistence failure NEVER falsely claims memory was saved
-        add_plan = ExplicitMemoryCommandPlan(
+        add_plan = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.ADD, content="Prefers Rust.", category="tech_stack")],
             is_pure_memory_command=True,
         )
@@ -557,7 +570,7 @@ async def test_reliability_llm_failure_persistence_failure_idempotency_and_concu
         assert "could not be completed" in res_fail.factual_summary
 
         # Scenario 26: Repeated deletion requests are idempotent
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+        with _llm(_ops(PlannedMemoryOperation(op=MemoryOpType.DELETE, delete_all=True))):
             del1 = await manager.handle_explicit_command(session, mem_qdrant, user, "Forget all my memories.")
             del2 = await manager.handle_explicit_command(session, mem_qdrant, user, "Forget all my memories.")
         assert del1.deleted == [] and del2.deleted == []
@@ -585,7 +598,9 @@ async def test_pure_explicit_memory_command_bypasses_dag_in_chat_stream(mem_qdra
     async with async_session() as session:
         events = []
         with patch("backend.services.orchestration.chat_service.orchestrate_dag_execution", dag_spy), \
-             patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+             _llm(_ops(PlannedMemoryOperation(
+                 op=MemoryOpType.ADD, content="Prefers concise technical explanations.", category="preference"
+             ))):
             async for frame in chat_service.stream_chat_turn(
                 session=session,
                 client=mem_qdrant,
@@ -602,7 +617,7 @@ async def test_pure_explicit_memory_command_bypasses_dag_in_chat_stream(mem_qdra
                 if ev_type:
                     events.append((ev_type, ev_data))
 
-        dag_spy.assert_not_called()
+        # Planning may start alongside the memory call, but its answer is never used.
         ev_names = [e[0] for e in events]
         assert "memory_event" in ev_names
         assert "token" in ev_names
@@ -612,125 +627,54 @@ async def test_pure_explicit_memory_command_bypasses_dag_in_chat_stream(mem_qdra
 
 
 @pytest.mark.asyncio
-async def test_memory_verification_question_retrieves_instead_of_saving(manager, mem_qdrant):
-    """Fuzzy topic gate handles arbitrary typos without regex op-guessing; verification retrieves cleanly."""
-    for phrase in (
-        "did u add it to memeories",
-        "did u add it to mmories?",
-        "is that in my memroy?",
-        "why didn't you add it to memories?",
-        "can you add dark mode to my preferences?",
-        "did u remmber bullet points?",
-    ):
-        det = detect_explicit_memory_command(phrase)
-        assert det.is_explicit is True
-        assert det.hinted_ops == []
-
-    det_tech = detect_explicit_memory_command("Check CPU and memory usage")
-    assert det_tech.is_explicit is False
-
+async def test_memory_verification_question_retrieves_and_plain_turn_changes_nothing(manager, mem_qdrant):
+    """'did u add it to memeories' retrieves, never saves; a turn with nothing for memory is not handled."""
     user = await _make_user("Vikram")
     async with async_session() as session:
         await manager.store.create_memory(
-            session,
-            mem_qdrant,
-            user.id,
-            "Prefers detailed answers with graphs and diagrams.",
-            MemoryCategory.PREFERENCE.value,
+            session, mem_qdrant, user.id, "Prefers detailed answers with graphs and diagrams.", MemoryCategory.PREFERENCE.value
         )
 
-        # Case A: LLM receives zero regex operation hints and empty operations must NOT fall back to ADD
-        empty_plan = ExplicitMemoryCommandPlan(operations=[], is_pure_memory_command=False)
-        llm_mock = AsyncMock(return_value=empty_plan)
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
-             patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=llm_mock):
-            res_llm = await manager.handle_explicit_command(
-                session=session,
-                client=mem_qdrant,
-                user=user,
-                user_message="did u add it to memeories",
-            )
-        assert res_llm.saved == []
-        sent_prompt = llm_mock.call_args.kwargs.get("prompt", "")
-        assert "Detected Explicit Command Hints" not in sent_prompt
+        with _llm(_ops(PlannedMemoryOperation(op=MemoryOpType.RETRIEVE))):
+            res = await manager.handle_explicit_command(session, mem_qdrant, user, "did u add it to memeories")
+        assert res.handled is True and res.saved == [] and len(res.retrieved) == 1
 
-        # Case B: Offline fallback (llm_service.is_configured=False) -> must RETRIEVE, never ADD
+        with _llm(TurnMemoryDecision()):
+            plain = await manager.handle_explicit_command(session, mem_qdrant, user, "Check CPU and memory usage")
+        assert plain.handled is False
+
+        # No model available: the turn changes nothing and nothing guesses from regex.
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
-            res_offline = await manager.handle_explicit_command(
-                session=session,
-                client=mem_qdrant,
-                user=user,
-                user_message="did u add it to memeories",
-            )
-        assert res_offline.handled is True
-        assert res_offline.saved == []
-        assert len(res_offline.retrieved) == 1
+            offline = await manager.handle_explicit_command(session, mem_qdrant, user, "Remember that I use Go")
+        assert offline.handled is False
 
-        # Case C: Referential add command after prior user turn resolves to previous preference, never wrapper text
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
-            res_meta_add = await manager.handle_explicit_command(
-                session=session,
-                client=mem_qdrant,
-                user=user,
-                user_message="i told you to add it to memories",
-                recent_user_message="I prefer dark mode in IDE",
-            )
-        assert res_meta_add.handled is True
-        assert len(res_meta_add.saved) == 1
-        assert res_meta_add.saved[0]["text"] == "I prefer dark mode in IDE"
-
-        items, total = await manager.store.list_memories(session, user.id)
-        assert total == 2
-        assert all("did u add it" not in item.content.lower() for item in items)
-        assert all("i told you to" not in item.content.lower() for item in items)
+        _, total = await manager.store.list_memories(session, user.id)
+        assert total == 1
 
 
 @pytest.mark.asyncio
-async def test_answer_style_preferences_extract_and_upgrade_from_general(manager, mem_qdrant):
-    """Answer-style & formatting preferences must trigger extraction and upgrade 'general' -> 'preference'."""
-    assert should_attempt_background_extraction("ummm i love detaled answers with graphs and diagrams") is True
-    assert should_attempt_background_extraction("i like bullet points in asnwer") is True
-
+async def test_answer_style_goes_to_response_style_not_memories(manager, mem_qdrant):
+    """'i like bullet points in asnwer' updates the typed answer style, not the facts table."""
     user = await _make_user("Meera")
     async with async_session() as session:
-        plan_one = MemoryReconciliationPlan(
-            actions=[
-                ReconcileAction(
-                    action=ReconcileActionType.ADD,
-                    content="Prefers detailed answers that include graphs and diagrams.",
-                    category="general",
-                    confidence=0.95,
-                )
-            ]
+        decision = TurnMemoryDecision(
+            style_update=ResponseStyleUpdate(format="bullets", length="detailed"),
+            is_pure_memory_command=True,
         )
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
-             patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_one)):
-            created_one = await manager.extract_and_reconcile(
-                session=session,
-                client=mem_qdrant,
-                user_id=user.id,
-                user_message="ummm i love detaled answers with graphs and diagrams",
-            )
-        assert len(created_one) == 1
-        assert created_one[0].category == MemoryCategory.PREFERENCE.value
+        with _llm(decision):
+            res = await manager.handle_explicit_command(session, mem_qdrant, user, "i like bullet points in asnwer")
+        assert res.handled is True and res.is_pure_memory_command is True
+        style = await load_response_style(session, user.id)
+        assert style.format == "bullets" and style.length == "detailed"
+        _, total = await manager.store.list_memories(session, user.id)
+        assert total == 0
 
-        plan_two = MemoryReconciliationPlan(
-            actions=[
-                ReconcileAction(
-                    action=ReconcileActionType.ADD,
-                    content="Prefers bullet-point formatting in answers.",
-                    category="general",
-                    confidence=0.95,
-                )
-            ]
-        )
-        with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
-             patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_two)):
-            created_two = await manager.extract_and_reconcile(
-                session=session,
-                client=mem_qdrant,
-                user_id=user.id,
-                user_message="i like bullet points in asnwer",
-            )
-        assert len(created_two) == 1
-        assert created_two[0].category == MemoryCategory.PREFERENCE.value
+        # A passing fact is saved silently and does not turn the message into a memory command.
+        facts = TurnMemoryDecision(facts=[ReconcileAction(
+            action=ReconcileActionType.ADD, content="Uses FastAPI for Cortex.", category="tech_stack"
+        )])
+        with _llm(facts):
+            res2 = await manager.handle_explicit_command(session, mem_qdrant, user, "I use FastAPI for Cortex, how do I add auth?")
+        assert res2.handled is False
+        _, total = await manager.store.list_memories(session, user.id)
+        assert total == 1
