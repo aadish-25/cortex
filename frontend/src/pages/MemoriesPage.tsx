@@ -47,6 +47,20 @@ export function MemoriesPage() {
   const [editCategory, setEditCategory] = useState('preference')
   const [saving, setSaving] = useState(false)
 
+  type AnswerStyle = { length: string; format: string; tone: string; notes: string[]; is_default: boolean; summary: string }
+  const [answerStyle, setAnswerStyle] = useState<AnswerStyle | null>(null)
+  useEffect(() => {
+    api<AnswerStyle>('/api/v1/chat/memories/style').then(setAnswerStyle).catch(() => undefined)
+  }, [])
+  const resetAnswerStyle = async () => {
+    try {
+      setAnswerStyle(await api<AnswerStyle>('/api/v1/chat/memories/style', { method: 'DELETE' }))
+      setToast('Answer style reset to default.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not reset answer style.')
+    }
+  }
+
   const loadMemories = useCallback(async (next?: string | null) => {
     setLoading(true)
     try {
@@ -275,6 +289,20 @@ export function MemoriesPage() {
           </button>
         </div>
       </header>
+
+      <section className="panel memories-panel">
+        <div className="panel-heading">
+          <div>
+            <h2><Brain size={19} /> Answer style</h2>
+            <p className="panel-subtitle">
+              {answerStyle ? (answerStyle.is_default ? 'Default. Tell Cortex in chat how you like answers written.' : answerStyle.summary) : 'Loading…'}
+            </p>
+          </div>
+          {answerStyle && !answerStyle.is_default && (
+            <button className="secondary-button compact-button" onClick={resetAnswerStyle}>Reset</button>
+          )}
+        </div>
+      </section>
 
       <section className="panel memories-panel">
         <div className="panel-heading">

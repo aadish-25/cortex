@@ -28,6 +28,7 @@ from backend.services.memory.prompts import (
 from backend.services.memory.store.repository import MemoryStore
 from backend.services.memory.style import (
     apply_style_update,
+    describe_change,
     describe_style,
     load_response_style,
     save_response_style,
@@ -111,14 +112,17 @@ async def process_turn(
         try:
             style = await load_response_style(session, user.id)
             new_style = apply_style_update(style, decision.style_update)
-            await save_response_style(session, user.id, new_style)
-            result.handled = True
-            result.actions_performed.append("STYLE")
-            result.updated.append({
-                "memory_id": "response_style",
-                "text": describe_style(new_style),
-                "category": "preference",
-            })
+            # Only a real change counts. The model often repeats the current style; that is
+            # not an update and must not produce a "memory updated" card or confirmation.
+            if new_style != style:
+                await save_response_style(session, user.id, new_style)
+                result.handled = True
+                result.actions_performed.append("STYLE")
+                result.updated.append({
+                    "memory_id": "response_style",
+                    "text": describe_change(style, new_style),
+                    "category": "answer style",
+                })
         except Exception as exc:
             logger.error("Saving answer style failed for user %s: %s", user.id, exc, exc_info=True)
             result.handled = True
