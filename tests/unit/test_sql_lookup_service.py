@@ -23,6 +23,7 @@ async def setup_database():
     await init_db()
 
 
+@pytest.mark.llm  # intent comes from the helper LLM (no keyword fallback)
 @pytest.mark.asyncio
 async def test_classify_sql_lookup_intent():
     # Leave balance (handles natural conversational variations)
@@ -172,7 +173,9 @@ async def test_get_ticket_status_isolation():
 
 
 @pytest.mark.asyncio
-async def test_get_leave_balance_auto_initialization():
+async def test_get_leave_balance_does_not_invent_a_balance():
+    from sqlmodel import select
+
     async with async_session() as session:
         user = User(
             name="Evan Dev",
@@ -188,16 +191,16 @@ async def test_get_leave_balance_auto_initialization():
         await session.commit()
         await session.refresh(user)
 
-        # First call auto-initializes Indian corporate standard
-        bal = await get_leave_balance(session, user.id)
-        assert bal["paid_leave_days"] == 18.0
-        assert bal["sick_leave_days"] == 12.0
-        assert bal["casual_leave_days"] == 6.0
-        assert bal["total_available_days"] == 36.0
+        # No row: nothing is reported and nothing is written
+        assert await get_leave_balance(session, user.id) is None
+        rows = (await session.execute(select(LeaveBalance).where(LeaveBalance.user_id == user.id))).scalars().all()
+        assert rows == []
 
-        # Subsequent call is idempotent and returns identical numbers
-        bal_again = await get_leave_balance(session, user.id)
-        assert bal_again["total_available_days"] == 36.0
+        # A row HR entered is read back as-is
+        session.add(LeaveBalance(user_id=user.id, paid_leave_days=10.0, sick_leave_days=4.0, casual_leave_days=2.0))
+        await session.commit()
+        bal = await get_leave_balance(session, user.id)
+        assert bal["total_available_days"] == 16.0
 
 
 @pytest.mark.asyncio
@@ -259,6 +262,7 @@ async def test_execute_sql_lookup_injection_safety():
         assert isinstance(result.data, list)
 
 
+@pytest.mark.llm  # intent comes from the helper LLM (no keyword fallback)
 @pytest.mark.asyncio
 async def test_execute_sql_lookup_end_to_end():
     async with async_session() as session:
@@ -275,6 +279,9 @@ async def test_execute_sql_lookup_end_to_end():
         session.add(user)
         await session.commit()
         await session.refresh(user)
+
+        session.add(LeaveBalance(user_id=user.id, paid_leave_days=18.0, sick_leave_days=12.0, casual_leave_days=6.0))
+        await session.commit()
 
         # 1. Leave balance query
         res_leave = await execute_sql_lookup(session, user, "What is my current leave balance?")

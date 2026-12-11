@@ -1159,6 +1159,8 @@ export function ChatPage() {
         id: doneId,
         streaming: false,
         ...(resolvedLatencyMs !== undefined ? { latency_ms: resolvedLatencyMs } : {}),
+        // The server's output filters can change the streamed text; its saved version wins.
+        ...(typeof event.data?.final_content === 'string' ? { content: event.data.final_content } : {}),
       })
       setIsStreaming(false)
       if (newConvId && !conversationId) navigate(`/chat/${newConvId}`, { replace: true })

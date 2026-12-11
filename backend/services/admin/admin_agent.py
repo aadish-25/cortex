@@ -218,7 +218,7 @@ class AdminAgent:
 
         except Exception as exc:
             logger.error("Admin tool '%s' execution failed: %s", tool_name, exc, exc_info=True)
-            return {"status": "EXECUTION_ERROR", "error": str(exc)}
+            return {"status": "EXECUTION_ERROR", "error": "The admin tool failed; details are in the server log."}
 
     async def execute_from_query(
         self,

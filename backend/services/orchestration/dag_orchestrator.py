@@ -195,17 +195,25 @@ async def execute_task(
         # then settled whatever CRAG returns, so reflection never re-runs a search just because it
         # came back LOW (that loop made unanswerable questions the most expensive ones).
         if result.confidence in (ConfidenceLevel.FUZZY, ConfidenceLevel.LOW):
-            initial_rerank_ms = getattr(result, "rerank_latency_ms", 0.0)
+            initial = result
             crag_t0 = time.perf_counter()
-            result = await execute_crag_recovery(
+            recovered = await execute_crag_recovery(
                 client=client,
                 session=session,
                 user=user,
                 original_query=task.query,
                 top_k=5,
             )
+            # A failed corrective pass must not discard usable FUZZY chunks from the first search.
+            if initial.confidence == ConfidenceLevel.FUZZY and initial.chunks and recovered.confidence == ConfidenceLevel.LOW:
+                if recovered.fallback_message:
+                    initial.fallback_message = recovered.fallback_message
+                initial.rerank_latency_ms = round(initial.rerank_latency_ms + recovered.rerank_latency_ms, 2)
+                result = initial
+            else:
+                recovered.rerank_latency_ms = round(initial.rerank_latency_ms + recovered.rerank_latency_ms, 2)
+                result = recovered
             result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
-            result.rerank_latency_ms = round(initial_rerank_ms + getattr(result, "rerank_latency_ms", 0.0), 2)
             result.crag_attempted = True
 
         citations = [c.citation for c in result.chunks if c.citation]
@@ -350,7 +358,7 @@ async def execute_task(
                 "action": task.query,
                 "derived_context": derived_ctx,
                 "upstream_entities": upstream_entities,
-                "message": f"Ticketing service is temporarily unavailable ({str(exc)}). Please retry in a few moments.",
+                "message": "Ticketing service is temporarily unavailable. Please retry in a few moments.",
             }, []
 
     # 6. GitHub Codebase & Issue Discovery (Phase 6.2 MCP)
@@ -1210,15 +1218,18 @@ async def orchestrate_dag_execution(
     final_text, citation_map, evidence_chunks = synthesis_join_node(plan, task_outputs, all_citations)
     synthesis_join_ms = (time.perf_counter() - t_join0) * 1000.0
 
-    overall_confidence = ConfidenceLevel.HIGH
+    # Overall confidence is the best evidence any document search produced: one weak search
+    # in a multi-part question must not throw away the parts that were found.
+    search_levels = [o.confidence for o in task_outputs.values() if isinstance(o, SearchResult)]
+    if not search_levels or ConfidenceLevel.HIGH in search_levels:
+        overall_confidence = ConfidenceLevel.HIGH
+    elif ConfidenceLevel.FUZZY in search_levels:
+        overall_confidence = ConfidenceLevel.FUZZY
+    else:
+        overall_confidence = ConfidenceLevel.LOW
     action_draft_payload = None
     for output in task_outputs.values():
-        if isinstance(output, SearchResult):
-            if output.confidence == ConfidenceLevel.LOW:
-                overall_confidence = ConfidenceLevel.LOW
-            elif output.confidence == ConfidenceLevel.FUZZY and overall_confidence == ConfidenceLevel.HIGH:
-                overall_confidence = ConfidenceLevel.FUZZY
-        elif isinstance(output, dict) and output.get("status") == "ACTION_DRAFT_PENDING" and output.get("draft"):
+        if isinstance(output, dict) and output.get("status") == "ACTION_DRAFT_PENDING" and output.get("draft"):
             action_draft_payload = output["draft"]
 
     # Citation anchors are assigned in synthesis order; this is the canonical list sent to the UI.
