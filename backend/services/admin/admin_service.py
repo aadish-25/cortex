@@ -402,7 +402,7 @@ async def replace_document_version(
         title=doc.title,
     )
     try:
-        new_doc.storage_path = persist_document_file(new_doc.id, filename, file_bytes)
+        new_doc.storage_path = await asyncio.to_thread(persist_document_file, new_doc.id, filename, file_bytes)
         session.add(new_doc)
         await session.commit()
         await record_document_processing_log(session, new_doc.id, "replacement", "STAGED", "Replacement file uploaded and queued for indexing.")

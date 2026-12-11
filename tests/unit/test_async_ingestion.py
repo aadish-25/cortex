@@ -18,6 +18,11 @@ from backend.services.retrieval.updating_policy_probe import probe_updating_poli
 from backend.worker.sweeper import _scroll_all_points
 
 
+def _queue_unavailable(_document_id):
+    """Stands in for the Celery enqueue when the broker is down, forcing inline ingestion."""
+    return None
+
+
 class TestAsyncIngestionAndSweeper:
     """Verifies non-blocking ONNX/Qdrant thread offloading, single-query probe, and scroll pagination."""
 
@@ -109,7 +114,8 @@ class TestAsyncIngestionAndSweeper:
 
         with patch("backend.routers.documents.asyncio.to_thread", side_effect=track_to_thread), \
              patch("backend.routers.documents.register_document_upload", new_callable=AsyncMock, return_value=(doc_obj, False)), \
-             patch("backend.routers.documents.persist_document_file", return_value=""), \
+             patch("backend.routers.documents.persist_document_file", return_value="") as m_persist, \
+             patch("backend.routers.documents._enqueue_ingestion", new=_queue_unavailable), \
              patch("backend.routers.documents.record_document_processing_log", new_callable=AsyncMock), \
              patch("backend.routers.documents.parse_file", return_value=[ParsedSection(text="Policy content", section="Heading")]) as m_parse, \
              patch("backend.routers.documents.chunk_sections", return_value=[DocumentChunk(text="Policy content", section="Heading", page_number=None, citation="[Test, Section: Heading]", stamped_content="Policy content")]) as m_chunk, \
@@ -117,6 +123,7 @@ class TestAsyncIngestionAndSweeper:
              patch("backend.routers.documents.index_document_chunks", return_value=1) as m_index, \
              patch("backend.routers.documents.activate_document_version") as m_activate, \
              patch("backend.routers.documents.finalize_document_activation", new_callable=AsyncMock, return_value=doc_obj):
+            m_persist.__name__ = "persist_document_file"
             m_parse.__name__ = "parse_file"
             m_chunk.__name__ = "chunk_sections"
             m_index.__name__ = "index_document_chunks"
@@ -131,7 +138,61 @@ class TestAsyncIngestionAndSweeper:
             )
 
         assert resp.chunks_indexed == 1
-        assert to_thread_calls == ["parse_file", "chunk_sections", "index_document_chunks", "activate_document_version"]
+        assert to_thread_calls == ["persist_document_file", "_queue_unavailable", "parse_file", "chunk_sections", "index_document_chunks", "activate_document_version"]
+
+    @pytest.mark.asyncio
+    async def test_upload_queues_indexing_on_worker_and_returns_at_once(self):
+        from fastapi import UploadFile
+        from backend.routers.documents import upload_document
+
+        user = User(
+            id=uuid.uuid4(),
+            name="Admin",
+            username="admin_queue",
+            email="admin_queue@enterprise.local",
+            role=Role.ADMIN,
+            department="Engineering",
+            clearance_level=ClearanceLevel.CONFIDENTIAL,
+        )
+        doc_obj = Document(
+            id=uuid.uuid4(),
+            title="Queued Policy",
+            filename="queued.md",
+            file_hash="q",
+            department="Engineering",
+            clearance_level=ClearanceLevel.INTERNAL,
+            version=1,
+            status=DocumentStatus.UPDATING,
+            is_live=False,
+        )
+        session = AsyncMock()
+        session.add = MagicMock()
+
+        async def run_inline(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        upload = UploadFile(filename="queued.md", file=io.BytesIO(b"# Heading\nQueued content"))
+        with patch("backend.routers.documents.asyncio.to_thread", side_effect=run_inline), \
+             patch("backend.routers.documents.register_document_upload", new_callable=AsyncMock, return_value=(doc_obj, False)), \
+             patch("backend.routers.documents.persist_document_file", return_value=""), \
+             patch("backend.routers.documents._enqueue_ingestion", return_value="job-1") as m_queue, \
+             patch("backend.routers.documents.record_document_processing_log", new_callable=AsyncMock), \
+             patch("backend.routers.documents.parse_file") as m_parse, \
+             patch("backend.routers.documents.index_document_chunks") as m_index:
+            resp = await upload_document(
+                file=upload,
+                department="Engineering",
+                clearance_level=ClearanceLevel.INTERNAL,
+                title="Queued Policy",
+                current_user=user,
+                session=session,
+            )
+
+        m_queue.assert_called_once_with(doc_obj.id)
+        m_parse.assert_not_called()
+        m_index.assert_not_called()
+        assert resp.chunks_indexed == 0
+        assert resp.document.status == DocumentStatus.UPDATING
 
     @pytest.mark.asyncio
     async def test_sweeper_scroll_follows_pagination_cursor_until_none(self):
