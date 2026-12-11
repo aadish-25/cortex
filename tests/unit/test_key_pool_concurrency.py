@@ -7,6 +7,14 @@ import pytest
 from backend.services.orchestration.llm_service import KeyPool
 
 
+async def best_key(pool: KeyPool):
+    """The key the pool would try next (KeyPool has no public getter; the gateway iterates keys itself)."""
+    async with pool._lock:
+        if not pool.valid_keys:
+            return None
+        return pool.valid_keys[pool._pick_best_index_unlocked()]
+
+
 class TestKeyPoolConcurrency:
     """Verifies KeyPool serializes concurrent reads and permanent removals safely."""
 
@@ -15,7 +23,7 @@ class TestKeyPoolConcurrency:
         pool = KeyPool("Groq", "k1,k2,k3,k4,k5,k6")
 
         async def worker(idx: int):
-            key = await pool.get_current_key()
+            key = await best_key(pool)
             await asyncio.sleep(0)  # yield to interleave coroutines
             is_perm = idx % 2 == 0 and idx < 4
             rotated = await pool.rotate_key(failed_key=f"k{(idx % 6) + 1}", is_permanent=is_perm)
@@ -28,7 +36,7 @@ class TestKeyPoolConcurrency:
         assert "k3" in pool.dead_keys
         assert "k1" not in pool.valid_keys
         assert "k3" not in pool.valid_keys
-        current = await pool.get_current_key()
+        current = await best_key(pool)
         assert current in pool.valid_keys
 
     @pytest.mark.asyncio
@@ -40,23 +48,23 @@ class TestKeyPoolConcurrency:
             pool.rotate_key(failed_key="a1", is_permanent=True),
         )
         assert not pool.has_keys()
-        assert await pool.get_current_key() is None
+        assert await best_key(pool) is None
 
     @pytest.mark.asyncio
     async def test_failed_keys_demote_to_back_and_healthy_key_stays_first(self):
         pool = KeyPool("Groq", "bad1,bad2,good3")
-        assert await pool.get_current_key() == "bad1"
+        assert await best_key(pool) == "bad1"
 
         await pool.rotate_key(failed_key="bad1", is_permanent=False, cooldown_seconds=120.0)
-        assert await pool.get_current_key() == "bad2"
+        assert await best_key(pool) == "bad2"
 
         await pool.rotate_key(failed_key="bad2", is_permanent=False, cooldown_seconds=120.0)
-        assert await pool.get_current_key() == "good3"
+        assert await best_key(pool) == "good3"
 
         await pool.mark_success("good3")
         # Future callers must stay on healthy good3 instead of retrying bad1/bad2 first
         assert pool.valid_keys[0] == "good3"
-        assert await pool.get_current_key() == "good3"
+        assert await best_key(pool) == "good3"
 
     @pytest.mark.asyncio
     async def test_has_ready_key_tracks_cooldown_state(self):
@@ -128,7 +136,7 @@ class TestKeyPoolConcurrency:
                 caller="test",
             )
             rl_spy.assert_not_awaited()
-            assert await svc.groq_pool.get_current_key() == "org2_key"
+            assert await best_key(svc.groq_pool) == "org2_key"
 
             # Now org2_key also hits 429 -> zero ready keys left -> triggers provider rate limit pause
             await svc._handle_key_failure(

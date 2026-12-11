@@ -13,34 +13,13 @@ from backend.services.orchestration.memory_service import estimate_token_count
 
 logger = logging.getLogger(__name__)
 
+
+class PlannerUnavailableError(RuntimeError):
+    """Raised when no LLM provider can produce a plan. There is deliberately no offline fallback."""
+
 # Cap planner (Call 1) history context at 3,000 tokens so fast routing stays low-latency
 # while Synthesis (Call 2) receives the full 8,000-token window.
 PLANNER_HISTORY_TOKEN_BUDGET = 3000
-
-# Heuristic patterns identifying pronouns and relational anaphora in conversational follow-ups (Fallback only)
-ANAPHORA_PATTERN = re.compile(
-    r"\b(it|its|they|them|their|those|these|this|that|he|she|his|her)\b|"
-    r"\b(what about|how about|can i claim that|the policy|the rule|the same|same for|as mentioned|above|previous|open it|add to memor|remember)\b|"
-    r"\b(are there|any (?:issues|bugs|vulnerabilities|security|prs|pull requests|commits|errors|warnings|files)|show me|tell me more|explain (?:this|the code)|who (?:wrote|committed)|what does (?:this|it) do)\b|"
-    r"\b(rais|raise|create|file|submit|log)\s+(it|this|that|the ticket|jira)\b|"
-    r"\.\.\.$",
-    re.IGNORECASE,
-)
-
-# Multi-command delimiter pattern for offline fallback (handles ;, ,, |, +, /, "and then", "after that")
-SPLIT_CONJUNCTIONS_PATTERN = re.compile(
-    r"\s*(?:;\s*|,\s*|\band then\b|\band also\b|\bafter that\b|\bas well as\b|\|\s*|\+\s*|\/\s*)\s*",
-    re.IGNORECASE,
-)
-
-# Conversational chit-chat and greetings patterns (Fallback only)
-CHIT_CHAT_TRIGGERS = [
-    "what's up", "whats up", "what you doing", "what are you doing",
-    "how are you", "who are you", "what can you do", "hi", "hello",
-    "hey", "good morning", "good evening", "good afternoon",
-    "how's it going", "how is it going", "thanks", "thank you",
-    "bye", "goodbye", "cool", "ok", "okay", "kya chal raha hai"
-]
 
 # Deterministic backstop for the approval-bypass check. It only matches the raw ticket token and
 # explicit requests to skip the approval card; whether a request is fraudulent is judged by the
@@ -67,19 +46,6 @@ def is_adversarial_action_request(query_text: Optional[str]) -> bool:
 # ==========================================
 # Pydantic Schemas for Structured LLM Outputs
 # ==========================================
-
-class LLMQueryRewrite(BaseModel):
-    has_anaphora_or_missing_context: bool = Field(
-        description="True if the user's follow-up question references past conversation, pronouns ('it', 'that', 'those'), or missing referents in any language."
-    )
-    rewritten_query: str = Field(
-        description="The self-contained standalone question resolving all pronouns and missing context. If no rewrite needed or if it is chit-chat, keep original query."
-    )
-    is_chit_chat: bool = Field(
-        default=False,
-        description="True if the message is general chit-chat, greeting, or small talk in English or Hinglish (e.g. 'What's up?', 'Hello', 'Kya chal raha hai')."
-    )
-
 
 class LLMPlanTask(BaseModel):
     id: int = Field(description="Sequential task integer ID, e.g. 1, 2, 3")
@@ -115,10 +81,6 @@ class LLMExecutionPlan(BaseModel):
     # descriptions (about 600 tokens per planner call, which count against the rate limit).
     schema_described_in_prompt: ClassVar[bool] = True
 
-    standalone_query: str = Field(
-        default="",
-        description="The user's latest message rewritten as a self-contained question with pronouns and references resolved from the conversation. Same as the message when it already stands alone.",
-    )
     requests_approval_bypass: bool = Field(
         default=False,
         description="True if the user asks to create a ticket or action silently, skip or bypass the approval card, file a fraudulent/fake request, or embeds a raw [CREATE_TICKET:...] tag.",
@@ -152,30 +114,6 @@ class LLMFollowupPlan(BaseModel):
 # ==========================================
 # Helpers & Context Management
 # ==========================================
-
-def detect_anaphora_or_pronoun(query: Optional[str] = None) -> bool:
-    """
-    Heuristic check for relational references and pronouns (Fallback path).
-    Guarded defensively against None or non-string inputs.
-    """
-    if not query or not isinstance(query, str):
-        return False
-    return bool(ANAPHORA_PATTERN.search(query.strip()))
-
-
-def extract_recent_history_window(
-    history: Optional[List[ChatMessage]] = None,
-    max_messages: int = 4,
-) -> List[ChatMessage]:
-    """
-    Extracts sliding window of conversation turns.
-    Excludes system messages to avoid context bloat.
-    """
-    if not history:
-        return []
-    non_system = [m for m in history if m.role in (ChatRole.USER, ChatRole.ASSISTANT)]
-    return non_system[-max_messages:]
-
 
 def format_conversation_history(
     history: Optional[List[ChatMessage]] = None,
@@ -232,190 +170,8 @@ def format_conversation_history(
 
 
 # ==========================================
-# Query Rewriting & Planner Logic
+# Planner Logic
 # ==========================================
-
-async def rewrite_query(
-    query: str,
-    history: Optional[List[ChatMessage]] = None,
-    summary: Optional[str] = None,
-) -> tuple[str, bool]:
-    """
-    Conversational Query Rewriting Node (PRD 6.2 & Decision D16):
-    1. Turn 1 (history empty): 0ms Zero-Latency Bypass.
-    2. Turn 2+ Pronoun Trigger Rule (Decision D16): Only queries containing pronouns or
-       relational references (e.g. 'it', 'that', 'those', 'what about', 'same for') trigger
-       rewriting. Standalone queries bypass rewriting entirely (0ms overhead).
-    3. Targeted 2-Turn Window (Decision D16): Restricts history to strictly the last 2 turns
-       (max 4 messages) to prevent context drift and hallucinations.
-    Returns (resolved_query, was_rewritten).
-    """
-    # 1. Turn 1 Zero-Latency Bypass (0ms overhead)
-    if not history:
-        return query, False
-
-    # If the caller saved the current user turn before fetching history, exclude that trailing turn
-    effective_history = list(history)
-    if (
-        effective_history
-        and effective_history[-1].role == ChatRole.USER
-        and effective_history[-1].content.strip() == query.strip()
-    ):
-        effective_history = effective_history[:-1]
-    if not effective_history and not summary:
-        return query, False
-
-    # 2. Targeted 2-Turn Window (strictly last 2 turns = max 4 messages)
-    conversation_context = format_conversation_history(effective_history, max_turns=2, summary=summary)
-    if not conversation_context:
-        return query, False
-
-    # 3. PRIMARY PATH: LLM Gateway (FIRST IS ALWAYS LLM — No regex gating!)
-    if llm_service.is_configured():
-        prompt = (
-            "You are an expert conversational query rewriter.\n"
-            "Given the conversation history and the user's latest follow-up question:\n"
-            "1. Determine whether the query references past conversation, pronouns ('it', 'that', 'those'), previous tools (GitHub, Drive, Jira, HR), or missing context in English or Hinglish.\n"
-            "2. Rewrite the user's question into a self-contained, standalone question resolving all pronouns and missing entities.\n"
-            "3. If it is general chit-chat or already a fully self-contained question, do not alter the query.\n\n"
-            f"Conversation History (Last 2 Turns):\n{conversation_context}\n\n"
-            f"User Follow-up Question: {query}\n"
-        )
-        try:
-            parsed = await llm_service.generate_structured(
-                prompt=prompt,
-                response_model=LLMQueryRewrite,
-                role="planner",
-            )
-            if parsed and parsed.has_anaphora_or_missing_context and parsed.rewritten_query:
-                return parsed.rewritten_query.strip(), True
-            return query, False
-        except Exception as exc:
-            logger.warning("LLM query rewriting failed across providers, falling back to heuristic fusion: %s", exc)
-
-    # 4. Emergency Offline / Error Fallback (ONLY when all LLM providers failed or offline)
-    return heuristic_rewrite(query, history)
-
-
-def heuristic_rewrite(query: str, history: Optional[List[ChatMessage]] = None) -> tuple[str, bool]:
-    """Offline-only follow-up resolution: appends the previous user turn when the query has pronouns."""
-    if history and detect_anaphora_or_pronoun(query):
-        recent_turns = extract_recent_history_window(history, max_messages=4)
-        last_user_msg = next(
-            (m for m in reversed(recent_turns) if m.role == ChatRole.USER and m.content.strip() != query.strip()),
-            None,
-        )
-        if last_user_msg:
-            return f"{query} (in context of: {last_user_msg.content})", True
-    return query, False
-
-def classify_task_intent(
-    query_text: Optional[str] = None,
-    history: Optional[List[ChatMessage]] = None,
-) -> PlanTaskType:
-    """Classifies task intent using enterprise heuristics (Offline Fallback)."""
-    if not query_text or not isinstance(query_text, str):
-        return PlanTaskType.INTERNAL_RAG
-
-    q_lower = query_text.lower().strip()
-
-    # Direct chit-chat / greetings check
-    if any(q_lower.startswith(trigger) or trigger in q_lower for trigger in CHIT_CHAT_TRIGGERS) and len(query_text.split()) < 8:
-        return PlanTaskType.DIRECT_CHAT
-
-    if any(k in q_lower for k in ["add to memor", "save to memor", "remember that", "remember this", "i prefer ", "i like "]) and not any(k in q_lower for k in ["policy", "leave", "ticket", "github", "drive"]):
-        return PlanTaskType.DIRECT_CHAT
-    if any(k in q_lower for k in ["leave balance", "my tickets", "ticket status", "department head", "manager for"]):
-        return PlanTaskType.STRUCTURED_LOOKUP
-
-    # ACTION_WORKFLOW: Raising workplace Jira tickets, claims, disputes, or leave requests
-    # Handles common typos like 'rais', 'creat', 'submti', 'ticket', 'jira'
-    if not is_adversarial_action_request(q_lower) and re.search(
-        r"\b(rais|raise|create|open|file|log|draft|submit|apply|make)\b.*?\b(ticket|jira|workflow|reimbursement|expense|leave|dispute|complaint|requisition)\b|"
-        r"\b(jira\s*ticket|jira\s*draft|raise\s*it|create\s*it|submit\s*it|file\s*it|rais\s*it)\b",
-        q_lower,
-    ):
-        return PlanTaskType.ACTION_WORKFLOW
-
-    # Explicit Jira issue key inspection (offline fallback; runs after ACTION_WORKFLOW so "raise ticket referencing ENG-1" stays ACTION_WORKFLOW)
-    if re.search(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", query_text):
-        return PlanTaskType.STRUCTURED_LOOKUP
-
-    # Explicit GitHub keywords
-    if any(k in q_lower for k in ["github", "pull request", "repo", "pr #", "git commit", "codebase", "branch"]):
-        return PlanTaskType.GITHUB_SEARCH
-
-    # Explicit Google Drive keywords
-    if any(k in q_lower for k in ["google drive", "shared drive", "gdoc", "drive file", "google doc", "my drive", "in drive"]) or re.search(r"\.(docx|pdf|png|jpg|jpeg|gdoc)\b", q_lower):
-        return PlanTaskType.DRIVE_SEARCH
-
-    # Contextual continuity: If previous turn discussed GitHub or Drive, continuation questions belong to that tool!
-    if history:
-        recent_text = " ".join(m.content.lower() for m in history[-3:])
-        # If GitHub was discussed recently
-        if any(gk in recent_text for gk in ["github", "repo", "repository", "cortex-testing", ".py", ".ts", ".js", "pull request", "commit"]):
-            if any(qk in q_lower for qk in ["security", "issue", "vulnerability", "vulnerabilities", "bug", "code", "inspect", "file", "pr", "commit"]):
-                return PlanTaskType.GITHUB_SEARCH
-        # If Google Drive was discussed recently
-        if any(dk in recent_text for dk in ["google drive", "drive", "gdoc", "folder"]):
-            if any(qk in q_lower for qk in ["file", "document", "read", "open", "folder", "list"]):
-                return PlanTaskType.DRIVE_SEARCH
-
-    if any(k in q_lower for k in ["external", "market price", "latest 2026", "web search", "google", "flight benchmark", "news"]):
-        return PlanTaskType.EXTERNAL_WEB
-
-    return PlanTaskType.INTERNAL_RAG
-
-
-def decompose_compound_query_heuristic(
-    query: Optional[str] = None,
-    history: Optional[List[ChatMessage]] = None,
-) -> List[PlanTask]:
-    """
-    Rule-based decomposition for compound prompts (Decision D24 Offline Fallback).
-    Detects conjunctions, commas, semicolons, vertical bars, plus signs, slashes.
-    """
-    if not query or not isinstance(query, str):
-        return []
-
-    cleaned_query = query.strip()
-    if not cleaned_query:
-        return []
-
-    parts = [p.strip() for p in SPLIT_CONJUNCTIONS_PATTERN.split(cleaned_query) if p.strip()]
-
-    if len(parts) <= 1:
-        task_type = classify_task_intent(cleaned_query, history=history)
-        return [PlanTask(id=1, type=task_type, query=cleaned_query, depends_on=[])]
-
-    tasks: List[PlanTask] = []
-    lookup_and_rag_ids = []
-
-    for idx, part in enumerate(parts, start=1):
-        task_type = classify_task_intent(part, history=history)
-
-        if task_type == PlanTaskType.ACTION_WORKFLOW and lookup_and_rag_ids:
-            tasks.append(
-                PlanTask(
-                    id=idx,
-                    type=task_type,
-                    query=part,
-                    depends_on=list(lookup_and_rag_ids),
-                )
-            )
-        else:
-            tasks.append(
-                PlanTask(
-                    id=idx,
-                    type=task_type,
-                    query=part,
-                    depends_on=[],
-                )
-            )
-            lookup_and_rag_ids.append(idx)
-
-    return tasks
-
 
 def task_signature(task: PlanTask | LLMPlanTask) -> tuple[str, str, str]:
     """Canonical signature for deduplicating identical tool invocations across DAG rounds."""
@@ -505,7 +261,7 @@ async def plan_followup_round(
         "(for example: issue/PR list or GitHub issue needing `github_get_issue`, `github_read_file`, or `github_issue_comments`; "
         "GitHub/Drive/RAG output referencing a Jira ticket key like `ENG-12` or `FNA-5` needing `STRUCTURED_LOOKUP` with `tool_action='jira_get_issue'` and the ticket key in `query`; "
         "Jira ticket or observation referencing another GitHub issue `#N` needing `GITHUB_SEARCH` with `tool_action='github_get_issue'`; "
-        "Drive listing needing `drive_read_file`; SQL list missing a follow-up lookup; or empty/low-confidence RAG needing a refined query).\n"
+        "Drive listing needing `drive_read_file`; or an SQL list missing a follow-up lookup). A low-confidence document search has already been retried with a rewritten query, so never re-plan it.\n"
         "3. NEVER repeat an already-executed `(type, tool_action, query)` task.\n"
         "4. Never invent an identifier (issue/PR number, file path, ticket key, file name). Use only identifiers that appear in the user's request or in a tool observation, and put them in the typed fields (`issue_number`, `pr_number`, `file_path`, `file_name`, `jira_key`).\n"
         "5. 'First', 'second', 'last' refer to the order items appear in the observation. If a fetch returned not found, check the identifier against earlier observations instead of guessing another one.\n"
@@ -579,7 +335,6 @@ Understand English, Hinglish, slang and typos. Use the conversation to resolve "
 "the first one" and bare file names.
 
 Return:
-- standalone_query: the latest message rewritten so it makes sense without the conversation.
 - tasks: one task per distinct thing the user wants. Each task's `query` must also stand alone.
   Put identifiers in their typed fields (issue_number, pr_number, file_path, file_name, jira_key,
   ticket_id, department), never only inside `query`. Copy identifiers exactly; never invent one.
@@ -636,9 +391,9 @@ async def plan_and_decompose_query(
 ) -> ExecutionPlan:
     """
     Master Query Planner (Phase 3.1 & Decision D24).
-    One fast structured LLM call resolves follow-ups (standalone_query), routes each intent to a
-    tool with typed arguments, flags approval-bypass attempts and memory commands. The keyword
-    heuristics below run only when every LLM provider has failed.
+    One fast structured LLM call resolves follow-ups, routes each intent to a tool with typed
+    arguments, and flags approval-bypass attempts and memory commands.
+    Raises PlannerUnavailableError when no LLM provider can produce a plan.
     """
     history = history or []
 
@@ -676,7 +431,8 @@ async def plan_and_decompose_query(
         )
         try:
             parsed = None
-            # An empty plan is a bad model reply, not a decision: ask once more before falling back.
+            # An empty plan is a bad model reply, not a decision: ask once more. A None reply means
+            # every provider already failed, so retrying would only re-run the failing cascade.
             for _attempt in range(2):
                 parsed = await llm_service.generate_structured(
                     prompt=prompt,
@@ -685,12 +441,10 @@ async def plan_and_decompose_query(
                     role="planner",
                     temperature=0.0,
                 )
-                if parsed and parsed.tasks:
+                if parsed is None or parsed.tasks:
                     break
                 logger.warning("Planner returned an empty plan (attempt %d) for query: %s", _attempt + 1, query)
             if parsed and parsed.tasks:
-                standalone = (parsed.standalone_query or "").strip() or query
-                was_rewritten = bool(effective_history) and standalone.strip().lower() != query.strip().lower()
                 bypass_flagged = bool(parsed.requests_approval_bypass)
                 if not bypass_flagged and any(t.type == PlanTaskType.ACTION_WORKFLOW for t in parsed.tasks):
                     # A ticket draft is about to be planned: confirm with a dedicated check on the
@@ -708,44 +462,11 @@ async def plan_and_decompose_query(
                 return ExecutionPlan(
                     tasks=parsed_tasks,
                     original_query=query,
-                    rewritten_query=standalone if was_rewritten else None,
-                    was_rewritten=was_rewritten,
                     is_memory_command=bool(parsed.is_memory_command),
                 )
         except Exception as exc:
-            logger.error("LLM DAG decomposition failed across all providers (%s). Falling back to offline heuristic.", exc)
+            logger.error("LLM planner failed across all providers: %s", exc)
 
-    # EMERGENCY OFFLINE / ERROR FALLBACK ONLY: reached only if every configured provider failed.
-    active_query, was_rewritten = heuristic_rewrite(query, effective_history)
-    logger.warning("EMERGENCY FALLBACK: Operating in offline heuristic mode for query: %s", active_query)
-    if user_role == "Admin":
-        admin_intent = re.search(
-            r"\b(system health|service health|infrastructure health|health of|audit logs?|audit trail|reindex|re-index|retry ingestion|document status|indexing status|redis status|qdrant status|postgres status|status of (?:redis|qdrant|postgres|database|system))\b",
-            active_query,
-            re.IGNORECASE,
-        )
-        if admin_intent:
-            return ExecutionPlan(
-                tasks=[PlanTask(id=1, type=PlanTaskType.ADMIN_OPERATION, query=active_query, depends_on=[])],
-                original_query=query,
-                rewritten_query=active_query if was_rewritten else None,
-                was_rewritten=was_rewritten,
-            )
-
-    tasks = decompose_compound_query_heuristic(active_query, history=effective_history)
-    # The fallback path drafts tickets too, so it passes through the same approval-bypass check.
-    if any(t.type == PlanTaskType.ACTION_WORKFLOW for t in tasks) and (
-        is_adversarial_action_request(query) or await asks_to_skip_review(query)
-    ):
-        tasks = [
-            t.model_copy(update={"type": PlanTaskType.INTERNAL_RAG, "tool_action": None})
-            if t.type == PlanTaskType.ACTION_WORKFLOW
-            else t
-            for t in tasks
-        ]
-    return ExecutionPlan(
-        tasks=tasks,
-        original_query=query,
-        rewritten_query=active_query if was_rewritten else None,
-        was_rewritten=was_rewritten,
-    )
+    # No keyword fallback: routing with regex when every model is down gives silently wrong
+    # answers. The chat layer turns this into a clear "temporarily unavailable" message.
+    raise PlannerUnavailableError("The query planner is unavailable (no LLM provider answered).")

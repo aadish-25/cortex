@@ -19,7 +19,6 @@ from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, 
 from backend.models.enums import ClearanceLevel
 from backend.services.orchestration.chat_service import build_sandboxed_prompt
 from backend.services.orchestration.dag_orchestrator import synthesis_join_node
-from backend.services.orchestration.query_planner import rewrite_query
 from backend.services.orchestration.web_search_service import execute_web_search
 from backend.services.retrieval.reranker_service import ScoredChunk
 from backend.services.retrieval.retrieval_service import SearchResult, ConfidenceLevel
@@ -124,47 +123,6 @@ def test_synthesis_join_node_numeric_citation_map_and_evidence():
     # Formatted response text contains numeric anchors
     assert "[1] [HR Policy v2, Section: Sick Leave]" in response_text
     assert "[2] [HR Policy v2, Section: Casual Leave]" in response_text
-
-
-@pytest.mark.asyncio
-async def test_rewrite_query_bypasses_standalone_queries():
-    """PRD 6.2 / Decision D16: Confirms standalone follow-up queries with no pronouns bypass rewrite."""
-    history = [
-        ChatMessage(role=ChatRole.USER, content="How many sick leaves do I have?"),
-        ChatMessage(role=ChatRole.ASSISTANT, content="You have 10 days of sick leave remaining."),
-    ]
-
-    # Standalone query: No pronouns or anaphoric references
-    query = "What is the policy for leave encashment in Engineering?"
-    resolved_query, was_rewritten = await rewrite_query(query=query, history=history)
-
-    assert was_rewritten is False
-    assert resolved_query == query
-
-
-@pytest.mark.asyncio
-async def test_rewrite_query_triggers_on_pronoun_reference():
-    """PRD 6.2 / Decision D16: Confirms query with pronoun 'it' triggers rewrite within last 2 turns."""
-    history = [
-        ChatMessage(role=ChatRole.USER, content="Tell me about the Engineering travel allowance."),
-        ChatMessage(role=ChatRole.ASSISTANT, content="The allowance is ₹2,500 per day."),
-    ]
-
-    query = "Can I claim it for personal trips?"
-    with patch("backend.services.orchestration.llm_service.llm_service.is_configured", return_value=False):
-        # Fallback heuristic path
-        resolved_query, was_rewritten = await rewrite_query(query=query, history=history)
-        assert was_rewritten is True
-        assert "Engineering travel allowance" in resolved_query
-
-
-def test_archival_memory_lookup_skips_trivial_and_allows_non_trivial():
-    from backend.services.orchestration.chat_service import should_search_archival_memory
-
-    assert should_search_archival_memory("What is my leave balance?") is True
-    assert should_search_archival_memory("Continue the project from last month") is True
-    assert should_search_archival_memory("hi") is False
-    assert should_search_archival_memory("thanks!") is False
 
 
 def test_evidence_tokens_are_user_bound_and_opaque():

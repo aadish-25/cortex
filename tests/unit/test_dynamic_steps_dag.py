@@ -369,17 +369,13 @@ async def test_jira_get_issue_enforces_department_rbac():
 
 
 @pytest.mark.asyncio
-async def test_jira_get_issue_normalizes_lowercase_key_and_offline_routing():
-    """Lowercase Jira keys resolve cleanly under JIRA_GET_ISSUE and uppercase keys route offline to STRUCTURED_LOOKUP."""
+async def test_jira_get_issue_normalizes_lowercase_key():
+    """Lowercase Jira keys resolve cleanly under JIRA_GET_ISSUE."""
     from unittest.mock import AsyncMock, MagicMock, patch
     from backend.models.chat import ToolAction
     from backend.models.enums import ClearanceLevel, Role
     from backend.models.user import User
     from backend.services.orchestration.dag_orchestrator import execute_task
-    from backend.services.orchestration.query_planner import classify_task_intent
-
-    assert classify_task_intent("Tell me about ENG-148") == PlanTaskType.STRUCTURED_LOOKUP
-    assert classify_task_intent("Raise a Jira ticket for ENG-148") == PlanTaskType.ACTION_WORKFLOW
 
     admin = User(
         username="u_admin2",
