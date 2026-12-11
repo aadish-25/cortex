@@ -45,10 +45,8 @@ frontend-experiments/
 *.tsbuildinfo
 scripts/capture_*.py
 
-# Logs
-logs/**/*.log
-logs/*.log
-!logs/**/.gitkeep
+# Logs (all of logs/; the app creates the folders at startup)
+logs/
 
 # OS and IDE files
 .DS_Store
@@ -64,3 +62,6 @@ Makefile
 evals/run_planner_equivalence.py
 evals/run_planner_json_modes.py
 evals/data/changes_log.md
+
+# Local-only Claude instructions
+CLAUDE.local.md
