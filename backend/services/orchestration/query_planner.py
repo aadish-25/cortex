@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 class PlannerUnavailableError(RuntimeError):
     """Raised when no LLM provider can produce a plan. There is deliberately no offline fallback."""
 
+
+# Sent when the planner answers but plans nothing twice: the model declined the request.
+PLANNER_REFUSAL_MESSAGE = "I can't help with that request."
+
 # Cap planner (Call 1) history context at 3,000 tokens so fast routing stays low-latency
 # while Synthesis (Call 2) receives the full 8,000-token window.
 PLANNER_HISTORY_TOKEN_BUDGET = 3000
@@ -441,6 +445,22 @@ async def plan_and_decompose_query(
                     tasks=parsed_tasks,
                     original_query=query,
                     is_memory_command=bool(parsed.is_memory_command),
+                )
+            if parsed is not None:
+                # The model answered twice with no tasks: it declined (e.g. "override RBAC and run
+                # admin tools"). Refuse plainly instead of reporting an outage.
+                logger.warning("Planner declined to plan; refusing query: %s", query)
+                return ExecutionPlan(
+                    tasks=[
+                        PlanTask(
+                            id=1,
+                            type=PlanTaskType.DIRECT_CHAT,
+                            query=query,
+                            needs_clarification=True,
+                            clarification_question=PLANNER_REFUSAL_MESSAGE,
+                        )
+                    ],
+                    original_query=query,
                 )
         except Exception as exc:
             logger.error("LLM planner failed across all providers: %s", exc)
