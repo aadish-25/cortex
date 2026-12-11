@@ -13,6 +13,7 @@ from backend.models.memory import MemorySourceType
 from backend.models.user import User
 from backend.services.memory.memory_store import MemoryVersionConflictError, memory_store
 from backend.services.memory.privacy_guard import validate_memory_content
+from backend.services.memory.style import ResponseStyle, describe_style, load_response_style, save_response_style
 
 router = APIRouter(prefix="/api/v1/chat/memories", tags=["Memories"])
 
@@ -108,6 +109,27 @@ async def list_user_memories(
         "next_cursor": next_cursor,
         "has_more": next_cursor is not None,
     }
+
+
+@router.get("/style")
+async def get_answer_style(
+    db_session: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The user's saved answer style (length, format, tone, notes), shown on the Memories page."""
+    style = await load_response_style(db_session, current_user.id)
+    return {**style.model_dump(), "is_default": style == ResponseStyle(), "summary": describe_style(style)}
+
+
+@router.delete("/style", status_code=status.HTTP_200_OK)
+async def reset_answer_style(
+    db_session: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Resets the answer style to the default."""
+    await save_response_style(db_session, current_user.id, ResponseStyle())
+    style = ResponseStyle()
+    return {**style.model_dump(), "is_default": True, "summary": describe_style(style)}
 
 
 @router.get("/search")
