@@ -4,9 +4,7 @@ from typing import List, Optional
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.models.memory import MemoryCategory
 from backend.models.user import User
-from backend.services.memory.command_detector import has_broad_personal_cue, is_trivial_message
 from backend.services.memory.manager.types import MEMORY_RETRIEVAL_THRESHOLD
 from backend.services.memory.store.repository import MemoryStore
 
@@ -24,12 +22,11 @@ async def retrieve_relevant_user_memories(
     max_semantic: int = 5,
 ) -> List[str]:
     """
-    Zero-LLM-cost hybrid retrieval:
-      1. Always load active `preference` memories (Redis-cached, <3ms).
-      2. Fast-exit (<1ms) if the user has 0 active non-preference memories.
-      3. Skip vector search on tiny trivial greetings/acknowledgments.
-      4. Run local ONNX FastEmbed + Qdrant search (~25ms, PG-verified active rows).
-      5. Broad-personal PG fallback (0 LLM calls) when indirect phrasing has low semantic overlap.
+    No-LLM retrieval:
+      1. Always load active `preference` memories (Redis-cached).
+      2. Stop if the user has no other active memories.
+      3. Otherwise one Qdrant similarity search at MEMORY_RETRIEVAL_THRESHOLD, the only threshold
+         used for reading facts. No regex decides whether to search.
     """
     formatted: List[str] = []
     seen_texts: set[str] = set()
@@ -43,7 +40,7 @@ async def retrieve_relevant_user_memories(
     except Exception as exc:
         logger.warning("Failed to load user preferences (%s); continuing", exc)
 
-    if not query or is_trivial_message(query):
+    if not (query or "").strip():
         return formatted
 
     try:
@@ -67,22 +64,5 @@ async def retrieve_relevant_user_memories(
         if mem.content not in seen_texts:
             seen_texts.add(mem.content)
             formatted.append(f"[{mem.category}] {mem.content}")
-
-    if len(semantic_hits) < 2 and has_broad_personal_cue(query):
-        recent_personal = await store.get_recent_active_by_categories(
-            session=session,
-            user_id=user.id,
-            categories=[
-                MemoryCategory.PROJECT_CONTEXT.value,
-                MemoryCategory.TECH_STACK.value,
-                MemoryCategory.GOAL.value,
-                MemoryCategory.WORKFLOW.value,
-            ],
-            limit=max_semantic,
-        )
-        for mem in recent_personal:
-            if mem.content not in seen_texts:
-                seen_texts.add(mem.content)
-                formatted.append(f"[{mem.category}] {mem.content}")
 
     return formatted[:10]
