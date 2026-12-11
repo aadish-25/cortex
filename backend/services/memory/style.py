@@ -49,6 +49,14 @@ class ResponseStyleUpdate(BaseModel):
         default="unchanged",
         description="unchanged unless the user explicitly asked for a tone. Never infer tone from how they write.",
     )
+    applies_from_now_on: bool = Field(
+        default=False,
+        description=(
+            "true only if the user said this should apply to future answers (always, from now on, in general, "
+            "I prefer, I like). false when it is about one answer: 'detailed' or 'shorter' right after an answer, "
+            "'in 120 words', 'explain that in bullets', 'give the last one in detail'."
+        ),
+    )
     add_notes: List[str] = Field(
         default_factory=list,
         description="Other lasting answer-format wishes in a few words each, e.g. 'include code examples'.",
@@ -57,6 +65,9 @@ class ResponseStyleUpdate(BaseModel):
     reset: bool = Field(default=False, description="True only if the user asked to go back to the default answer style.")
 
     def is_empty(self) -> bool:
+        # A request about one answer is handled by that answer, never saved as a setting.
+        if not self.applies_from_now_on:
+            return True
         return (
             self.length == "unchanged" and self.format == "unchanged" and self.tone == "unchanged"
             and not self.add_notes and not self.clear_notes and not self.reset
@@ -102,6 +113,8 @@ def render_style_rules(style: Optional[ResponseStyle]) -> str:
 
 
 def apply_style_update(style: ResponseStyle, update: ResponseStyleUpdate) -> ResponseStyle:
+    if update.is_empty():
+        return style
     if update.reset:
         style = ResponseStyle()
     data = style.model_dump()
