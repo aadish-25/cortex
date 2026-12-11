@@ -50,6 +50,18 @@ class DeleteDocumentResponse(BaseModel):
     id: uuid.UUID
 
 
+def _enqueue_ingestion(document_id: uuid.UUID) -> Optional[str]:
+    """Queues indexing of a stored document on the Celery worker. Returns the job id, or None if the queue is unreachable."""
+    try:
+        from backend.worker.tasks import reindex_document_task
+
+        task = reindex_document_task.delay(str(document_id))
+        return str(getattr(task, "id", "") or "queued")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Ingestion queue unavailable for %s (%s); indexing inline.", document_id, exc)
+        return None
+
+
 @router.post("/upload", response_model=DocumentUploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     file: UploadFile = File(...),
@@ -105,11 +117,22 @@ async def upload_document(
         clearance_level=clearance_level,
         title=doc_title,
     )
-    new_doc.storage_path = persist_document_file(new_doc.id, filename, content)
+    new_doc.storage_path = await asyncio.to_thread(persist_document_file, new_doc.id, filename, content)
     session.add(new_doc)
     await session.commit()
     await record_document_processing_log(session, new_doc.id, "upload", "STARTED", "Source file stored; ingestion started.")
 
+    # Parsing, embedding and indexing run on the Celery worker so the API process stays free.
+    # The document stays UPDATING until the worker activates it (the admin table polls for that).
+    if await asyncio.to_thread(_enqueue_ingestion, new_doc.id) is not None:
+        await session.refresh(new_doc)
+        return DocumentUploadResponse(
+            document=DocumentRead.model_validate(new_doc).model_copy(update={"is_latest": True, "has_source_file": has_stored_source_file(new_doc.storage_path)}),
+            chunks_indexed=0,
+            is_new_version=is_new_version,
+        )
+
+    # Worker queue unreachable: ingest in this request instead so the upload still completes.
     try:
         # 2. Parse file sections off event loop
         sections = await asyncio.to_thread(parse_file, filename, content)
