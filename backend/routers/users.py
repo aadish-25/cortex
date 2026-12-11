@@ -207,6 +207,21 @@ async def suggest_company_email(
     return {"suggested_email": candidate, "suggested_username": u_candidate}
 
 
+@router.get("/my-email-requests")
+async def get_my_email_requests(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """List the current user's email revision requests."""
+    stmt = (
+        select(EmailChangeRequest)
+        .where(EmailChangeRequest.user_id == current_user.id)
+        .order_by(col(EmailChangeRequest.created_at).desc())
+    )
+    res = await session.execute(stmt)
+    return res.scalars().all()
+
+
 @router.get("/{user_id}", response_model=UserRead)
 async def get_user_by_id(
     user_id: uuid.UUID,
@@ -479,18 +494,3 @@ async def request_email_change(
         "request_id": str(req.id),
         "requested_email": req.requested_email,
     }
-
-
-@router.get("/my-email-requests")
-async def get_my_email_requests(
-    current_user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db),
-):
-    """List the current user's email revision requests."""
-    stmt = (
-        select(EmailChangeRequest)
-        .where(EmailChangeRequest.user_id == current_user.id)
-        .order_by(col(EmailChangeRequest.created_at).desc())
-    )
-    res = await session.execute(stmt)
-    return res.scalars().all()

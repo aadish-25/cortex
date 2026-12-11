@@ -361,11 +361,44 @@ async def test_jira_get_issue_enforces_department_rbac():
         "url": "https://weareinterns.atlassian.net/browse/FNA-12",
     }
     task = PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, tool_action=ToolAction.JIRA_GET_ISSUE, query="FNA-12")
-    with patch("backend.services.integrations.jira_service.jira_service.get_issue_details", new=AsyncMock(return_value=fake_details)):
+    raw_issue = {"key": "FNA-12", "fields": {"summary": fake_details["summary"], "project": {"key": "FNA"}, "status": {"name": "Open"}}}
+    get_issue = AsyncMock(return_value=raw_issue)
+    with patch("backend.services.integrations.jira_service.jira_service.get_issue", get_issue):
         out, cites = await execute_task(task, MagicMock(), AsyncMock(), eng_user, {})
 
     assert out["status"] == "ACCESS_DENIED"
     assert cites == []
+    get_issue.assert_not_awaited()  # denied from the key prefix, before any Jira call
+
+
+@pytest.mark.asyncio
+async def test_jira_read_fails_closed_for_unmapped_project():
+    """A project with no department mapping (e.g. ITSD) is denied to non-admins, not allowed."""
+    from unittest.mock import AsyncMock, patch
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+    from backend.services.integrations.jira_service import jira_service
+
+    eng_user = User(
+        username="u_eng2",
+        email="eng2@cortex.dev",
+        hashed_password="x",
+        role=Role.EMPLOYEE,
+        department="Engineering",
+        clearance_level=ClearanceLevel.INTERNAL,
+    )
+    get_issue = AsyncMock(return_value={"key": "ITSD-3", "fields": {"project": {"key": "ITSD"}}})
+    with patch.object(jira_service, "get_issue", get_issue):
+        details = await jira_service.get_issue_details("ITSD-3", eng_user)
+    assert details["status"] == "ACCESS_DENIED"
+
+    # An ENG key whose issue Jira reports under another project is denied too.
+    get_issue_moved = AsyncMock(return_value={"key": "FNA-9", "fields": {"project": {"key": "FNA"}}})
+    with patch.object(jira_service, "get_issue", get_issue_moved), patch.object(
+        type(jira_service), "is_configured", new=property(lambda self: True)
+    ):
+        details = await jira_service.get_issue_details("ENG-9", eng_user)
+    assert details["status"] == "ACCESS_DENIED"
 
 
 @pytest.mark.asyncio
@@ -401,7 +434,7 @@ async def test_jira_get_issue_normalizes_lowercase_key():
     with patch("backend.services.integrations.jira_service.jira_service.get_issue_details", spy):
         out, cites = await execute_task(task, MagicMock(), AsyncMock(), admin, {})
 
-    spy.assert_awaited_once_with("ENG-148")
+    spy.assert_awaited_once_with("ENG-148", admin)
     assert out["status"] == "LOOKUP_RESOLVED"
     assert out["intent"] == "JIRA_ISSUE"
     assert cites == ["https://weareinterns.atlassian.net/browse/ENG-148"]

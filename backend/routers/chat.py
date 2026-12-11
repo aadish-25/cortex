@@ -152,7 +152,10 @@ async def send_chat_message(
       - 'done': Final message ID and conversation ID
     Supports reconnection replay from Redis Stream buffer via 'Last-Event-ID'.
     """
-    if not last_event_id:
+    # Only a true reconnect (Last-Event-ID *and* the message being replayed) skips the limit;
+    # anything else runs a full new turn in stream_chat_turn and must count against it.
+    is_replay = bool(last_event_id and payload.message_id)
+    if not is_replay:
         await enforce_chat_limit(str(current_user.id))
     client = get_qdrant_client()
     if payload.conversation_id:
@@ -380,7 +383,10 @@ async def regenerate_assistant_message(
     current_user: User = Depends(get_current_user),
 ):
     """Generate another assistant variant linked to the original user turn."""
-    if not last_event_id:
+    # Only a true reconnect (Last-Event-ID *and* the message being replayed) skips the limit;
+    # anything else runs a full new turn in stream_chat_turn and must count against it.
+    is_replay = bool(last_event_id and payload.message_id)
+    if not is_replay:
         await enforce_chat_limit(str(current_user.id))
     target_result = await db_session.execute(
         select(Message).where(Message.id == assistant_message_id, Message.sender == "assistant")

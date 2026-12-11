@@ -10,6 +10,7 @@ from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, 
 from backend.services.orchestration.approval_check import asks_to_skip_review
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.memory_service import estimate_token_count
+from backend.services.orchestration.web_search_service import escape_external_untrusted_content
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +156,7 @@ def format_conversation_history(
         selected_lines: List[str] = []
         used = 0
         for m in reversed(dialogue):
-            line = f"{m.role.value.capitalize()}: {m.content}"
+            line = f"{m.role.value.capitalize()}: {escape_external_untrusted_content(m.content)}"
             t = estimate_token_count(line)
             if selected_lines and (used + t > remaining):
                 break
@@ -164,7 +165,7 @@ def format_conversation_history(
         parts.extend(selected_lines)
     else:
         for m in dialogue:
-            parts.append(f"{m.role.value.capitalize()}: {m.content}")
+            parts.append(f"{m.role.value.capitalize()}: {escape_external_untrusted_content(m.content)}")
 
     return "\n".join(parts)
 
@@ -269,7 +270,7 @@ async def plan_followup_round(
         "7. Emit at most "
         f"{max_new_tasks} concise task(s). Set `is_sufficient=true` and `next_tasks=[]` if no new lookup is genuinely helpful.\n\n"
         f"Authenticated role: {user_role or 'Unknown'}\n"
-        f"Original User Query: {query}\n\n"
+        f"Original User Query: {escape_external_untrusted_content(query)}\n\n"
         f"Completed Tasks:\n{completed_summary}\n\n"
         f"{observations_summary}\n"
     )
@@ -302,7 +303,13 @@ async def plan_followup_round(
         # Never allow untrusted Round 1 observations to spawn unrequested Jira drafts or admin diagnostics
         if sanitized.type == PlanTaskType.ACTION_WORKFLOW and not user_requested_action:
             continue
-        if sanitized.type == PlanTaskType.ADMIN_OPERATION and user_role != "Admin":
+        # Admin operations only ever come from the user's own words in round 1, for every role:
+        # a poisoned document or issue must not be able to trigger a reindex for an admin.
+        if sanitized.type == PlanTaskType.ADMIN_OPERATION:
+            continue
+        # Follow-up web searches would be built from internal observations and send internal
+        # text to a third-party search engine.
+        if sanitized.type == PlanTaskType.EXTERNAL_WEB:
             continue
         if sanitized.type == PlanTaskType.DIRECT_CHAT:
             continue
@@ -413,7 +420,7 @@ async def plan_and_decompose_query(
         prompt = (
             f"Authenticated role: {user_role or 'Unknown'}\n\n"
             f"{history_section}"
-            f"<latest_message>\n{query}\n</latest_message>\n"
+            f"<latest_message>\n{escape_external_untrusted_content(query)}\n</latest_message>\n"
         )
 
         planner_sys_tokens = estimate_token_count(PLANNER_SYSTEM_PROMPT)

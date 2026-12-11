@@ -1,10 +1,12 @@
-import datetime
+import atexit
 import json
 import logging
-from logging.handlers import RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
+import queue
 from pathlib import Path
 import sys
+import time
 from typing import Any, Optional
 
 from backend.core.config import BASE_DIR
@@ -98,52 +100,77 @@ def log_llm_interaction(
     transparency_badge: str = "EXACT_PUBLISHED",
 ) -> None:
     """
-    Industry-standard structured logger for LLM calls.
-    Writes full prompt, response, latency, token consumption, and cost metadata
-    to logs/test/test_llm_calls.log or logs/general/llm_calls.log.
+    Structured log line per LLM call (provider, model, latency, tokens, cost, status, caller).
+
+    Prompts and responses are NOT written by default: they contain retrieved confidential
+    chunks, user messages, memories and the user's name/email. Set LOG_LLM_PROMPTS=true in .env
+    to include them while debugging. The file rotates (LLM_LOG_MAX_BYTES x LLM_LOG_BACKUP_COUNT)
+    and is written by a background thread, so a call never waits on disk I/O.
     """
-    target_dir = get_active_log_dir()
-    llm_log_name = "test_llm_calls.log" if target_dir == TEST_LOGS_DIR else "llm_calls.log"
-    llm_log_path = target_dir / llm_log_name
+    from backend.core.config import settings
 
-    mode_label = "TEST" if target_dir == TEST_LOGS_DIR else "GENERAL"
-    now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-    # Format response if Pydantic model or dict
-    if hasattr(response_content, "model_dump_json"):
-        formatted_output = response_content.model_dump_json(indent=2)
-    elif isinstance(response_content, (dict, list)):
-        formatted_output = json.dumps(response_content, indent=2)
-    else:
-        formatted_output = str(response_content).strip()
+    llm_logger = _get_llm_call_logger()
+    if llm_logger is None:
+        return
 
     total_tokens = prompt_tokens + completion_tokens
-
-    delimiter = "=" * 80
-    sub_delimiter = "-" * 80
-
     entry = (
-        f"\n{delimiter}\n"
-        f"[{now_str} UTC] [{mode_label}] LLM INVOCATION\n"
-        f"Provider:        {provider}\n"
-        f"Model:           {model}\n"
-        f"API Key:         {api_key_masked or 'N/A'}\n"
-        f"Latency:         {latency_ms:.1f} ms\n"
-        f"Status:          {status}\n"
-        f"Caller:          {caller or 'LLMService'}\n"
-        f"Tokens:          Prompt={prompt_tokens} | Completion={completion_tokens} | Total={total_tokens}\n"
-        f"Est. Value:      ${estimated_cost:.6f} [{transparency_badge}]\n"
-        f"{sub_delimiter}\n"
-        f"SYSTEM PROMPT:\n{system_prompt.strip() if system_prompt else 'None'}\n"
-        f"{sub_delimiter}\n"
-        f"USER PROMPT:\n{user_prompt.strip()}\n"
-        f"{sub_delimiter}\n"
-        f"RESPONSE OUTPUT:\n{formatted_output}\n"
-        f"{delimiter}\n"
+        f"provider={provider} model={model} key={api_key_masked or 'N/A'} latency_ms={latency_ms:.1f} "
+        f"status={status} caller={caller or 'LLMService'} tokens={prompt_tokens}+{completion_tokens}={total_tokens} "
+        f"est_cost=${estimated_cost:.6f} [{transparency_badge}]"
     )
 
+    if settings.LOG_LLM_PROMPTS:
+        if hasattr(response_content, "model_dump_json"):
+            formatted_output = response_content.model_dump_json(indent=2)
+        elif isinstance(response_content, (dict, list)):
+            formatted_output = json.dumps(response_content, indent=2)
+        else:
+            formatted_output = str(response_content).strip()
+        sub_delimiter = "-" * 80
+        entry += (
+            f"\n{sub_delimiter}\nSYSTEM PROMPT:\n{system_prompt.strip() if system_prompt else 'None'}\n"
+            f"{sub_delimiter}\nUSER PROMPT:\n{user_prompt.strip()}\n"
+            f"{sub_delimiter}\nRESPONSE OUTPUT:\n{formatted_output}\n{'=' * 80}"
+        )
+
+    llm_logger.info(entry)
+
+
+_LLM_CALL_LOGGER: Optional[logging.Logger] = None
+_LLM_CALL_LISTENER: Optional[QueueListener] = None
+
+
+def _get_llm_call_logger() -> Optional[logging.Logger]:
+    """Lazily builds the rotating, queue-backed logger for LLM call records."""
+    global _LLM_CALL_LOGGER, _LLM_CALL_LISTENER
+    if _LLM_CALL_LOGGER is not None:
+        return _LLM_CALL_LOGGER
+    from backend.core.config import settings
+
     try:
-        with open(llm_log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
+        target_dir = get_active_log_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        llm_log_name = "test_llm_calls.log" if target_dir == TEST_LOGS_DIR else "llm_calls.log"
+        file_handler = RotatingFileHandler(
+            target_dir / llm_log_name,
+            maxBytes=settings.LLM_LOG_MAX_BYTES,
+            backupCount=settings.LLM_LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(logging.Formatter("[%(asctime)s UTC] %(message)s"))
+        file_handler.formatter.converter = time.gmtime  # type: ignore[union-attr]
+        log_queue: "queue.SimpleQueue[logging.LogRecord]" = queue.SimpleQueue()
+        listener = QueueListener(log_queue, file_handler, respect_handler_level=False)
+        listener.start()
+        atexit.register(listener.stop)
+
+        llm_logger = logging.getLogger("cortex.llm_calls")
+        llm_logger.setLevel(logging.INFO)
+        llm_logger.propagate = False  # never echo prompts to the console or app log
+        llm_logger.handlers = [QueueHandler(log_queue)]
+        _LLM_CALL_LOGGER, _LLM_CALL_LISTENER = llm_logger, listener
     except Exception as e:
-        logging.getLogger(__name__).warning("Failed to write LLM interaction log: %s", e)
+        logging.getLogger(__name__).warning("LLM call log unavailable: %s", e)
+        return None
+    return _LLM_CALL_LOGGER
