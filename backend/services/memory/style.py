@@ -32,11 +32,23 @@ class ResponseStyle(BaseModel):
 
 
 class ResponseStyleUpdate(BaseModel):
-    """Only the fields the user changed this turn; null means unchanged."""
+    """Only what the user explicitly asked to change. "unchanged" is the normal value.
 
-    length: Optional[Length] = Field(default=None, description="concise, balanced or detailed, only if the user asked for it")
-    format: Optional[Format] = Field(default=None, description="bullets, prose or auto, only if the user asked for it")
-    tone: Optional[Tone] = Field(default=None, description="neutral, casual or formal, only if the user asked for it")
+    Each field has an explicit "unchanged" option: the structured-output schema makes every field
+    required, so a nullable field got filled with a guess (a "hi" read as casual tone)."""
+
+    length: Literal["unchanged", "concise", "balanced", "detailed"] = Field(
+        default="unchanged",
+        description="unchanged unless the user said they ALWAYS want shorter or longer answers. A word count for one question is not a preference.",
+    )
+    format: Literal["unchanged", "auto", "bullets", "prose"] = Field(
+        default="unchanged",
+        description="unchanged unless the user said how they want answers formatted from now on.",
+    )
+    tone: Literal["unchanged", "neutral", "casual", "formal"] = Field(
+        default="unchanged",
+        description="unchanged unless the user explicitly asked for a tone. Never infer tone from how they write.",
+    )
     add_notes: List[str] = Field(
         default_factory=list,
         description="Other lasting answer-format wishes in a few words each, e.g. 'include code examples'.",
@@ -45,17 +57,23 @@ class ResponseStyleUpdate(BaseModel):
     reset: bool = Field(default=False, description="True only if the user asked to go back to the default answer style.")
 
     def is_empty(self) -> bool:
-        return not (self.length or self.format or self.tone or self.add_notes or self.clear_notes or self.reset)
+        return (
+            self.length == "unchanged" and self.format == "unchanged" and self.tone == "unchanged"
+            and not self.add_notes and not self.clear_notes and not self.reset
+        )
 
 
 _LENGTH_RULES = {
-    "concise": "Keep answers short: a few sentences unless the user asks for more.",
+    "concise": "Keep answers short unless the question asks for a length.",
     "balanced": "Be direct and concise.",
-    "detailed": "Give thorough, detailed answers that explain the reasoning.",
+    "detailed": "Give thorough answers that explain the reasoning, unless the question asks for a length.",
 }
 _FORMAT_RULES = {
     "auto": "Use bullets only for lists of three or more items.",
-    "bullets": "Format answers as bullet points.",
+    "bullets": (
+        "The user likes bullet points: use them when an answer has several separate points. "
+        "A short or one-line answer stays a plain sentence."
+    ),
     "prose": "Write in short paragraphs; avoid bullet lists.",
 }
 _TONE_RULES = {
@@ -89,7 +107,7 @@ def apply_style_update(style: ResponseStyle, update: ResponseStyleUpdate) -> Res
     data = style.model_dump()
     for field in ("length", "format", "tone"):
         value = getattr(update, field)
-        if value:
+        if value and value != "unchanged":
             data[field] = value
     notes: List[str] = [] if update.clear_notes else list(data["notes"])
     for raw in update.add_notes:
@@ -122,11 +140,17 @@ async def save_response_style(session: AsyncSession, user_id: uuid.UUID, style: 
 
 
 def describe_style(style: ResponseStyle) -> str:
-    """Plain-English summary for the user-facing confirmation."""
-    parts = [f"{style.length} length", f"{style.format} format"]
-    if style.tone != "neutral":
-        parts.append(f"{style.tone} tone")
-    text = ", ".join(parts)
-    if style.notes:
-        text += "; also: " + "; ".join(style.notes)
-    return text
+    """Plain-English summary of the non-default parts, e.g. "bullet points; casual tone"."""
+    return describe_change(ResponseStyle(), style) if style != ResponseStyle() else "default (no preferences set)"
+
+
+def describe_change(old: ResponseStyle, new: ResponseStyle) -> str:
+    """Names only what changed, e.g. "bullet points", so the confirmation never lists unchanged fields."""
+    words = {"bullets": "bullet points", "prose": "paragraphs instead of bullets", "auto": "default formatting",
+             "concise": "shorter answers", "detailed": "more detailed answers", "balanced": "default length",
+             "casual": "casual tone", "formal": "formal tone", "neutral": "default tone"}
+    parts = [words[getattr(new, f)] for f in ("format", "length", "tone") if getattr(new, f) != getattr(old, f)]
+    parts += [n for n in new.notes if n not in old.notes]
+    if old.notes and not new.notes:
+        parts.append("cleared other format wishes")
+    return ", ".join(parts) or "no change"
