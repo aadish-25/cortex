@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(
                 asyncio.to_thread(_warmup_local_models),
                 redis_manager.get_client(),
-                rate_limiter._get_redis(),
+                rate_limiter.warm_up(),
             )
             logger.info("Local retrieval, reranker models, and Redis pools warmed up and ready.")
         except Exception as exc:

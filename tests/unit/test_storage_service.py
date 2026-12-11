@@ -116,3 +116,9 @@ async def test_attachment_upload_endpoint():
         bad_resp = await client.post("/api/v1/actions/attachments", headers=headers, files=bad_files)
         assert bad_resp.status_code == 400
         assert "Unsupported file type" in bad_resp.json()["detail"]
+
+        # 3. Reject a renamed file whose bytes do not match its extension
+        renamed = {"file": ("receipt.png", b"MZ\x90\x00not-a-png", "image/png")}
+        renamed_resp = await client.post("/api/v1/actions/attachments", headers=headers, files=renamed)
+        assert renamed_resp.status_code == 400
+        assert "not a valid" in renamed_resp.json()["detail"]

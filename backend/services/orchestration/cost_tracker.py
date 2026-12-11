@@ -1,10 +1,11 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import case, func
 from sqlmodel import select
 
 from backend.models.token_usage import TokenUsageLog
@@ -232,15 +233,16 @@ class CostTracker:
             created_at=datetime.now(timezone.utc),
         )
 
-        if session is not None:
-            try:
-                from backend.db.database import async_session
+        # Every call is billed, whether or not the caller passed a session: the row is written on
+        # its own short session so it never joins (or breaks) the caller's transaction.
+        try:
+            from backend.db.database import async_session
 
-                async with async_session() as telemetry_session:
-                    telemetry_session.add(log_entry)
-                    await telemetry_session.commit()
-            except Exception as e:
-                logger.error("Failed to commit TokenUsageLog to isolated telemetry session: %s", e)
+            async with async_session() as telemetry_session:
+                telemetry_session.add(log_entry)
+                await telemetry_session.commit()
+        except Exception as e:
+            logger.error("Failed to commit TokenUsageLog to isolated telemetry session: %s", e)
 
         return log_entry
 
@@ -251,76 +253,7 @@ class CostTracker:
         """
         if session is not None:
             try:
-                stmt = select(TokenUsageLog)
-                result = await session.execute(stmt)
-                logs: List[TokenUsageLog] = list(result.scalars().all())
-
-                total_tokens = sum(l.total_tokens for l in logs)
-                total_est_cost = sum(l.estimated_cost_usd for l in logs)
-                is_all_free = all(l.is_free_tier for l in logs)
-
-                provider_breakdown: Dict[str, Dict[str, Any]] = {}
-                user_breakdown: Dict[str, Dict[str, Any]] = {}
-
-                for l in logs:
-                    # Provider breakdown
-                    if l.provider not in provider_breakdown:
-                        provider_breakdown[l.provider] = {
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_tokens": 0,
-                            "estimated_cost_usd": 0.0,
-                            "is_free_tier": l.is_free_tier,
-                            "models": {},
-                        }
-                    pb = provider_breakdown[l.provider]
-                    pb["prompt_tokens"] += l.prompt_tokens
-                    pb["completion_tokens"] += l.completion_tokens
-                    pb["total_tokens"] += l.total_tokens
-                    pb["estimated_cost_usd"] = round(pb["estimated_cost_usd"] + l.estimated_cost_usd, 6)
-
-                    # Model breakdown inside provider
-                    if l.model not in pb["models"]:
-                        rates, _, _ = get_model_pricing(l.model, l.provider)
-                        pb["models"][l.model] = {
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_tokens": 0,
-                            "estimated_cost_usd": 0.0,
-                            "cost_badge": l.cost_badge,
-                            "pricing_note": l.pricing_note,
-                            "rates_per_million": rates,
-                        }
-                    mb = pb["models"][l.model]
-                    mb["prompt_tokens"] += l.prompt_tokens
-                    mb["completion_tokens"] += l.completion_tokens
-                    mb["total_tokens"] += l.total_tokens
-                    mb["estimated_cost_usd"] = round(mb["estimated_cost_usd"] + l.estimated_cost_usd, 6)
-
-                    # User breakdown
-                    u_key = str(l.user_id) if l.user_id else "anonymous"
-                    if u_key not in user_breakdown:
-                        user_breakdown[u_key] = {
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_tokens": 0,
-                            "estimated_cost_usd": 0.0,
-                        }
-                    ub = user_breakdown[u_key]
-                    ub["prompt_tokens"] += l.prompt_tokens
-                    ub["completion_tokens"] += l.completion_tokens
-                    ub["total_tokens"] += l.total_tokens
-                    ub["estimated_cost_usd"] = round(ub["estimated_cost_usd"] + l.estimated_cost_usd, 6)
-
-                return {
-                    "total_tokens": total_tokens,
-                    "total_estimated_cost_usd": round(total_est_cost, 6),
-                    "actual_cash_spend_usd": 0.0 if is_all_free else round(total_est_cost, 6),
-                    "is_all_free_tier": is_all_free,
-                    "assumed_cost_notice": "Estimated costs include assumed benchmark valuations for preview/free-tier models. See model badges for specific rate attributions.",
-                    "provider_breakdown": provider_breakdown,
-                    "user_breakdown": user_breakdown,
-                }
+                return await self._summary_from_db(session)
             except Exception as e:
                 logger.warning("Database aggregation failed, falling back to in-memory stats: %s", e)
 
@@ -339,6 +272,88 @@ class CostTracker:
                 "provider_breakdown": {k: dict(v) for k, v in self._provider_stats.items()},
                 "user_breakdown": {k: dict(v) for k, v in self._user_stats.items()},
             }
+
+
+    async def _summary_from_db(self, session: AsyncSession) -> Dict[str, Any]:
+        """Builds the billing summary with GROUP BY queries instead of loading every usage row."""
+        T = TokenUsageLog
+        paid_rows = func.sum(case((T.is_free_tier == False, 1), else_=0))  # noqa: E712  SQL comparison
+        model_rows = (await session.execute(
+            select(
+                T.provider,
+                T.model,
+                func.sum(T.prompt_tokens),
+                func.sum(T.completion_tokens),
+                func.sum(T.total_tokens),
+                func.sum(T.estimated_cost_usd),
+                paid_rows,
+                func.min(T.cost_badge),
+                func.min(T.pricing_note),
+            ).group_by(T.provider, T.model)
+        )).all()
+        user_rows = (await session.execute(
+            select(
+                T.user_id,
+                func.sum(T.prompt_tokens),
+                func.sum(T.completion_tokens),
+                func.sum(T.total_tokens),
+                func.sum(T.estimated_cost_usd),
+            ).group_by(T.user_id)
+        )).all()
+
+        provider_breakdown: Dict[str, Dict[str, Any]] = {}
+        total_tokens = 0
+        total_est_cost = 0.0
+        any_paid = False
+        for provider, model, p_tok, c_tok, t_tok, cost, paid, badge, note in model_rows:
+            p_tok, c_tok, t_tok, cost = int(p_tok or 0), int(c_tok or 0), int(t_tok or 0), float(cost or 0.0)
+            model_is_free = not paid
+            pb = provider_breakdown.setdefault(provider, {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "is_free_tier": True,
+                "models": {},
+            })
+            pb["prompt_tokens"] += p_tok
+            pb["completion_tokens"] += c_tok
+            pb["total_tokens"] += t_tok
+            pb["estimated_cost_usd"] = round(pb["estimated_cost_usd"] + cost, 6)
+            pb["is_free_tier"] = pb["is_free_tier"] and model_is_free
+            rates, _, _ = get_model_pricing(model, provider)
+            pb["models"][model] = {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": t_tok,
+                "estimated_cost_usd": round(cost, 6),
+                "cost_badge": badge,
+                "pricing_note": note,
+                "rates_per_million": rates,
+            }
+            total_tokens += t_tok
+            total_est_cost += cost
+            any_paid = any_paid or not model_is_free
+
+        user_breakdown: Dict[str, Dict[str, Any]] = {
+            (str(user_id) if user_id else "anonymous"): {
+                "prompt_tokens": int(p_tok or 0),
+                "completion_tokens": int(c_tok or 0),
+                "total_tokens": int(t_tok or 0),
+                "estimated_cost_usd": round(float(cost or 0.0), 6),
+            }
+            for user_id, p_tok, c_tok, t_tok, cost in user_rows
+        }
+
+        return {
+            "total_tokens": total_tokens,
+            "total_estimated_cost_usd": round(total_est_cost, 6),
+            "actual_cash_spend_usd": round(total_est_cost, 6) if any_paid else 0.0,
+            "is_all_free_tier": not any_paid,
+            "assumed_cost_notice": "Estimated costs include assumed benchmark valuations for preview/free-tier models. See model badges for specific rate attributions.",
+            "provider_breakdown": provider_breakdown,
+            "user_breakdown": user_breakdown,
+        }
 
 
 cost_tracker = CostTracker()

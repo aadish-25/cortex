@@ -16,14 +16,16 @@ from backend.core.config import settings
 from backend.db.database import async_session
 from backend.core.evidence_tokens import create_evidence_token
 from backend.db.redis import redis_manager
-from backend.models.chat import ChatMessage, ChatRole, Conversation, Message, PlanTaskType, ToolAction
+from backend.models.chat import ChatMessage, ChatRole, Conversation, Message, PlanTaskType
 from backend.models.query_quality import QueryQualityLog
 from backend.models.user import User
 from backend.services.memory.memory_manager import MemoryCommandResult, memory_manager
 from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+from backend.services.retrieval.retrieval_service import FALLBACK_STRING
 from backend.services.orchestration.query_planner import PlannerUnavailableError
 from backend.services.orchestration.llm_service import llm_service
-from backend.services.orchestration.memory_service import estimate_token_count, memory_service
+from backend.core.tokens import estimate_token_count
+from backend.services.orchestration.memory_service import memory_service
 from backend.services.orchestration.web_search_service import (
     PROMPT_DELIMITER_TAG_PATTERN,
     escape_external_untrusted_content,
@@ -37,7 +39,7 @@ from backend.services.retrieval.reranker_service import ConfidenceLevel
 logger = logging.getLogger(__name__)
 
 # Strict Architectural Invariant (PRD Phase 5.2)
-UNIFORM_FALLBACK_STRING = "I couldn't find verified information in the documents you have access to."
+UNIFORM_FALLBACK_STRING = FALLBACK_STRING  # one sentence, defined in retrieval_service
 STREAM_FAILURE_MESSAGE = "I couldn't generate an answer right now. Please try again in a moment."
 # Characters held back while streaming so the output filter sees a whole leaked sentence before
 # any of it reaches the client (longest pattern in _SYSTEM_PROMPT_DUMP_RE is ~80 characters).
@@ -738,57 +740,9 @@ class ChatService:
             )
             yield format_sse_frame("action_card", orch_res.action_draft, event_id=eid)
 
-        # Emit Dynamic Task-Aware Progress Steps
+        # Per-task progress steps are sent live by the orchestrator as each task starts.
         tasks = orch_res.plan.tasks
         total_steps = max(3, len(tasks) + 2)
-        for idx, task in enumerate(tasks, start=2):
-            stage, msg = "executing", "Processing task"
-            if task.type == PlanTaskType.INTERNAL_RAG:
-                stage = "hybrid_search"
-                msg = "Searching workspace knowledge base"
-            elif task.type == PlanTaskType.GITHUB_SEARCH:
-                stage = "github_search"
-                if task.tool_action == ToolAction.GITHUB_COMMIT_HISTORY:
-                    msg = "Fetching repository commit history"
-                elif task.tool_action == ToolAction.GITHUB_GET_ISSUE:
-                    msg = "Fetching GitHub issue details"
-                elif task.tool_action == ToolAction.GITHUB_ISSUE_COMMENTS:
-                    msg = "Reading issue discussion and comments"
-                elif task.tool_action == ToolAction.GITHUB_PR_DIFF:
-                    msg = "Inspecting pull request code diff"
-                elif task.tool_action == ToolAction.GITHUB_WORKFLOW_STATUS:
-                    msg = "Checking CI/CD workflow status"
-                elif task.tool_action in (ToolAction.GITHUB_SEARCH_CODE, ToolAction.GITHUB_READ_FILE):
-                    msg = "Inspecting repository source files"
-                else:
-                    msg = "Querying connected code repository"
-            elif task.type == PlanTaskType.DRIVE_SEARCH:
-                stage = "drive_search"
-                msg = "Searching Google Drive documents"
-            elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
-                stage = "sql_lookup"
-                msg = "Fetching Jira ticket details" if task.tool_action == ToolAction.JIRA_GET_ISSUE else "Fetching operational database records"
-            elif task.type == PlanTaskType.EXTERNAL_WEB:
-                stage = "web_search"
-                msg = "Searching verified external sources"
-            elif task.type == PlanTaskType.ACTION_WORKFLOW:
-                stage = "action_workflow"
-                msg = "Preparing actionable workflow draft"
-            elif task.type == PlanTaskType.ADMIN_OPERATION:
-                stage = "admin_operation"
-                msg = "Running administrative diagnostic"
-            elif task.type == PlanTaskType.DIRECT_CHAT:
-                stage = "direct_chat"
-                msg = "Formulating response"
-
-            step_payload = {
-                "step": idx,
-                "total_steps": total_steps,
-                "stage": stage,
-                "message": f"[Step {idx}/{total_steps}] {msg}",
-            }
-            eid = await redis_manager.append_stream_event(stream_key, "step", json.dumps(step_payload))
-            yield format_sse_frame("step", step_payload, event_id=eid)
 
         # Emit Citations event (F4 & F8)
         # Expose only opaque, user-bound evidence references to the browser.

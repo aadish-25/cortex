@@ -9,7 +9,7 @@ from backend.core.config import settings
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
 from backend.services.orchestration.approval_check import asks_to_skip_review
 from backend.services.orchestration.llm_service import llm_service
-from backend.services.orchestration.memory_service import estimate_token_count
+from backend.core.tokens import estimate_token_count
 from backend.services.orchestration.web_search_service import escape_external_untrusted_content
 
 logger = logging.getLogger(__name__)

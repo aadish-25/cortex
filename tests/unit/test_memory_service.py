@@ -96,7 +96,7 @@ def test_build_user_context_block(sample_user):
     """Verifies that authenticated employee facts are injected into context."""
     block = memory_service.build_user_context_block(sample_user)
     assert sample_user.name in block
-    assert sample_user.email in block
+    assert sample_user.email not in block
     assert "Engineering" in block
     assert "Employee" in block
     assert "Internal" in block
