@@ -263,24 +263,16 @@ async def execute_task(
             # The planner chose a Jira read; the key comes from its typed field, or is parsed from
             # the task query only when the planner left the field empty.
             jira_key_match = None if task.jira_key else _JIRA_KEY_RE_ANYCASE.search(task.query or "")
-            from backend.models.enums import Role
             from backend.services.integrations.jira_service import jira_service
             jira_key = (task.jira_key or (jira_key_match.group(1) if jira_key_match else (task.query or ""))).strip().upper()
-            details = await jira_service.get_issue_details(jira_key)
+            # The read permission check lives in jira_service and fails closed.
+            details = await jira_service.get_issue_details(jira_key, user)
+            if details.get("status") == "ACCESS_DENIED":
+                return {"status": "ACCESS_DENIED", "message": details.get("message", "Access denied.")}, []
             if details.get("status") != "SUCCESS":
                 return {
                     "status": "ERROR",
                     "message": details.get("message", f"Could not fetch Jira ticket {jira_key}."),
-                }, []
-            ticket_dept = details.get("department")
-            if (
-                user.role != Role.ADMIN
-                and ticket_dept
-                and (user.department or "").strip().lower() != ticket_dept.lower()
-            ):
-                return {
-                    "status": "ACCESS_DENIED",
-                    "message": f"You do not have permission to view Jira ticket {details['key']} ({ticket_dept}).",
                 }, []
             safe_summary = escape_external_untrusted_content(details.get("summary") or "")
             safe_desc = escape_external_untrusted_content(details.get("description") or "")
