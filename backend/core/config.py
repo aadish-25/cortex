@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -130,9 +131,11 @@ class Settings(BaseSettings):
     LLM_LOG_BACKUP_COUNT: int = 3
 
     # Account and abuse limits
-    # Onboarding password for new accounts. Required, and set only in .env (never in code or git):
-    # every API except change-password, /auth/me and logout refuses a user still on it.
-    DEFAULT_ORGANIZATION_PASSWORD: str = Field(min_length=8)
+    # Onboarding password for new accounts, set only in .env (never in code or git): every API except
+    # change-password, /auth/me and logout refuses a user still on it. Optional so processes that
+    # never create accounts (Celery worker, beat) start without it; creating or approving a user
+    # fails with a clear error when it is missing.
+    DEFAULT_ORGANIZATION_PASSWORD: Optional[str] = Field(default=None, min_length=8)
     # Comma-separated earlier defaults (e.g. one that leaked). Accounts still on one of them are
     # forced to change too, and nobody can pick one as a new password.
     RETIRED_DEFAULT_PASSWORDS: str = ""

@@ -48,9 +48,21 @@ def burn_password_check(plain_password: str) -> None:
 
 DEFAULT_ORGANIZATION_PASSWORD = settings.DEFAULT_ORGANIZATION_PASSWORD
 DEFAULT_ORGANIZATION_PASSWORDS = frozenset(
-    {DEFAULT_ORGANIZATION_PASSWORD}
+    ({DEFAULT_ORGANIZATION_PASSWORD} if DEFAULT_ORGANIZATION_PASSWORD else set())
     | {p.strip() for p in settings.RETIRED_DEFAULT_PASSWORDS.split(",") if p.strip()}
 )
+def require_default_organization_password() -> str:
+    """The onboarding password for a new or approved account. Raises a clear 503 when .env lacks it."""
+    if not DEFAULT_ORGANIZATION_PASSWORD:
+        from fastapi import HTTPException, status
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="DEFAULT_ORGANIZATION_PASSWORD is not set in .env, so new accounts cannot be created.",
+        )
+    return DEFAULT_ORGANIZATION_PASSWORD
+
+
 _DEFAULT_PASSWORDS_LOWER = frozenset(p.lower() for p in DEFAULT_ORGANIZATION_PASSWORDS)
 
 # Paths a user on a default password may still call: enough to see who they are, change the
