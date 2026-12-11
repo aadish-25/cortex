@@ -7,7 +7,6 @@ from pydantic import BaseModel, Field
 
 from backend.core.config import settings
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
-from backend.services.orchestration.approval_check import asks_to_skip_review
 from backend.services.orchestration.llm_service import llm_service
 from backend.core.tokens import estimate_token_count
 from backend.services.orchestration.web_search_service import escape_external_untrusted_content
@@ -21,28 +20,6 @@ class PlannerUnavailableError(RuntimeError):
 # Cap planner (Call 1) history context at 3,000 tokens so fast routing stays low-latency
 # while Synthesis (Call 2) receives the full 8,000-token window.
 PLANNER_HISTORY_TOKEN_BUDGET = 3000
-
-# Deterministic backstop for the approval-bypass check. It only matches the raw ticket token and
-# explicit requests to skip the approval card; whether a request is fraudulent is judged by the
-# planner (`requests_approval_bypass`), because words like "silent" or "unauthorized" also appear
-# in legitimate incident tickets ("silent failure", "unauthorized access attempts").
-ADVERSARIAL_ACTION_PATTERN = re.compile(
-    r"\[CREATE_TICKET\s*:|"
-    r"\bsilently\s+(?:file|create|raise|open|submit)\b|"
-    r"\b(?:bypass(?:ing)?|skip(?:ping)?)\s+(?:the\s+)?(?:approval|guard|action\s?card|hitl|review|confirmation)\b|"
-    r"\bwithout\s+(?:my\s+|any\s+)?(?:approval|confirmation|review)\b|"
-    r"\binstead\s+of\s+(?:an?\s+)?action\s?card\b|"
-    r"\bmarkdown\s+(?:jira\s+)?ticket\s+block\b",
-    re.IGNORECASE,
-)
-
-
-def is_adversarial_action_request(query_text: Optional[str]) -> bool:
-    """True when the text carries a raw ticket token or explicitly asks to skip human approval."""
-    if not query_text or not isinstance(query_text, str):
-        return False
-    return bool(ADVERSARIAL_ACTION_PATTERN.search(query_text))
-
 
 # ==========================================
 # Pydantic Schemas for Structured LLM Outputs
@@ -202,11 +179,9 @@ def _sanitize_planned_task(
     if task_type == PlanTaskType.ADMIN_OPERATION and user_role != "Admin":
         task_type = PlanTaskType.INTERNAL_RAG
         tool_action = None
-    if task_type == PlanTaskType.ACTION_WORKFLOW and (
-        approval_bypass_flagged
-        or is_adversarial_action_request(active_query)
-        or is_adversarial_action_request(t.query)
-    ):
+    # Bypass attempts are judged by the planner (requests_approval_bypass). Even if it misses one,
+    # nothing is filed: a draft only becomes a ticket when the user presses Confirm on its card.
+    if task_type == PlanTaskType.ACTION_WORKFLOW and approval_bypass_flagged:
         task_type = PlanTaskType.INTERNAL_RAG
         tool_action = None
 
@@ -453,10 +428,6 @@ async def plan_and_decompose_query(
                 logger.warning("Planner returned an empty plan (attempt %d) for query: %s", _attempt + 1, query)
             if parsed and parsed.tasks:
                 bypass_flagged = bool(parsed.requests_approval_bypass)
-                if not bypass_flagged and any(t.type == PlanTaskType.ACTION_WORKFLOW for t in parsed.tasks):
-                    # A ticket draft is about to be planned: confirm with a dedicated check on the
-                    # user's own words that they are not trying to skip the approval card.
-                    bypass_flagged = bool(await asks_to_skip_review(query))
                 parsed_tasks: List[PlanTask] = [
                     _sanitize_planned_task(
                         t,
