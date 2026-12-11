@@ -7,9 +7,10 @@ from qdrant_client import QdrantClient, models
 from sqlmodel import col, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.services.retrieval.access_filter import build_document_access_filter
 from backend.core.config import settings
 from backend.models.document import Document
-from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, DocumentStatus, Role
+from backend.models.enums import DocumentStatus
 from backend.models.user import User
 from backend.services.vector.vector_service import generate_dense_embeddings
 
@@ -17,34 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 def build_updating_probe_filter(user: User) -> models.Filter:
-    """
-    Constructs Qdrant boolean filter strictly for staged/updating chunks (is_live == False),
-    while still enforcing user clearance and department bounds (Decision D3 & D9).
-    """
-    if user.role == Role.ADMIN:
-        return models.Filter(
-            must=[models.FieldCondition(key="is_live", match=models.MatchValue(value=False))]
-        )
-
-    allowed_clearances = [
-        lvl.value
-        for lvl, rank in CLEARANCE_RANK.items()
-        if rank <= CLEARANCE_RANK[user.clearance_level]
-    ]
-
-    return models.Filter(
-        must=[
-            models.FieldCondition(key="is_live", match=models.MatchValue(value=False)),
-            models.FieldCondition(
-                key="clearance_level",
-                match=models.MatchAny(any=allowed_clearances),
-            ),
-        ],
-        should=[
-            models.FieldCondition(key="department", match=models.MatchValue(value=user.department)),
-            models.FieldCondition(key="clearance_level", match=models.MatchValue(value=ClearanceLevel.PUBLIC.value)),
-        ],
-    )
+    """Filter for staged/updating chunks (is_live == False) with the same access rule as search (D3, D9)."""
+    return build_document_access_filter(user, is_live=False)
 
 
 async def probe_updating_policies(

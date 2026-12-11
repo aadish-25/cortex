@@ -158,11 +158,11 @@ def reindex_document_task(self, doc_id_str: str) -> Dict[str, Any]:
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc, countdown=10)
 
-        async def _mark_final_failure() -> None:
+        async def _mark_final_failure(error: Exception) -> None:
             async with async_session() as failure_session:
-                await mark_document_failed(failure_session, uuid.UUID(doc_id_str), exc)
+                await mark_document_failed(failure_session, uuid.UUID(doc_id_str), error)
 
-        asyncio.run(_mark_final_failure())
+        asyncio.run(_mark_final_failure(exc))
         logger.error("Document reindex exhausted retries for document_id=%s", doc_id_str)
         return {"status": "FAILED", "error": "Reindex failed after retries"}
 
