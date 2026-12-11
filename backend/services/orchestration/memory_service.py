@@ -270,6 +270,15 @@ class MemoryService:
         if not history:
             return conversation, cached_summary, [], 0, False
 
+        # The summary is stored once per conversation but folds the turns of one branch. Use it
+        # only when this branch contains the last message it folded (then every folded turn is an
+        # ancestor of this branch); after an edit or regenerate onto another branch, ignore it.
+        if cached_summary and watermark is not None:
+            wm_utc = _normalize_utc(watermark)
+            if not any(_normalize_utc(m.timestamp) == wm_utc for m in history):
+                cached_summary = None
+                watermark = None
+
         if cached_summary and watermark is not None:
             wm_utc = _normalize_utc(watermark)
             unsummarized = [m for m in history if _normalize_utc(m.timestamp) > wm_utc]

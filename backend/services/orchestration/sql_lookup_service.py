@@ -124,26 +124,17 @@ async def get_ticket_status(
 async def get_leave_balance(
     session: AsyncSession,
     user_id: uuid.UUID,
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """
-    Retrieves the paid, sick, and casual leave balances for the given employee.
-    Auto-initializes standard Indian corporate allocations (18 PL, 12 SL, 6 CL)
-    if no row exists yet for this user.
+    Reads the paid, sick and casual leave balances HR recorded for the employee.
+    Returns None when no balance exists: a read never invents numbers HR never entered.
     """
     stmt = select(LeaveBalance).where(LeaveBalance.user_id == user_id)
     result = await session.execute(stmt)
     balance = result.scalars().first()
 
     if not balance:
-        balance = LeaveBalance(
-            user_id=user_id,
-            paid_leave_days=18.0,
-            sick_leave_days=12.0,
-            casual_leave_days=6.0,
-        )
-        session.add(balance)
-        await session.commit()
-        await session.refresh(balance)
+        return None
 
     total_available = balance.paid_leave_days + balance.sick_leave_days + balance.casual_leave_days
 
@@ -372,6 +363,17 @@ async def execute_sql_lookup(
 
     elif intent == SQLLookupIntent.LEAVE_BALANCE:
         balance = await get_leave_balance(session, user.id)
+        if balance is None:
+            return SQLLookupResult(
+                intent=intent,
+                success=True,
+                message=(
+                    f"No leave balance is on record for {user.name} yet. "
+                    "Please contact HR to have your leave allocation set up."
+                ),
+                data=None,
+                records_count=0,
+            )
         msg = (
             f"Leave balance for {user.name}: "
             f"{balance['paid_leave_days']} Paid Leaves, "

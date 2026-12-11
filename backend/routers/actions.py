@@ -59,7 +59,7 @@ async def create_action_draft(
         logger.error("Failed to create action draft: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"An error occurred while preparing action draft: {exc}",
+            detail="An error occurred while preparing the action draft. Please try again.",
         )
 
 
@@ -167,13 +167,13 @@ async def confirm_action_draft(
         logger.error("Upstream Jira dispatch failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Jira integration dispatch failed: {exc}",
+            detail="Jira could not be reached. Please try again in a moment.",
         )
     except Exception as exc:
         logger.error("Error confirming action draft: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to confirm action draft: {exc}",
+            detail="Failed to confirm the action draft. Please try again.",
         )
 
 

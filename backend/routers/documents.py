@@ -1,3 +1,4 @@
+import logging
 import asyncio
 from typing import List, Optional
 import uuid
@@ -166,10 +167,11 @@ async def upload_document(
 
     except Exception as exc:
         # Decision D4: Record failure and prevent partial search pollution
+        logging.getLogger(__name__).exception("Document ingestion failed for %s", new_doc.id)
         await mark_document_failed(session, new_doc.id, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document ingestion failed: {exc}",
+            detail="Document ingestion failed. Check the file and try again; details are in the server log.",
         )
 
 
