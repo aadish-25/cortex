@@ -100,6 +100,7 @@ async def test_change_password_onboarding_flow():
     from backend.db.database import async_session
     from backend.models.user import User
     from backend.models.enums import Role, ClearanceLevel
+    from backend.core.config import settings
     from backend.core.security import hash_password, create_access_token
 
     test_username = f"onboard_{uuid.uuid4().hex[:8]}"
@@ -109,7 +110,7 @@ async def test_change_password_onboarding_flow():
             username=test_username,
             email=f"{test_username}@cortex.test",
             job_title="Tester",
-            hashed_password=hash_password("REDACTED_DEFAULT_PASSWORD"),
+            hashed_password=hash_password(settings.DEFAULT_ORGANIZATION_PASSWORD),
             role=Role.EMPLOYEE,
             department="Engineering",
             clearance_level=ClearanceLevel.INTERNAL,
@@ -130,10 +131,15 @@ async def test_change_password_onboarding_flow():
         assert me_res.status_code == 200
         assert me_res.json()["must_change_password"] is True
 
+        # Step 1b: every other API is locked until the password changes
+        locked_res = await client.get("/api/v1/chat/conversations", headers=headers)
+        assert locked_res.status_code == 403
+        assert locked_res.json()["detail"] == "password_change_required"
+
         # Step 2: Attempt with default password is rejected
         bad_res = await client.post(
             "/api/v1/auth/change-password",
-            json={"new_password": "REDACTED_DEFAULT_PASSWORD"},
+            json={"new_password": settings.DEFAULT_ORGANIZATION_PASSWORD},
             headers=headers,
         )
         assert bad_res.status_code == 400
@@ -155,6 +161,11 @@ async def test_change_password_onboarding_flow():
         )
         assert ok_res.status_code == 200
         assert ok_res.json()["must_change_password"] is False
+
+        # Step 3b: the old token is revoked; the response carries a fresh one
+        old_token_res = await client.get("/api/v1/auth/me", headers=headers)
+        assert old_token_res.status_code == 401
+        headers = {"Authorization": f"Bearer {ok_res.json()['access_token']}"}
 
         # Step 4: /me now confirms must_change_password is False
         me_res2 = await client.get("/api/v1/auth/me", headers=headers)

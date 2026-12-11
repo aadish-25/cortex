@@ -3,13 +3,6 @@ import { AlertCircle, ArrowRight, Check, Eye, EyeOff, KeyRound, Lock, ShieldChec
 import { api, ApiError } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
 
-const DISALLOWED_DEFAULT_PASSWORDS = [
-  'welcome@cortex2026!',
-  'welcome@cortex26',
-  'welcome@cortex26!',
-  'welcome@cortex2026',
-]
-
 export function MandatoryPasswordModal() {
   const { user, updateUser } = useAuth()
   const [newPassword, setNewPassword] = useState('')
@@ -22,10 +15,10 @@ export function MandatoryPasswordModal() {
   if (!user?.must_change_password) return null
 
   const trimmedNew = newPassword.trim()
-  const isDefaultAttempt = DISALLOWED_DEFAULT_PASSWORDS.includes(trimmedNew.toLowerCase())
   const hasMinLength = trimmedNew.length >= 8
   const isMatch = trimmedNew.length > 0 && confirmPassword.length > 0 && trimmedNew === confirmPassword
-  const canSubmit = hasMinLength && !isDefaultAttempt && isMatch && !loading
+  // The server rejects the default password itself, so it is never shipped to the browser.
+  const canSubmit = hasMinLength && isMatch && !loading
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
@@ -33,11 +26,6 @@ export function MandatoryPasswordModal() {
 
     if (!hasMinLength) {
       setError('New password must be at least 8 characters.')
-      return
-    }
-
-    if (isDefaultAttempt) {
-      setError('You cannot keep or reuse the temporary default company password. Please choose a unique personal password.')
       return
     }
 
@@ -295,24 +283,12 @@ export function MandatoryPasswordModal() {
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
-                color: isDefaultAttempt
-                  ? 'var(--danger)'
-                  : trimmedNew.length > 0
-                  ? 'var(--success)'
-                  : 'var(--muted)',
+                color: 'var(--muted)',
               }}
             >
-              {isDefaultAttempt ? (
-                <AlertCircle size={13} />
-              ) : trimmedNew.length > 0 ? (
-                <Check size={13} />
-              ) : (
-                <span style={{ width: 13, textAlign: 'center' }}>•</span>
-              )}
+              <span style={{ width: 13, textAlign: 'center' }}>•</span>
               <span>
-                {isDefaultAttempt
-                  ? 'Default company password is not allowed'
-                  : 'Must not be default company password'}
+                Must not be the default company password
               </span>
             </div>
             <div

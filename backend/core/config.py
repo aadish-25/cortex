@@ -1,4 +1,5 @@
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -121,7 +122,12 @@ class Settings(BaseSettings):
     LLM_MAX_COOLDOWN_WAIT_S: float = 6.0
 
     # Account and abuse limits
-    DEFAULT_ORGANIZATION_PASSWORD: str = "REDACTED_DEFAULT_PASSWORD"  # override in .env; users must change it on first login
+    # Onboarding password for new accounts. Required, and set only in .env (never in code or git):
+    # every API except change-password, /auth/me and logout refuses a user still on it.
+    DEFAULT_ORGANIZATION_PASSWORD: str = Field(min_length=8)
+    # Comma-separated earlier defaults (e.g. one that leaked). Accounts still on one of them are
+    # forced to change too, and nobody can pick one as a new password.
+    RETIRED_DEFAULT_PASSWORDS: str = ""
     LOGIN_RATE_LIMIT_ATTEMPTS: int = 10       # per client IP + identifier
     LOGIN_RATE_LIMIT_WINDOW_S: int = 300
     CHAT_RATE_LIMIT_MESSAGES: int = 30        # per user
