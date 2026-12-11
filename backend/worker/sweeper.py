@@ -267,7 +267,7 @@ async def reconcile_user_memories(
         )
         pending_upserts = list((await session.execute(upsert_stmt)).scalars().all())
         for mem in pending_upserts:
-            if await memory_store._upsert_qdrant_point(qdrant_client, mem):
+            if await memory_store.upsert_point(qdrant_client, mem):
                 mem.sync_status = MemorySyncStatus.SYNCED.value
                 session.add(mem)
                 mem_stats["upserted"] += 1
@@ -279,7 +279,7 @@ async def reconcile_user_memories(
         pending_deletes = list((await session.execute(delete_stmt)).scalars().all())
         if pending_deletes:
             point_ids = [str(m.id) for m in pending_deletes]
-            if await memory_store._delete_qdrant_points(qdrant_client, point_ids):
+            if await memory_store.delete_points(qdrant_client, point_ids):
                 for mem in pending_deletes:
                     mem.sync_status = MemorySyncStatus.SYNCED.value
                     session.add(mem)
@@ -305,7 +305,7 @@ async def reconcile_user_memories(
                 for p in all_mem_points
                 if (p.payload or {}).get("user_id") and str(p.id) not in active_ids
             ]
-            if orphan_ids and await memory_store._delete_qdrant_points(qdrant_client, orphan_ids):
+            if orphan_ids and await memory_store.delete_points(qdrant_client, orphan_ids):
                 mem_stats["orphans_purged"] = len(orphan_ids)
     except Exception as exc:
         logger.warning("User memory reconciliation failed: %s", exc)

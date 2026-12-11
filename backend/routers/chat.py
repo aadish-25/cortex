@@ -23,7 +23,7 @@ from backend.models.chat import (
     Message,
     MessageFeedback,
 )
-from backend.models.memory import UserMemory
+from backend.services.memory.memory_store import memory_store
 from backend.models.query_quality import QueryQualityLog
 from backend.models.enums import FeedbackCategory
 from backend.models.user import User
@@ -266,22 +266,10 @@ async def delete_conversation(
         .values(conversation_id=None)
     )
 
-    # 2. Nullify conversation reference in user_memories
-    await db_session.execute(
-        update(UserMemory)
-        .where(UserMemory.source_conversation_id == conversation_id)
-        .values(source_conversation_id=None)
-    )
-
-    # 3. Handle messages, message feedback, message self-references, and memory message links
+    # 2-3. Memory owns its table: it clears its own links to this conversation and its messages.
     msg_ids = (await db_session.execute(select(Message.id).where(Message.conversation_id == conversation_id))).scalars().all()
+    await memory_store.detach_conversation(db_session, conversation_id, msg_ids)
     if msg_ids:
-        # Nullify source_message_id in user_memories
-        await db_session.execute(
-            update(UserMemory)
-            .where(UserMemory.source_message_id.in_(msg_ids))
-            .values(source_message_id=None)
-        )
         # Break self-referencing message chains before deleting messages
         await db_session.execute(
             update(Message)

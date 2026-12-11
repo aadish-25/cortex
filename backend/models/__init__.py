@@ -24,6 +24,7 @@ from backend.models.ticket import Ticket
 from backend.models.audit import AuditLog
 from backend.models.token_usage import TokenUsageLog
 from backend.models.leave import LeaveBalance
+from backend.models.response_style import UserResponseStyle
 from backend.models.memory import (
     MemoryCategory,
     MemorySourceType,
@@ -68,6 +69,7 @@ __all__ = [
     "MemoryStatus",
     "MemorySyncStatus",
     "UserMemory",
+    "UserResponseStyle",
     "QueryQualityLog",
     "EmailChangeRequest",
 ]
