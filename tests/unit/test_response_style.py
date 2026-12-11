@@ -15,7 +15,8 @@ def test_default_style_keeps_the_old_rules():
 def test_bullet_preference_replaces_the_hardcoded_bullet_rule():
     style = apply_style_update(ResponseStyle(), ResponseStyleUpdate(format="bullets"))
     rules = render_style_rules(style)
-    assert "Format answers as bullet points." in rules
+    assert "use them when an answer has several separate points" in rules
+    assert "one-line answer stays a plain sentence" in rules
     assert "only for lists of three" not in rules
 
 
@@ -32,3 +33,11 @@ def test_notes_are_cleaned_capped_and_deduplicated():
 def test_reset_goes_back_to_default():
     style = apply_style_update(ResponseStyle(length="detailed", format="prose"), ResponseStyleUpdate(reset=True))
     assert style == ResponseStyle()
+
+
+def test_unchanged_update_is_not_a_change():
+    style = ResponseStyle(format="bullets")
+    assert ResponseStyleUpdate().is_empty()
+    assert apply_style_update(style, ResponseStyleUpdate()) == style
+    # Asking for the style you already have changes nothing.
+    assert apply_style_update(style, ResponseStyleUpdate(format="bullets")) == style

@@ -92,7 +92,7 @@ class TurnMemoryDecision(BaseModel):
     )
     style_update: ResponseStyleUpdate = Field(
         default_factory=ResponseStyleUpdate,
-        description="Changes to how the user wants answers written. All null/empty if unchanged.",
+        description="Changes to how the user wants answers written. Every field \"unchanged\" unless asked.",
     )
     is_pure_memory_command: bool = Field(
         default=False,
@@ -112,8 +112,11 @@ is_pure_memory_command=false.
 
 1. style_update: how the user wants answers written (length, bullets or prose, tone, small format
    wishes such as "include code examples"). Fill it only when the user says they want this from now
-   on, including slang or typos ("i like bullet points in asnwer"). Never put answer-style wishes in
-   facts or operations.
+   on, including slang or typos ("i like bullet points in asnwer"). Every field is "unchanged"
+   unless the user asked for that exact change: "i want bullets" changes format only. A word count
+   for one question ("in 120 words") is not a length preference. Never infer tone from how the user
+   writes ("yo", "hi kese ho" is not a tone request). If the asked style equals the Current Answer
+   Style, leave it unchanged. Never put answer-style wishes in facts or operations.
 
 2. operations: memory commands the user gave on purpose.
    - ADD: "remember that ...". Write a clean, self-contained fact. If Existing Memories already say
