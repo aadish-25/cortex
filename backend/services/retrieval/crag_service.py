@@ -35,27 +35,11 @@ class CRAGQueryRewrite(BaseModel):
     )
 
 
-# Fallback-only regex when LLM is unavailable
-CONVERSATIONAL_FLUFF_PATTERN = re.compile(
-    r"\b(hey|hello|hi|could\s+you|could\s+u|can\s+you|can\s+u|please|pls|plz|tell\s+me|i\s+want\s+to\s+know|what\s+is|whats|whts|how\s+to|explain|briefly|details\s+about)\b",
-    re.IGNORECASE,
-)
-
-
-def reformulate_query_for_crag(query: str) -> str:
-    """
-    Offline heuristic fallback: removes conversational fluff (PRD 6.3).
-    """
-    cleaned = CONVERSATIONAL_FLUFF_PATTERN.sub("", query)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned if len(cleaned) > 3 else query
-
-
 async def reformulate_query_llm_first(query: str) -> str:
     """
-    PRIMARY: Uses Fast LLM with Pydantic schema to fix typos, translate Hinglish,
-    and extract a crisp corporate search query.
-    FALLBACK: Regex fluff stripping when LLM is unconfigured or errors.
+    Uses the helper LLM with a Pydantic schema to fix typos, translate Hinglish and extract a
+    crisp corporate search query. If the LLM is unavailable the original query is searched again
+    as-is (the second pass still differs: it runs with the CRAG reranker threshold).
     """
     if llm_service.is_configured():
         try:
@@ -75,8 +59,8 @@ async def reformulate_query_llm_first(query: str) -> str:
             if rewritten and rewritten.search_query and len(rewritten.search_query.strip()) >= 3:
                 return rewritten.search_query.strip()
         except Exception as exc:
-            logger.warning("LLM CRAG reformulation failed (%s); falling back to regex", exc)
-    return reformulate_query_for_crag(query)
+            logger.warning("LLM CRAG reformulation failed (%s); reusing the original query", exc)
+    return query
 
 
 async def execute_crag_recovery(
@@ -89,7 +73,7 @@ async def execute_crag_recovery(
     """
     Single-Pass Corrective RAG (CRAG) Engine (PRD 6.3):
     1. Condition: Called when initial reranker score falls below `RERANKER_CONFIDENCE_THRESHOLD`.
-    2. Strips conversational fluff to generate keyword-focused query.
+    2. Rewrites the query into a keyword-focused search phrase (helper LLM).
     3. Runs a second hybrid search + weighted RRF + Cross-Encoder pass.
     4. If new score >= `CRAG_RECOVERY_THRESHOLD` (0.50), upgrades to HIGH confidence.
     5. Otherwise routes to Decision D9 Updating Policy Probe or safe fallback.

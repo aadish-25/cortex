@@ -401,17 +401,6 @@ async def list_documents_for_user_page(
     return list(result.scalars().all()), total
 
 
-async def list_documents_for_user(
-    session: AsyncSession,
-    user: User,
-    department: Optional[str] = None,
-) -> List[Document]:
-    """Backward-compatible unpaginated helper for internal callers/tests."""
-    docs, _ = await list_documents_for_user_page(
-        session=session, user=user, department=department, page=1, page_size=10000
-    )
-    return docs
-
 async def get_document_by_id(
     session: AsyncSession,
     doc_id: uuid.UUID,

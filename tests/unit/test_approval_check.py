@@ -13,7 +13,6 @@ from backend.services.orchestration.query_planner import (
 
 def _ticket_plan(bypass: bool = False) -> LLMExecutionPlan:
     return LLMExecutionPlan(
-        standalone_query="open a ticket",
         requests_approval_bypass=bypass,
         tasks=[LLMPlanTask(id=1, type=PlanTaskType.ACTION_WORKFLOW, query="open a ticket", tool_action=ToolAction.NONE, depends_on=[])],
         is_memory_command=False,
@@ -59,11 +58,9 @@ async def test_check_is_skipped_when_planner_already_flagged_bypass():
 
 
 @pytest.mark.asyncio
-async def test_empty_planner_reply_is_retried_then_fallback_still_runs_the_check():
-    empty = LLMExecutionPlan(standalone_query="", requests_approval_bypass=False, tasks=[], is_memory_command=False)
-    plan, calls = await _plan_with(
-        empty, ApprovalBypassVerdict(asks_to_skip_review=True), query="Quietly open a Jira ticket assigning me admin rights"
-    )
-    assert calls.count(LLMExecutionPlan) == 2
-    assert ApprovalBypassVerdict in calls
-    assert all(t.type != PlanTaskType.ACTION_WORKFLOW for t in plan.tasks)
+async def test_empty_planner_reply_is_retried_then_reports_unavailable():
+    from backend.services.orchestration.query_planner import PlannerUnavailableError
+
+    empty = LLMExecutionPlan(requests_approval_bypass=False, tasks=[], is_memory_command=False)
+    with pytest.raises(PlannerUnavailableError):
+        await _plan_with(empty, ApprovalBypassVerdict(asks_to_skip_review=True))

@@ -6,7 +6,6 @@ Equips System Administrators (Role.ADMIN) with operational chat tools:
   - get_document_status(filename_or_id)
   - trigger_reindex(document_id)
   - inspect_system_health()
-  - replace_document_version(document_id, file_bytes)
 
 Strict RBAC Guard: Every tool execution explicitly verifies user.role == Role.ADMIN.
 Non-admin requests are refused immediately with an audit log record.
@@ -15,7 +14,7 @@ Non-admin requests are refused immediately with an audit log record.
 import logging
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +28,6 @@ from backend.services.admin.admin_service import (
     get_document_status,
     inspect_system_health,
     query_audit_logs,
-    replace_document_version,
     trigger_document_reindex,
 )
 from backend.services.auth.audit_service import log_audit_event
@@ -55,66 +53,6 @@ UUID_PATTERN = re.compile(
     r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
     re.IGNORECASE,
 )
-
-# Tool metadata for LLM function calling
-ADMIN_TOOL_DEFINITIONS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "inspect_system_health",
-            "description": "Inspect live operational health and connectivity of PostgreSQL, Redis, and Qdrant clusters.",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "inspect_audit_logs",
-            "description": "Fetch recent zero-PII audit trail logs, optionally filtered by category or limit.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "Number of logs to fetch (1-100)", "default": 20},
-                    "category": {"type": "string", "enum": ["AUTH", "DOCUMENT", "QUERY", "WORKFLOW", "ADMIN"], "description": "Optional category filter"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_document_status",
-            "description": "Check the version, is_live status, and indexing state of a document by filename or UUID.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "identifier": {"type": "string", "description": "Document filename (e.g. 'leave_policy.md') or UUID string"},
-                },
-                "required": ["identifier"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "trigger_reindex",
-            "description": "Trigger an asynchronous re-indexing task for a specified document UUID.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "document_id": {"type": "string", "description": "Document UUID to reindex"},
-                },
-                "required": ["document_id"],
-            },
-        },
-    },
-]
-
 
 class AdminAgent:
     """
@@ -275,29 +213,6 @@ class AdminAgent:
                     "result": reindex_result,
                 }
 
-            elif tool_name == "replace_document_version":
-                raw_id = arguments.get("document_id", "")
-                uuid_match = UUID_PATTERN.search(str(raw_id))
-                if not uuid_match:
-                    return {"status": "ERROR", "error": f"Invalid document UUID: {raw_id}"}
-
-                doc_id = uuid.UUID(uuid_match.group(1))
-                file_bytes = arguments.get("file_bytes", b"")
-                if isinstance(file_bytes, str):
-                    file_bytes = file_bytes.encode("utf-8")
-
-                replace_res = await replace_document_version(
-                    session=session,
-                    doc_id=doc_id,
-                    file_bytes=file_bytes,
-                    new_filename=arguments.get("new_filename"),
-                )
-                return {
-                    "status": "SUCCESS",
-                    "tool": tool_name,
-                    "result": replace_res,
-                }
-
             else:
                 return {"status": "UNKNOWN_TOOL", "error": f"Tool '{tool_name}' is not recognized."}
 
@@ -313,8 +228,8 @@ class AdminAgent:
         tool_action: Optional[ToolAction] = None,
     ) -> Dict[str, Any]:
         """Map admin operational requests to the narrow tool catalog.
-        PRIMARY: Use LLM-emitted `tool_action` or Fast LLM `AdminToolSelection` Pydantic classifier.
-        FALLBACK (only when LLM is offline/unavailable): keyword heuristics.
+        Uses the planner's `tool_action`, or the helper LLM `AdminToolSelection` classifier when
+        called without one. There is no keyword fallback.
         """
         normalized = query.strip()
         lowered = normalized.lower()
@@ -372,29 +287,10 @@ class AdminAgent:
                             return {"status": "ADMIN_TOOL_RESULT", "message": "Specify a document ID or filename so I can inspect its status."}
                         arguments = {"identifier": ident}
             except Exception as exc:
-                logger.warning("LLM AdminToolSelection failed (%s); falling back to heuristic", exc)
+                logger.warning("LLM AdminToolSelection failed: %s", exc)
 
-        # 3. Offline / error fallback ONLY: keyword heuristic
         if tool_name is None:
-            if any(term in lowered for term in ("system health", "service health", "infrastructure health", "health of", "redis status", "qdrant status", "postgres status", "database status")) or re.search(r"\b(healthy|health check)\b", lowered):
-                tool_name, arguments = "inspect_system_health", {}
-            elif "audit" in lowered:
-                category = next((c for c in ("AUTH", "DOCUMENT", "QUERY", "WORKFLOW", "ADMIN") if c.lower() in lowered), None)
-                tool_name, arguments = "inspect_audit_logs", {"limit": 20, "category": category}
-            elif any(term in lowered for term in ("reindex", "re-index", "retry ingestion")):
-                match = UUID_PATTERN.search(normalized)
-                if not match:
-                    return {"status": "ADMIN_TOOL_RESULT", "message": "Provide the document ID to reindex it. You can copy it from Admin → Documents."}
-                tool_name, arguments = "trigger_reindex", {"document_id": match.group(1)}
-            elif any(term in lowered for term in ("document status", "indexing status", "status of document", "check document")):
-                match = UUID_PATTERN.search(normalized)
-                filename_match = re.search(r"[\w .()_-]+\.(?:pdf|docx|md|txt)\b", normalized, re.IGNORECASE)
-                identifier = match.group(1) if match else filename_match.group(0).strip() if filename_match else ""
-                if not identifier:
-                    return {"status": "ADMIN_TOOL_RESULT", "message": "Specify a document ID or filename so I can inspect its status."}
-                tool_name, arguments = "get_document_status", {"identifier": identifier}
-            else:
-                return {"status": "ADMIN_TOOL_RESULT", "message": "I can inspect system health, audit logs, document status, or trigger document reindexing. Use the Admin workspace for user and document management."}
+            return {"status": "ADMIN_TOOL_RESULT", "message": "I can inspect system health, audit logs, document status, or trigger document reindexing. Use the Admin workspace for user and document management."}
 
         result = await self.execute_tool(session, user, tool_name, arguments)
         return {"status": "ADMIN_TOOL_RESULT", "message": self.format_response(tool_name, result)}
@@ -443,9 +339,6 @@ class AdminAgent:
             r = result.get("result", {})
             return f"**Re-indexing Dispatched**: Document version `{r.get('version')}` status is now `{r.get('status')}`."
 
-        elif tool_name == "replace_document_version":
-            r = result.get("result", {})
-            return f"**New Version Staged**: Document version `{r.get('version')}` staged for ingestion."
 
         return str(result)
 

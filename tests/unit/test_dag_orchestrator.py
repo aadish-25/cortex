@@ -14,7 +14,6 @@ from backend.services.orchestration.web_search_service import (
     execute_web_search,
     sanitize_inbound_web_snippet,
 )
-from backend.services.retrieval.crag_service import reformulate_query_for_crag
 from backend.services.retrieval.retrieval_service import SearchResult
 from backend.services.retrieval.updating_policy_probe import probe_updating_policies
 
@@ -50,15 +49,6 @@ async def test_execute_web_search_sandboxed_xml():
     assert len(results) > 0
     assert results[0].sandboxed_xml.startswith("<untrusted_web_source")
     assert results[0].sandboxed_xml.endswith("</untrusted_web_source>")
-
-
-def test_crag_conversational_fluff_stripping():
-    """Verifies PRD 6.3: CRAG strips filler words to expose core noun phrases."""
-    raw = "Could you please explain the meal allowance rules for Bangalore offsite?"
-    reformulated = reformulate_query_for_crag(raw)
-    assert "Could you please" not in reformulated
-    assert "explain" not in reformulated
-    assert "meal allowance rules for Bangalore offsite" in reformulated
 
 
 @pytest.mark.asyncio

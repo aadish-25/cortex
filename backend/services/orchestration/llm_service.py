@@ -91,13 +91,6 @@ class KeyPool:
         # All keys are cooling down: choose the key whose cooldown expires soonest
         return min(range(len(self.valid_keys)), key=lambda i: self.cooldown_until.get(self.valid_keys[i], 0.0))
 
-    async def get_current_key(self) -> Optional[str]:
-        async with self._lock:
-            if not self.valid_keys:
-                return None
-            self._current_idx = self._pick_best_index_unlocked()
-            return self.valid_keys[self._current_idx]
-
     async def mark_success(self, key: Optional[str]) -> None:
         """Clears failure/cooldown state for a working key and keeps it prioritized at the front."""
         if not key:
@@ -145,10 +138,6 @@ class KeyPool:
                 len(self.valid_keys),
             )
             return new_key
-
-    async def pool_size(self) -> int:
-        async with self._lock:
-            return len(self.valid_keys)
 
     async def has_ready_key(self) -> bool:
         """Returns True if at least one active key in the pool is currently off cooldown."""
