@@ -25,9 +25,7 @@ async def lifespan(app: FastAPI):
         init_user_memories_collection(qdrant_client)
     except Exception as exc:
         logger.warning("Qdrant user memories collection init skipped at startup: %s", exc)
-    outbox_task = None
     if not is_test_environment():
-        from backend.worker.jira_outbox_worker import run_jira_outbox_loop
         from backend.services.vector.embedding_service import warmup_embedding_models
         from backend.services.retrieval.reranker_service import warmup_reranker
 
@@ -49,16 +47,9 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Startup warmup failed (will lazy-load on first query): %s", exc)
 
-        outbox_task = asyncio.create_task(run_jira_outbox_loop(interval_seconds=60.0))
-    try:
-        yield
-    finally:
-        if outbox_task is not None:
-            outbox_task.cancel()
-            try:
-                await outbox_task
-            except asyncio.CancelledError:
-                pass
+    # The Jira outbox is drained only by Celery beat (drain_jira_outbox_task, every 60 s). A second
+    # in-process drainer per API worker let two drainers pick up the same tickets.
+    yield
 
 
 docs_url = "/docs" if settings.ENVIRONMENT == "development" else None

@@ -11,6 +11,7 @@ from sqlmodel import select
 
 from backend.db.database import async_session, init_db
 from backend.models.enums import ClearanceLevel, Role
+from backend.models.leave import LeaveBalance
 from backend.models.user import User
 from backend.core.security import hash_password
 from backend.core.config import settings
@@ -127,6 +128,9 @@ async def seed_users():
                     is_active=True,
                 )
                 session.add(new_user)
+                await session.flush()
+                # Demo leave allocation, entered here the way HR would (lookups never invent one)
+                session.add(LeaveBalance(user_id=new_user.id, paid_leave_days=18.0, sick_leave_days=12.0, casual_leave_days=6.0))
                 print(f"Created user: {user_data['username']} ({user_data['name']}) -> {user_data['role'].value} / {user_data['department']}")
             else:
                 print(f"User already exists: {user_data['username']}")

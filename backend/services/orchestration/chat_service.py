@@ -19,7 +19,7 @@ from backend.db.redis import redis_manager
 from backend.models.chat import ChatMessage, ChatRole, Conversation, Message, PlanTaskType, ToolAction
 from backend.models.query_quality import QueryQualityLog
 from backend.models.user import User
-from backend.services.memory.memory_manager import memory_manager
+from backend.services.memory.memory_manager import MemoryCommandResult, memory_manager
 from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
 from backend.services.orchestration.query_planner import PlannerUnavailableError
 from backend.services.orchestration.llm_service import llm_service
@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 # Strict Architectural Invariant (PRD Phase 5.2)
 UNIFORM_FALLBACK_STRING = "I couldn't find verified information in the documents you have access to."
+STREAM_FAILURE_MESSAGE = "I couldn't generate an answer right now. Please try again in a moment."
+# Characters held back while streaming so the output filter sees a whole leaked sentence before
+# any of it reaches the client (longest pattern in _SYSTEM_PROMPT_DUMP_RE is ~80 characters).
+STREAM_HOLDBACK_CHARS = 120
 
 
 def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
@@ -48,10 +52,10 @@ def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
     tasks = orch_res.plan.tasks if (orch_res and getattr(orch_res, "plan", None)) else []
     task_types = [t.type for t in tasks]
 
-    # Check for direct clarification / disambiguation
+    # A planner clarification question is the one task text meant for the user.
     for t in tasks:
-        if t.type == PlanTaskType.DIRECT_CHAT and t.query and any(w in t.query.lower() for w in ("mean", "clarif", "couldn't get")):
-            return t.query
+        if t.type == PlanTaskType.DIRECT_CHAT and t.needs_clarification and t.clarification_question:
+            return t.clarification_question
 
     # GitHub specific
     if PlanTaskType.GITHUB_SEARCH in task_types and PlanTaskType.INTERNAL_RAG not in task_types:
@@ -450,15 +454,21 @@ class ChatService:
         # 5b. Independent Memory Management System — Explicit User-Directed Commands
         # Runs BEFORE query planning / RAG so pure memory operations never trigger unnecessary
         # enterprise searches and confirmations always reflect real backend mutations.
-        memory_cmd_result = await memory_manager.handle_explicit_command(
-            session=session,
-            client=client,
-            user=user,
-            user_message=user_message,
-            recent_user_message=recent_user_msg,
-            conversation_id=conversation.id,
-            message_id=parent_message_id,
-        )
+        # A regenerate (append_user_message=False) replays an earlier user turn: its memory
+        # command already ran once, so running it again would repeat the add/update/delete.
+        run_memory_commands = append_user_message
+        if run_memory_commands:
+            memory_cmd_result = await memory_manager.handle_explicit_command(
+                session=session,
+                client=client,
+                user=user,
+                user_message=user_message,
+                recent_user_message=recent_user_msg,
+                conversation_id=conversation.id,
+                message_id=parent_message_id,
+            )
+        else:
+            memory_cmd_result = MemoryCommandResult()
 
         memory_sse_payload = memory_cmd_result.to_sse_payload()
         if memory_sse_payload:
@@ -646,7 +656,11 @@ class ChatService:
 
         # Semantic fallback when a rephrased/Hinglish/typo memory request bypassed the fast gate
         # and the single planner LLM flagged `is_memory_command=True`.
-        if not memory_cmd_result.handled and getattr(orch_res.plan, "is_memory_command", False):
+        if (
+            run_memory_commands
+            and not memory_cmd_result.handled
+            and getattr(orch_res.plan, "is_memory_command", False)
+        ):
             memory_cmd_result = await memory_manager.handle_explicit_command(
                 session=session,
                 client=client,
@@ -802,14 +816,14 @@ class ChatService:
         # 8. Grounded Streaming Synthesis
         synth_t0 = time.perf_counter()
         full_assistant_text = ""
+        streamed_text = ""  # exactly what the client has been sent as token deltas
         generation_complete = False  # F6: track clean vs interrupted generation
 
         # Check if the execution plan involved actions or external tools (non-document RAG)
         has_action_task = any(t.type == PlanTaskType.ACTION_WORKFLOW for t in orch_res.plan.tasks)
-        has_non_rag_task = any(
-            t.type in (PlanTaskType.ACTION_WORKFLOW, PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH, PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ADMIN_OPERATION)
-            for t in orch_res.plan.tasks
-        )
+        # Any task outside document search produced its own evidence (web results, tool output,
+        # a chat answer), so a weak document search must not replace the whole answer.
+        has_non_rag_task = any(t.type != PlanTaskType.INTERNAL_RAG for t in orch_res.plan.tasks)
 
         # Ensure ActionDrafts are naturally explained rather than triggering low confidence fallback
         if orch_res.action_draft and (not orch_res.final_response.strip() or UNIFORM_FALLBACK_STRING in orch_res.final_response):
@@ -829,6 +843,7 @@ class ChatService:
         # Check for Low Confidence or Missing Context Fallback
         if (orch_res.confidence == ConfidenceLevel.LOW or not orch_res.final_response.strip()) and not orch_res.action_draft and not has_non_rag_task:
             full_assistant_text = resolve_contextual_fallback(orch_res, user_message)
+            streamed_text = full_assistant_text
             generation_complete = True
             eid = await redis_manager.append_stream_event(
                 stream_key,
@@ -879,6 +894,7 @@ class ChatService:
                     yield format_sse_frame("session_terminated", {"reason": "session_revoked"}, event_id=eid)
                     return
                 last_session_check = asyncio.get_running_loop().time()
+                leak_blocked = False
                 async for token in llm_service.generate_stream(
                     prompt=sandboxed_user_prompt,
                     system_prompt=full_system_prompt,
@@ -898,20 +914,35 @@ class ChatService:
                             return
                         last_session_check = now
                     full_assistant_text += token
-                    eid = await redis_manager.append_stream_event(
-                        stream_key,
-                        "token",
-                        json.dumps({"delta": token}),
-                    )
-                    yield format_sse_frame("token", {"delta": token}, event_id=eid)
+                    # The output filter runs on the stream itself: the newest STREAM_HOLDBACK_CHARS
+                    # are held back until no leak pattern can still complete inside them.
+                    if _SYSTEM_PROMPT_DUMP_RE.search(full_assistant_text):
+                        leak_blocked = True
+                        break
+                    safe_upto = len(full_assistant_text) - STREAM_HOLDBACK_CHARS
+                    if safe_upto > len(streamed_text):
+                        delta = full_assistant_text[len(streamed_text):safe_upto]
+                        streamed_text += delta
+                        eid = await redis_manager.append_stream_event(
+                            stream_key,
+                            "token",
+                            json.dumps({"delta": delta}),
+                        )
+                        yield format_sse_frame("token", {"delta": delta}, event_id=eid)
+                if not leak_blocked and len(full_assistant_text) > len(streamed_text):
+                    delta = full_assistant_text[len(streamed_text):]
+                    streamed_text += delta
+                    eid = await redis_manager.append_stream_event(stream_key, "token", json.dumps({"delta": delta}))
+                    yield format_sse_frame("token", {"delta": delta}, event_id=eid)
                 generation_complete = True  # F6: mark clean completion
 
             except Exception as stream_err:
                 logger.error("Streaming failed (%s); falling back to direct synthesis text", stream_err)
-                if not full_assistant_text:
-                    # Complete miss — use DAG synthesis text or contextual fallback
-                    fallback_text = resolve_contextual_fallback(orch_res, user_message)
-                    full_assistant_text = orch_res.final_response or fallback_text
+                if not streamed_text:
+                    # Complete miss. Never show orch_res.final_response here: it is the raw evidence
+                    # dump (chunks, citation maps, possibly injected text), not an answer.
+                    full_assistant_text = STREAM_FAILURE_MESSAGE
+                    streamed_text = full_assistant_text
                     generation_complete = True  # Fallback counts as complete
                     eid = await redis_manager.append_stream_event(
                         stream_key,
@@ -920,7 +951,9 @@ class ChatService:
                     )
                     yield format_sse_frame("token", {"delta": full_assistant_text}, event_id=eid)
                 else:
-                    # F6: Partial generation — emit interrupted event, do NOT emit done
+                    # F6: Partial generation — emit interrupted event, do NOT emit done.
+                    # Only what was actually shown is kept; held-back text never passed the filter.
+                    full_assistant_text = streamed_text
                     generation_complete = False
                     interrupted_payload = {
                         "partial": True,
@@ -1017,6 +1050,9 @@ class ChatService:
                 "model": selected_model or settings.GROQ_DEFAULT_MODEL,
                 "latency_ms": turn_latency_ms,
             }
+            if full_assistant_text != streamed_text:
+                # Filters/citation cleanup changed the text: the client replaces what it streamed.
+                done_payload["final_content"] = full_assistant_text
             eid = await redis_manager.append_stream_event(
                 stream_key,
                 "done",

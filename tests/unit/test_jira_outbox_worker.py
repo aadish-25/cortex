@@ -1,5 +1,7 @@
 """
 Unit tests for Jira outbox recovery worker (Task 9 + crash recovery guard).
+Each ticket is claimed with its own single-row query, so every session mock ends with an empty
+claim that stops the drain loop.
 Tests verify:
   1. drain_jira_outbox retries OUTBOX_PENDING tickets with exponential backoff
   2. Successful retry marks Ticket.status = CREATED with real Jira key & completes linked ActionDraft
@@ -59,14 +61,16 @@ class TestJiraOutboxWorker:
         user.email = "alice@enterprise.local"
 
         res_tickets = MagicMock()
-        res_tickets.scalars.return_value.all.return_value = [ticket]
+        res_tickets.scalar_one_or_none.return_value = ticket
+        res_empty = MagicMock()
+        res_empty.scalar_one_or_none.return_value = None
         res_draft = MagicMock()
         res_draft.scalar_one_or_none.return_value = draft
         res_user = MagicMock()
         res_user.scalar_one_or_none.return_value = user
 
         session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[res_tickets, res_draft, res_user])
+        session.execute = AsyncMock(side_effect=[res_tickets, res_draft, res_user, res_empty])
         session.add = MagicMock()
         session.commit = AsyncMock()
 
@@ -127,12 +131,14 @@ class TestJiraOutboxWorker:
             is_committed=False,
         )
         res_tickets = MagicMock()
-        res_tickets.scalars.return_value.all.return_value = [ticket]
+        res_tickets.scalar_one_or_none.return_value = ticket
+        res_empty = MagicMock()
+        res_empty.scalar_one_or_none.return_value = None
         res_draft = MagicMock()
         res_draft.scalar_one_or_none.return_value = draft
 
         session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[res_tickets, res_draft])
+        session.execute = AsyncMock(side_effect=[res_tickets, res_draft, res_empty])
 
         with patch(
             "backend.worker.jira_outbox_worker.jira_service.create_issue",
@@ -175,14 +181,16 @@ class TestJiraOutboxWorker:
             is_committed=False,
         )
         res_tickets = MagicMock()
-        res_tickets.scalars.return_value.all.return_value = [ticket]
+        res_tickets.scalar_one_or_none.return_value = ticket
+        res_empty = MagicMock()
+        res_empty.scalar_one_or_none.return_value = None
         res_draft = MagicMock()
         res_draft.scalar_one_or_none.return_value = draft
         res_user = MagicMock()
         res_user.scalar_one_or_none.return_value = None
 
         session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[res_tickets, res_draft, res_user])
+        session.execute = AsyncMock(side_effect=[res_tickets, res_draft, res_user, res_empty])
         session.add = MagicMock()
         session.commit = AsyncMock()
 
@@ -212,12 +220,14 @@ class TestJiraOutboxWorker:
             jira_key=None,
         )
         res_tickets = MagicMock()
-        res_tickets.scalars.return_value.all.return_value = [ticket]
+        res_tickets.scalar_one_or_none.return_value = ticket
+        res_empty = MagicMock()
+        res_empty.scalar_one_or_none.return_value = None
         res_user = MagicMock()
         res_user.scalar_one_or_none.return_value = None
 
         session = AsyncMock()
-        session.execute = AsyncMock(side_effect=[res_tickets, res_user])
+        session.execute = AsyncMock(side_effect=[res_tickets, res_user, res_empty])
         session.commit = AsyncMock()
 
         sleep_delays = []

@@ -36,6 +36,11 @@ from backend.services.memory.store.repository import MemoryStore
 logger = logging.getLogger(__name__)
 
 
+# Minimum similarity for a delete that names no memory id. Kept far above the retrieval threshold
+# so "forget X" never removes a loosely related memory.
+LOOSE_DELETE_THRESHOLD = 0.75
+
+
 async def execute_explicit_command(
     store: MemoryStore,
     llm_gateway: Any,
@@ -244,18 +249,9 @@ async def _execute_single_op(
             })
             return
 
+        # Only an explicit, owned target is ever overwritten. Without one the content is saved as a
+        # new memory: guessing the "nearest" memory at a loose threshold overwrote unrelated facts.
         target: Optional[UserMemory] = next((owned_by_id[i] for i in op.target_memory_ids if i in owned_by_id), None)
-        if target is None:
-            sem_hits = await store.semantic_search(
-                session=session,
-                client=client,
-                user_id=user.id,
-                query=validation.sanitized_content,
-                limit=1,
-                threshold=0.50,
-            )
-            if sem_hits:
-                target = sem_hits[0][0]
 
         if target is not None:
             if op.op == MemoryOpType.SUPERSEDE:
@@ -328,11 +324,26 @@ async def _execute_single_op(
             valid_uuids = [owned_by_id[raw_id].id for raw_id in op.target_memory_ids if raw_id in owned_by_id]
             if valid_uuids:
                 deleted_rows = await store.bulk_delete_memories(session=session, client=client, user_id=user.id, memory_ids=valid_uuids)
-            elif op.category:
-                deleted_rows = await store.bulk_delete_memories(session=session, client=client, user_id=user.id, category=op.category)
             elif op.search_query:
-                hits = await store.semantic_search(session=session, client=client, user_id=user.id, query=op.search_query, limit=10, threshold=0.48)
+                # A loose delete removes at most the single closest memory, and only a close match.
+                hits = await store.semantic_search(
+                    session=session,
+                    client=client,
+                    user_id=user.id,
+                    query=op.search_query,
+                    limit=1,
+                    threshold=LOOSE_DELETE_THRESHOLD,
+                )
                 deleted_rows = await store.bulk_delete_memories(session=session, client=client, user_id=user.id, memory_ids=[m.id for m, _ in hits])
+            elif op.category:
+                # Never wipe a whole category from a guess: ask which memories to remove.
+                result.actions_performed[-1] = "CLARIFY"
+                result.clarification_question = (
+                    f"Which of your {normalize_memory_category(op.category)} memories should I delete? "
+                    "Name the ones to remove, or say \"delete all my memories\" to clear everything. "
+                    "You can also remove them one by one on the Memories page."
+                )
+                deleted_rows = []
             else:
                 deleted_rows = []
 
