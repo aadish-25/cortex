@@ -6,8 +6,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import QdrantClient, models
 
+from backend.services.retrieval.access_filter import build_document_access_filter
 from backend.core.config import settings
-from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
 from backend.models.user import User
 from backend.services.retrieval.reranker_service import (
     ConfidenceLevel,
@@ -22,6 +22,7 @@ from backend.services.vector.vector_service import (
     generate_sparse_query_embeddings,
 )
 
+# The one "nothing found" sentence; chat_service and CRAG reuse it.
 FALLBACK_STRING = (
     "I couldn't find verified information in the documents you have access to."
 )
@@ -97,51 +98,10 @@ class SearchResult:
 
 def build_3d_rbac_filter(user: User) -> models.Filter:
     """
-    Constructs Qdrant boolean filter ensuring unauthorized chunks are mathematically unreachable (D3).
-    1. is_live == True (excludes staged drafts and old purged versions)
-    2. Clearance: clearance_level <= user.clearance_level
-    3. Department: department == user.department OR clearance_level == Public
+    Qdrant filter that makes unauthorized chunks unreachable (D3): live versions only, clearance
+    at or below the user's, and own department or PUBLIC. The rule lives in access_filter.
     """
-    # System Administrators can search across all live documents enterprise-wide
-    if user.role == Role.ADMIN:
-        return models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="is_live",
-                    match=models.MatchValue(value=True),
-                )
-            ]
-        )
-
-    # Compute allowed clearance levels based on user clearance rank hierarchy
-    allowed_clearances = [
-        lvl.value
-        for lvl, rank in CLEARANCE_RANK.items()
-        if rank <= CLEARANCE_RANK[user.clearance_level]
-    ]
-
-    return models.Filter(
-        must=[
-            models.FieldCondition(
-                key="is_live",
-                match=models.MatchValue(value=True),
-            ),
-            models.FieldCondition(
-                key="clearance_level",
-                match=models.MatchAny(any=allowed_clearances),
-            ),
-        ],
-        should=[
-            models.FieldCondition(
-                key="department",
-                match=models.MatchValue(value=user.department),
-            ),
-            models.FieldCondition(
-                key="clearance_level",
-                match=models.MatchValue(value=ClearanceLevel.PUBLIC.value),
-            ),
-        ],
-    )
+    return build_document_access_filter(user, is_live=True)
 
 
 async def execute_hybrid_search(

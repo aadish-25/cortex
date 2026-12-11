@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.request_limiter import enforce_upload_limit
 from backend.core.security import get_current_user
 from backend.db.database import get_db
 from backend.models.action_draft import ActionDraftCreateRequest, ActionDraftResponse
@@ -212,6 +213,19 @@ ALLOWED_ATTACHMENT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
+def _content_matches_extension(ext: str, content: bytes) -> bool:
+    """Checks the file's leading bytes, so a renamed file of another type is refused."""
+    if ext == ".png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return content.startswith(b"\xff\xd8\xff")
+    if ext == ".webp":
+        return content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    if ext == ".pdf":
+        return content.startswith(b"%PDF-")
+    return False
+
+
 @router.post("/attachments", response_model=AttachmentUploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_action_attachment(
     file: UploadFile = File(...),
@@ -222,6 +236,7 @@ async def upload_action_attachment(
     Files are stored under cortex/jira_tickets/<username>-<YYYYMMDD-HHMMSS>.<ext>
     Cloudinary functions/tools are internal backend infrastructure and not exposed to the agent.
     """
+    await enforce_upload_limit(str(current_user.id))
     filename = file.filename or "receipt.png"
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_ATTACHMENT_EXTENSIONS:
@@ -235,6 +250,11 @@ async def upload_action_attachment(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
     if len(content) > MAX_ATTACHMENT_BYTES:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Attachment exceeds 10 MB limit.")
+    if not _content_matches_extension(ext, content):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"The file content is not a valid '{ext}' file.",
+        )
 
     from backend.services.storage.cloudinary_service import cloudinary_service
 

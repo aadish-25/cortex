@@ -18,6 +18,7 @@ from backend.core.config import settings
 from backend.core.model_catalog import cascade_models, is_free_tier_model
 from backend.core.logging_config import log_llm_interaction, setup_logging
 from backend.core.rate_limiter import rate_limiter
+from backend.core.tokens import estimate_token_count
 from backend.services.orchestration.cost_tracker import cost_tracker
 from backend.services.orchestration.structured_output import (
     failed_generation_text,
@@ -619,7 +620,6 @@ class LLMService:
 
                 latency_ms = (time.perf_counter() - start_t) * 1000
                 full_content = "".join(collected)
-                from backend.services.orchestration.memory_service import estimate_token_count
 
                 p_tok = sum(estimate_token_count(m.get("content", "")) for m in formatted_messages)
                 c_tok = estimate_token_count(full_content)

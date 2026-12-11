@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1102,6 +1102,49 @@ def build_dag_trace(
     }
 
 
+def describe_task_step(task: PlanTask) -> Tuple[str, str]:
+    """Stage name and user-facing progress message for one planned task."""
+    stage, msg = "executing", "Processing task"
+    if task.type == PlanTaskType.INTERNAL_RAG:
+        stage = "hybrid_search"
+        msg = "Searching workspace knowledge base"
+    elif task.type == PlanTaskType.GITHUB_SEARCH:
+        stage = "github_search"
+        if task.tool_action == ToolAction.GITHUB_COMMIT_HISTORY:
+            msg = "Fetching repository commit history"
+        elif task.tool_action == ToolAction.GITHUB_GET_ISSUE:
+            msg = "Fetching GitHub issue details"
+        elif task.tool_action == ToolAction.GITHUB_ISSUE_COMMENTS:
+            msg = "Reading issue discussion and comments"
+        elif task.tool_action == ToolAction.GITHUB_PR_DIFF:
+            msg = "Inspecting pull request code diff"
+        elif task.tool_action == ToolAction.GITHUB_WORKFLOW_STATUS:
+            msg = "Checking CI/CD workflow status"
+        elif task.tool_action in (ToolAction.GITHUB_SEARCH_CODE, ToolAction.GITHUB_READ_FILE):
+            msg = "Inspecting repository source files"
+        else:
+            msg = "Querying connected code repository"
+    elif task.type == PlanTaskType.DRIVE_SEARCH:
+        stage = "drive_search"
+        msg = "Searching Google Drive documents"
+    elif task.type == PlanTaskType.STRUCTURED_LOOKUP:
+        stage = "sql_lookup"
+        msg = "Fetching Jira ticket details" if task.tool_action == ToolAction.JIRA_GET_ISSUE else "Fetching operational database records"
+    elif task.type == PlanTaskType.EXTERNAL_WEB:
+        stage = "web_search"
+        msg = "Searching verified external sources"
+    elif task.type == PlanTaskType.ACTION_WORKFLOW:
+        stage = "action_workflow"
+        msg = "Preparing actionable workflow draft"
+    elif task.type == PlanTaskType.ADMIN_OPERATION:
+        stage = "admin_operation"
+        msg = "Running administrative diagnostic"
+    elif task.type == PlanTaskType.DIRECT_CHAT:
+        stage = "direct_chat"
+        msg = "Formulating response"
+    return stage, msg
+
+
 async def orchestrate_dag_execution(
     client: QdrantClient,
     session: AsyncSession,
@@ -1131,6 +1174,16 @@ async def orchestrate_dag_execution(
 
     async def run_task(task: PlanTask, layer_size: int) -> tuple[int, Any, List[str], float]:
         t0 = time.perf_counter()
+        if on_step is not None:
+            position = next((i for i, t in enumerate(plan.tasks, start=2) if t.id == task.id), len(plan.tasks) + 1)
+            total = max(3, len(plan.tasks) + 2)
+            stage, msg = describe_task_step(task)
+            await on_step({
+                "step": position,
+                "total_steps": total,
+                "stage": stage,
+                "message": f"[Step {position}/{total}] {msg}",
+            })
         upstream = {dep_id: task_outputs[dep_id] for dep_id in task.depends_on if dep_id in task_outputs}
         if layer_size > 1:
             async with async_session() as isolated_session:

@@ -138,6 +138,9 @@ class Settings(BaseSettings):
     RETIRED_DEFAULT_PASSWORDS: str = ""
     LOGIN_RATE_LIMIT_ATTEMPTS: int = 10       # per client IP + identifier
     LOGIN_RATE_LIMIT_WINDOW_S: int = 300
+    LOGIN_RATE_LIMIT_PER_ACCOUNT: int = 30    # per identifier, across all IPs
+    UPLOAD_RATE_LIMIT: int = 20               # attachment uploads per user
+    UPLOAD_RATE_LIMIT_WINDOW_S: int = 60
     CHAT_RATE_LIMIT_MESSAGES: int = 30        # per user
     CHAT_RATE_LIMIT_WINDOW_S: int = 60
     MAX_CHAT_MESSAGE_CHARS: int = 8000

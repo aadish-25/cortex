@@ -346,10 +346,9 @@ async def list_documents_for_user_page(
     conditions = []
 
     if user.role != Role.ADMIN:
-        allowed_clearances = [
-            lvl for lvl, rank in CLEARANCE_RANK.items()
-            if rank <= CLEARANCE_RANK[user.clearance_level]
-        ]
+        from backend.services.retrieval.access_filter import allowed_clearance_levels
+
+        allowed_clearances = allowed_clearance_levels(user)
         rbac_condition = or_(
             Document.clearance_level == ClearanceLevel.PUBLIC,
             and_(
