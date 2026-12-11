@@ -33,6 +33,7 @@ def test_format_conversation_history_with_compaction():
     assert "Assistant: Contractors are issued standard ThinkPads." in formatted
 
 
+@pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)
 @pytest.mark.asyncio
 async def test_github_followup_security_issues_continuity():
     """
@@ -58,6 +59,7 @@ async def test_github_followup_security_issues_continuity():
     assert "auth_service.py" in plan.tasks[0].query or "aadish-25" in plan.tasks[0].query or "security" in plan.tasks[0].query.lower()
 
 
+@pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)
 @pytest.mark.asyncio
 async def test_action_workflow_first_turn_immediacy():
     """

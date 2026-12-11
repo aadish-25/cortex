@@ -31,6 +31,7 @@ jobs:
       QDRANT_URL: http://localhost:6333
       JWT_SECRET_KEY: ci-only-not-a-secret
       JWT_ALGORITHM: HS256
+      DEFAULT_ORGANIZATION_PASSWORD: ci-only-default-pass
       # No LLM keys: live-LLM tests are skipped by default (see tests/conftest.py)
     steps:
       - uses: actions/checkout@v4
