@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import re
 from typing import List, Optional
@@ -7,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, func
 from sqlmodel import and_, col, or_, select
 
-from backend.core.security import get_current_user, hash_password, require_user_manager
+from backend.core.config import settings
+from backend.core.security import get_current_user, hash_password, is_default_password_text, require_user_manager
 from backend.db.database import get_db
 from backend.models.enums import AuditCategory, Role
 from backend.models.user import User, UserCreate, UserRead, UserUpdate
@@ -42,7 +44,7 @@ async def create_user(
 
     # 2. Hash standard default organization password securely (enforcing company onboarding password)
     # Administrators are not allowed to choose custom passwords for employees; standard default is strictly enforced
-    hashed_pwd = hash_password("REDACTED_DEFAULT_PASSWORD")
+    hashed_pwd = await asyncio.to_thread(hash_password, settings.DEFAULT_ORGANIZATION_PASSWORD)
 
     # 3. Create user entity
     new_user = User(
@@ -270,27 +272,25 @@ async def update_user(
         user.department = payload.department
     if payload.clearance_level is not None:
         user.clearance_level = payload.clearance_level
-    if payload.password:
+    is_activating_applicant = not user.is_active and payload.is_active is True and admin_user.id != user.id
+    if is_activating_applicant:
+        # An approved applicant always starts on the organization default password (from .env) and
+        # must change it on first login; the admin never chooses or sees it in the request.
+        user.hashed_password = await asyncio.to_thread(hash_password, settings.DEFAULT_ORGANIZATION_PASSWORD)
+    elif payload.password:
         if admin_user.id != user.id:
-            # Allow provisioning default password only when activating a new employee applicant
-            is_activating_applicant = not user.is_active and payload.is_active is True
-            if not is_activating_applicant:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Administrators cannot modify an employee's personal password. Employees must change their own password.",
-                )
-            # Strictly enforce standard company default password during activation
-            user.hashed_password = hash_password("REDACTED_DEFAULT_PASSWORD")
-        else:
-            cleaned = payload.password.strip()
-            from backend.core.security import DEFAULT_ORGANIZATION_PASSWORDS
-            if cleaned.lower() in {p.lower() for p in DEFAULT_ORGANIZATION_PASSWORDS}:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This password is not allowed. You cannot keep or reuse the default company password.",
-                )
-            user.hashed_password = hash_password(cleaned)
-            user.token_version = max(1, user.token_version) + 1
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Administrators cannot modify an employee's personal password. Employees must change their own password.",
+            )
+        cleaned = payload.password.strip()
+        if is_default_password_text(cleaned):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This password is not allowed. You cannot keep or reuse the default company password.",
+            )
+        user.hashed_password = await asyncio.to_thread(hash_password, cleaned)
+        user.token_version = max(1, user.token_version) + 1
 
     # If deactivating or activating user, monotonically advance token_version and clear rejection on activation.
     if payload.is_active is not None and payload.is_active != user.is_active:
