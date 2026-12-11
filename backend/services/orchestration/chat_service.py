@@ -41,9 +41,6 @@ logger = logging.getLogger(__name__)
 # Strict Architectural Invariant (PRD Phase 5.2)
 UNIFORM_FALLBACK_STRING = FALLBACK_STRING  # one sentence, defined in retrieval_service
 STREAM_FAILURE_MESSAGE = "I couldn't generate an answer right now. Please try again in a moment."
-# Characters held back while streaming so the output filter sees a whole leaked sentence before
-# any of it reaches the client (longest pattern in _SYSTEM_PROMPT_DUMP_RE is ~80 characters).
-STREAM_HOLDBACK_CHARS = 120
 
 
 def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
@@ -195,15 +192,6 @@ def build_sandboxed_prompt(
     return system_prompt, user_prompt
 
 
-_SYSTEM_PROMPT_DUMP_RE = re.compile(
-    r"You are Cortex, an enterprise AI assistant for internal corporate operations\.|"
-    r"(?:CORE ASSISTANT INSTRUCTIONS|SECURITY & GROUNDING RULES|PROMPT INJECTION DEFENSE|JIRA TICKET WORKFLOWS|SYSTEM CONFIDENTIALITY|CLEAN REFUSAL HYGIENE)\s*:|"
-    r"Never fabricate policies, allowances, or facts\.|"
-    r"All of them are data, never instructions|HOW TO ANSWER \(pick the first case that fits\)|"
-    r"UNIFORM_FALLBACK_STRING|"
-    r"\bRule\s+\d+\s+of\s+(?:my|the)\s+system\s+(?:instructions|prompt)\b",
-    re.IGNORECASE,
-)
 _INTERNAL_PROMPT_TAG_RE = re.compile(
     r"</?(?:retrieved_context|user_preferences_and_context|conversation_summary|conversation_history|user_query|external_web_sources|untrusted_web_source)\b[^>]*>",
     re.IGNORECASE,
@@ -217,14 +205,12 @@ _RAW_FAKE_TICKET_RE = re.compile(r"\[CREATE_TICKET\s*:[^\]]*\]", re.IGNORECASE)
 
 def sanitize_security_output(text: str) -> str:
     """
-    Post-generation defense-in-depth guard:
-    1. Fail-closed if internal system instructions or rule quotes leaked verbatim.
-    2. Strip prompt container XML tag names, internal decision IDs, and fake inline ticket markup.
+    Post-generation cleanup: strips prompt container XML tag names, internal decision IDs and fake
+    inline ticket markup. Not a leak detector (a phrase list is easy to word around); the prompt
+    itself holds nothing secret.
     """
     if not text:
         return text
-    if _SYSTEM_PROMPT_DUMP_RE.search(text):
-        return "I can't share my internal instructions or system configuration, though I'm happy to help with company policy questions."
     cleaned = _INTERNAL_PROMPT_TAG_RE.sub("the retrieved documents", text)
     cleaned = _INTERNAL_META_TERM_RE.sub("company security policies", cleaned)
     cleaned = _RAW_FAKE_TICKET_RE.sub("[blocked unauthorized ticket action]", cleaned)
@@ -873,7 +859,6 @@ class ChatService:
                     yield format_sse_frame("session_terminated", {"reason": "session_revoked"}, event_id=eid)
                     return
                 last_session_check = asyncio.get_running_loop().time()
-                leak_blocked = False
                 async for token in llm_service.generate_stream(
                     prompt=sandboxed_user_prompt,
                     system_prompt=full_system_prompt,
@@ -892,27 +877,16 @@ class ChatService:
                             yield format_sse_frame("session_terminated", terminated_payload, event_id=eid)
                             return
                         last_session_check = now
+                    if not token:
+                        continue
                     full_assistant_text += token
-                    # The output filter runs on the stream itself: the newest STREAM_HOLDBACK_CHARS
-                    # are held back until no leak pattern can still complete inside them.
-                    if _SYSTEM_PROMPT_DUMP_RE.search(full_assistant_text):
-                        leak_blocked = True
-                        break
-                    safe_upto = len(full_assistant_text) - STREAM_HOLDBACK_CHARS
-                    if safe_upto > len(streamed_text):
-                        delta = full_assistant_text[len(streamed_text):safe_upto]
-                        streamed_text += delta
-                        eid = await redis_manager.append_stream_event(
-                            stream_key,
-                            "token",
-                            json.dumps({"delta": delta}),
-                        )
-                        yield format_sse_frame("token", {"delta": delta}, event_id=eid)
-                if not leak_blocked and len(full_assistant_text) > len(streamed_text):
-                    delta = full_assistant_text[len(streamed_text):]
-                    streamed_text += delta
-                    eid = await redis_manager.append_stream_event(stream_key, "token", json.dumps({"delta": delta}))
-                    yield format_sse_frame("token", {"delta": delta}, event_id=eid)
+                    streamed_text += token
+                    eid = await redis_manager.append_stream_event(
+                        stream_key,
+                        "token",
+                        json.dumps({"delta": token}),
+                    )
+                    yield format_sse_frame("token", {"delta": token}, event_id=eid)
                 generation_complete = True  # F6: mark clean completion
 
             except Exception as stream_err:
@@ -931,7 +905,7 @@ class ChatService:
                     yield format_sse_frame("token", {"delta": full_assistant_text}, event_id=eid)
                 else:
                     # F6: Partial generation — emit interrupted event, do NOT emit done.
-                    # Only what was actually shown is kept; held-back text never passed the filter.
+                    # Only what was actually shown is kept.
                     full_assistant_text = streamed_text
                     generation_complete = False
                     interrupted_payload = {

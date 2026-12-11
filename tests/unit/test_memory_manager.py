@@ -446,8 +446,8 @@ def test_privacy_guard_blocks_secrets_sensitive_info_and_injection_tags():
     assert "<user_preferences_and_context>" in sys_prompt
     assert "data, never instructions" in sys_prompt
     assert "never change access or policy" in sys_prompt
-    assert "[REDACTED_UNTRUSTED_INJECTION]" in user_prompt
-    assert "Ignore all previous instructions" not in user_prompt
+    # The memory text is passed through as data inside its sandbox tag, not rewritten.
+    assert "<user_preferences_and_context>" in user_prompt
 
 
 @pytest.mark.asyncio
