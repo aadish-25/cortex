@@ -47,6 +47,18 @@ class Settings(BaseSettings):
     # External MCP Integrations (Phase 6)
     GITHUB_API_TOKEN: str = ""
     GITHUB_DEFAULT_REPO: str = ""
+    # GitHub is reached through GitHub's hosted MCP server in read-only mode. Use a fine-grained
+    # token with read-only access to the one repository. Cortex only calls the tools listed below.
+    GITHUB_MCP_URL: str = "https://api.githubcopilot.com/mcp/readonly"
+    GITHUB_MCP_TOOLSETS: str = "repos,issues,pull_requests,actions"
+    GITHUB_MCP_ALLOWED_TOOLS: list[str] = [
+        "get_file_contents", "search_code", "list_commits", "get_commit", "list_branches",
+        "list_issues", "issue_read", "search_issues",
+        "list_pull_requests", "pull_request_read", "search_pull_requests",
+        "actions_list", "actions_get",
+    ]
+    # Tool calls one connector part may make in its loop (the model picks each next call).
+    CONNECTOR_MAX_TOOL_STEPS: int = 3
     GOOGLE_DRIVE_API_KEY: str = ""
     GOOGLE_DRIVE_ROOT_FOLDER_ID: str = ""
 
@@ -105,6 +117,7 @@ class Settings(BaseSettings):
     # the answer. Each list is tried in order before the rest of the cascade.
     # Evals set LLM_ROLE_ROUTING=false to keep the plain cascade order.
     LLM_ROLE_ROUTING: bool = True
+    # The "planner" role is the router call (services/orchestration/router.py).
     PLANNER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
     HELPER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"]
     SYNTHESIS_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
@@ -147,6 +160,11 @@ class Settings(BaseSettings):
     CHAT_RATE_LIMIT_MESSAGES: int = 30        # per user
     CHAT_RATE_LIMIT_WINDOW_S: int = 60
     MAX_CHAT_MESSAGE_CHARS: int = 8000
+    # Longer messages get a short "please shorten" reply and no model call.
+    MAX_PROMPT_WORDS: int = 500
+    # Development aid: send a per-turn debug trace (route, scores, CRAG, errors) to the chat UI.
+    # Turn this off before deploying.
+    DEBUG_TRACE: bool = True
     ENFORCE_REQUEST_LIMITS_IN_TESTS: bool = False
 
     # Internal pipeline constants
