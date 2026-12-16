@@ -13,17 +13,18 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             f"Clarification Request: {task.clarification_question}\n"
             "Ask the user this clarification question directly and concisely."
         ), []
-    from backend.services.executors.github import github_access_allowed
-    from backend.services.integrations.google_drive_service import google_drive_service
+    from backend.services.executors import available_connectors
 
-    capabilities = ["- Search and cite internal company documents scoped to the user's department and clearance."]
-    if google_drive_service.authorize_access(ctx.user)[0]:
+    capabilities = [
+        "- Search and cite the user's ingested documents (scoped to their department and clearance).",
+        "- Search the web for current or public information, recommendations and research.",
+    ]
+    tools = [c for c in available_connectors(ctx.user) if c["available"]]
+    if tools:
         capabilities.append(
-            "- List, search, and read text from Google Drive files (Google Docs, PDF, DOCX, Markdown, TXT). "
-            "Images cannot be viewed, only linked."
+            "- Use connected tools when the user names them: "
+            + ", ".join(f"@{c['name']} ({c['label']})" for c in tools) + "."
         )
-    if github_access_allowed(ctx.user)[0]:
-        capabilities.append("- Inspect GitHub issues, pull requests, commits, and repository code.")
     capabilities.append("- Look up the user's leave balance, tickets, and profile, and draft Jira tickets for approval.")
     capabilities.append("- Remember personal preferences in the user's Memories.")
     return (

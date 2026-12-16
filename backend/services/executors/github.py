@@ -19,9 +19,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel
 
 from backend.core.config import settings
-from backend.models.chat import PlanTask
+from backend.models.chat import PlanTask, PlanTaskType
 from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
-from backend.services.executors.base import EvidenceBook, ExecutorContext, render_status
+from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, render_status
 from backend.services.integrations.mcp_client import McpServerConfig, McpToolError, open_mcp
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.turn_trace import FailureReason
@@ -52,6 +52,22 @@ def github_access_allowed(user: Any) -> Tuple[bool, str]:
         f"Access denied: Department '{getattr(user, 'department', 'Unknown')}' does not have permission "
         "to query GitHub repositories."
     )
+
+
+CONNECTORS = (
+    Connector(
+        name="github",
+        label="GitHub",
+        route=PlanTaskType.GITHUB_SEARCH,
+        description=(
+            "code, issues, pull requests, commits or CI in the connected repository. Put the "
+            "issue/PR number or file path in its field when the user gave one."
+        ),
+        claims=lambda task: task.type == PlanTaskType.GITHUB_SEARCH,
+        is_configured=lambda: bool(settings.GITHUB_API_TOKEN.strip() and settings.GITHUB_DEFAULT_REPO.strip()),
+        access=github_access_allowed,
+    ),
+)
 
 
 def _server_config() -> McpServerConfig:

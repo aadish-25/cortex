@@ -2,15 +2,15 @@
 through bounded parameterized SQL, or one existing Jira ticket (jira.py)."""
 from typing import Any, List
 
-from backend.models.chat import PlanTask, ToolAction
-from backend.services.executors.jira import read_issue
+from backend.models.chat import PlanTask
+from backend.services.executors.jira import CONNECTORS, is_jira_read, read_issue  # noqa: F401 (CONNECTORS: Jira reads run here)
 from backend.services.executors.base import EvidenceBook, ExecutorContext, render_status
 from backend.services.orchestration.sql_lookup_service import execute_sql_lookup
 from backend.services.orchestration.turn_trace import FailureReason
 
 
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
-    if task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and task.jira_key):
+    if is_jira_read(task):
         return await read_issue(task, ctx)
     try:
         result = await execute_sql_lookup(

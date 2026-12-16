@@ -151,6 +151,36 @@ def _web_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elabo
     return seeds if has_web else []
 
 
+def _read_found_files(
+    last_round: List[PlanTask], outputs: Dict[int, Any], next_id: int, budget: int, seen: set,
+) -> List[PlanTask]:
+    """Drive parts that found files but read none: add a part that reads the best match.
+
+    A listing the user asked for (drive_list) is already the answer and is left alone.
+    """
+    new: List[PlanTask] = []
+    for t in last_round:
+        if len(new) >= budget:
+            break
+        out = outputs.get(t.id)
+        if t.type != PlanTaskType.DRIVE_SEARCH or t.tool_action == ToolAction.DRIVE_LIST or not isinstance(out, dict):
+            continue
+        files = [f for f in out.get("files") or [] if isinstance(f, dict) and f.get("id")]
+        if not files or out.get("opened_file"):
+            continue
+        read = PlanTask(
+            id=next_id + len(new), type=PlanTaskType.DRIVE_SEARCH, query=t.query,
+            tool_action=ToolAction.DRIVE_READ_FILE, depends_on=[t.id],
+            file_name=str(files[0].get("name") or "") or None,
+        )
+        sig = part_signature(read)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        new.append(read)
+    return new
+
+
 def _tool_failed(task: PlanTask, outputs: Dict[int, Any]) -> bool:
     """The part's tool failed. Document search never counts: it has its own not-found reply."""
     if task.type == PlanTaskType.INTERNAL_RAG:
@@ -199,7 +229,12 @@ async def orchestrate_turn(
         refers_to_turn=routed.refers_to_turn or None,
         elaborate=routed.elaborate or None,
         clarification=next((t.clarification_question for t in plan.tasks if t.needs_clarification), None),
+        tools_mentioned=routed.tools_mentioned or None,
     )
+    if routed.connector_downgrades:
+        trace.ok("router.connectors",
+                 "Connector not named in this message; searched the documents instead",
+                 moved=routed.connector_downgrades)
     if routed.refused:
         trace.warn(
             "router",
@@ -300,7 +335,15 @@ async def orchestrate_turn(
             seen=seen,
             # Web follow-ups only when the whole turn is web search, so no internal text leaves.
             allow_web=all(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks),
+            allowed_connectors=set(routed.tools_mentioned),
         )
+        if not new_tasks:
+            # File links are not an answer: a file that was found but not read gets read.
+            new_tasks = _read_found_files(
+                last_round, outputs, max((t.id for t in plan.tasks), default=0) + 1, budget, seen,
+            )
+            if new_tasks:
+                note = "Only file links came back; reading the file."
         trace.ok(
             "replan",
             f"Round {round_no + 1}: {len(new_tasks)} new part(s)" if new_tasks else "Results are sufficient",
@@ -323,6 +366,8 @@ async def orchestrate_turn(
     levels = [s.confidence for s in searches]
     # The best evidence any document search produced: one weak search in a multi-part question
     # must not throw away the parts that were found.
+    # With no document search there is no evidence score: HIGH here only means "no not-found
+    # fallback". The saved record says None instead of claiming high confidence.
     if not levels or ConfidenceLevel.HIGH in levels:
         confidence = ConfidenceLevel.HIGH
     elif ConfidenceLevel.FUZZY in levels:
@@ -352,7 +397,7 @@ async def orchestrate_turn(
         "chunk_ids": [c["chunk_id"] for c in book.evidence_chunks if c.get("chunk_id")],
         "scores": {c["chunk_id"]: c.get("score") for c in book.evidence_chunks if c.get("chunk_id")},
         "queries": [t.query for t in plan.tasks if t.type in (PlanTaskType.INTERNAL_RAG, PlanTaskType.EXTERNAL_WEB)],
-        "confidence": confidence.value,
+        "confidence": confidence.value if levels else None,
     }
     web_sources = [c["web"] for c in book.evidence_chunks if c.get("web")]
     if web_sources:

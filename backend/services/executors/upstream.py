@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List
 
 from backend.models.chat import PlanTask, UpstreamContext
+from backend.services.executors.base import relevant_excerpt
 from backend.services.orchestration.web_search_service import WebSearchResult, escape_external_untrusted_content
 from backend.services.retrieval.retrieval_service import SearchResult
 
@@ -67,7 +68,8 @@ def _from_dict(output: Dict[str, Any], ctx: UpstreamContext) -> None:
         if opened.get("name") and str(opened["name"]) not in ctx.drive_file_names:
             ctx.drive_file_names.append(str(opened["name"]))
         if opened.get("content"):
-            ctx.summaries.append(f"Drive Document `{opened.get('name') or opened.get('id')}`:\n{str(opened['content'])[:1500]}")
+            excerpt = relevant_excerpt(str(opened["content"]), str(output.get("query") or ""), 1500)
+            ctx.summaries.append(f"Drive Document `{opened.get('name') or opened.get('id')}`:\n{excerpt}")
 
     # SQL / Jira lookups and other messages.
     if output.get("message") and not (output.get("files") or output.get("steps")):

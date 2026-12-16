@@ -6,12 +6,38 @@ an API key today. Moves to MCP once OAuth is set up (see README).
 import re
 from typing import Any, List
 
-from backend.models.chat import PlanTask, ToolAction
-from backend.services.executors.base import EvidenceBook, ExecutorContext, render_status
+from backend.models.chat import PlanTask, PlanTaskType, ToolAction
+from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, relevant_excerpt, render_status
 from backend.services.orchestration.turn_trace import FailureReason
 from backend.services.orchestration.web_search_service import escape_external_untrusted_content
 
 _FILENAME_TOKEN_RE = re.compile(r"([\w\-.]+\.(?:docx|pdf|md|txt|gdoc|png|jpg|jpeg|webp|csv))", re.IGNORECASE)
+
+# How much of an opened file synthesis sees: the parts that match the query, never just the start.
+OPENED_FILE_EXCERPT_CHARS = 6000
+
+
+def _drive_service():
+    from backend.services.integrations.google_drive_service import google_drive_service
+    return google_drive_service
+
+
+CONNECTORS = (
+    Connector(
+        name="drive",
+        label="Google Drive",
+        route=PlanTaskType.DRIVE_SEARCH,
+        description=(
+            "files in the connected Google Drive folder. tool_action drive_list (list files), "
+            "drive_search (find files by name), or drive_read_file (open a file and read its text; put "
+            "the file name in file_name when known). Use drive_read_file whenever the user asks what a "
+            "file says, not only where it is."
+        ),
+        claims=lambda task: task.type == PlanTaskType.DRIVE_SEARCH,
+        is_configured=lambda: _drive_service().is_configured,
+        access=lambda user: _drive_service().authorize_access(user),
+    ),
+)
 
 
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
@@ -95,7 +121,7 @@ def render(output: Any, book: EvidenceBook) -> str:
         if isinstance(opened, dict):
             if opened.get("content"):
                 name = escape_external_untrusted_content(str(opened.get("name") or opened.get("id") or ""))
-                section += f"\n\n### Extracted Document Content: {name}\n{escape_external_untrusted_content(str(opened['content'])[:6000])}"
+                section += f"\n\n### Extracted Document Content: {name}\n{escape_external_untrusted_content(relevant_excerpt(str(opened['content']), str(output.get('query') or ''), OPENED_FILE_EXCERPT_CHARS))}"
             elif opened.get("message"):
                 section += f"\n\n### File Access Notice\n{escape_external_untrusted_content(str(opened['message']))}"
         return section

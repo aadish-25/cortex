@@ -10,6 +10,9 @@ from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
 
 logger = logging.getLogger(__name__)
 
+# The whole file text is kept (the Drive step picks the relevant parts); this only bounds memory.
+MAX_FILE_TEXT_CHARS = 400_000
+
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 
 DRIVE_AUTHORIZED_DEPARTMENTS = {
@@ -400,7 +403,7 @@ class GoogleDriveService:
                     "name": file_name,
                     "mimeType": mime_type,
                     "webViewLink": web_link,
-                    "content": text_content[:12000],
+                    "content": text_content[:MAX_FILE_TEXT_CHARS],
                 }
         except httpx.HTTPError as exc:
             logger.error("Google Drive read_file_text failed: %s", exc)

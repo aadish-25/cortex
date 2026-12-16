@@ -545,6 +545,23 @@ async def list_available_models(
     return [ModelInfo(**item) for item in selectable_models()]
 
 
+class ConnectorInfo(BaseModel):
+    name: str
+    label: str
+    configured: bool
+    available: bool
+
+
+@router.get("/connectors", response_model=List[ConnectorInfo])
+async def list_connectors(
+    current_user: User = Depends(get_current_user),
+):
+    """Connectors the chat box may offer as @mentions. `available` = set up and allowed for this user;
+    the UI offers and highlights only those. No credential or setting value is returned."""
+    from backend.services.executors import available_connectors
+
+    return [ConnectorInfo(**item) for item in available_connectors(current_user)]
+
 
 # Memory endpoints live in backend/routers/memories.py (/api/v1/chat/memories)
 

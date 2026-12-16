@@ -3,13 +3,48 @@ confirm-before-act draft card in action.py, never through a generic tool."""
 import re
 from typing import Any, List
 
-from backend.models.chat import PlanTask
-from backend.services.executors.base import ExecutorContext
+from backend.models.chat import PlanTask, PlanTaskType, ToolAction
+from backend.services.executors.base import Connector, ExecutorContext
 from backend.services.orchestration.turn_trace import FailureReason
 from backend.services.orchestration.web_search_service import escape_external_untrusted_content
 
 # Only used when the router left jira_key empty: an unambiguous key like ENG-12 in the query.
 _JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b", re.IGNORECASE)
+
+
+def is_jira_read(task: PlanTask) -> bool:
+    return task.type == PlanTaskType.STRUCTURED_LOOKUP and (
+        task.tool_action == ToolAction.JIRA_GET_ISSUE or (task.tool_action is None and bool(task.jira_key))
+    )
+
+
+def _jira_service():
+    from backend.services.integrations.jira_service import jira_service
+    return jira_service
+
+
+def _jira_access(user) -> tuple[bool, str]:
+    # Per-ticket permissions are checked by jira_service on every read; this is the session gate.
+    if user is None or getattr(user, "is_active", True) is False:
+        return False, "Access denied: Active authenticated session required for Jira access."
+    return True, "Authorized"
+
+
+# Reading one existing ticket. Drafting a new ticket (ACTION_WORKFLOW) is Cortex's own ticket flow
+# and needs no mention.
+CONNECTORS = (
+    Connector(
+        name="jira",
+        label="Jira",
+        route=PlanTaskType.STRUCTURED_LOOKUP,
+        description=(
+            "read one existing Jira ticket: tool_action jira_get_issue, with the key in jira_key (ENG-12)."
+        ),
+        claims=is_jira_read,
+        is_configured=lambda: _jira_service().is_configured,
+        access=_jira_access,
+    ),
+)
 
 
 async def read_issue(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
