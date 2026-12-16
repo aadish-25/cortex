@@ -136,6 +136,24 @@ def format_conversation_history(
 # Sanitizing model output
 # ==========================================
 
+# Sent again when the first decision had no parts and no reply, so the model plans a lookup
+# instead of stopping with a clarification it did not need.
+RETRY_NOTE = (
+    "\n\nYour previous answer had no parts and no reply. If the latest message can be looked up or "
+    "answered in any route, plan it as a part. Ask a clarification only when the message truly has no "
+    "usable meaning, and never write the refusal sentence yourself."
+)
+
+
+def _is_complete_decision(decision: "RouterDecision") -> bool:
+    """A decision counts only with a part or a reply. A clarification that is just our refusal
+    sentence, echoed back by the model, is not a question for the user."""
+    if decision.parts or _clean(decision.reply):
+        return True
+    clarification = _clean(decision.clarification_question)
+    return bool(clarification) and clarification != ROUTER_REFUSAL_MESSAGE
+
+
 def _clean(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -285,16 +303,17 @@ async def route_message(
         # A reply with nothing in it is a bad model answer, not a decision: ask once more. None means
         # every provider already failed, so retrying would only re-run the failing cascade.
         for attempt in range(2):
+            attempt_prompt = prompt if attempt == 0 else prompt + RETRY_NOTE
             parsed = await llm_service.generate_structured(
-                prompt=prompt,
+                prompt=attempt_prompt,
                 response_model=RouterDecision,
                 system_prompt=ROUTER_SYSTEM_PROMPT,
                 role="planner",
                 temperature=0.0,
             )
-            if parsed is None or parsed.parts or _clean(parsed.reply) or _clean(parsed.clarification_question):
+            if parsed is None or _is_complete_decision(parsed):
                 break
-            logger.warning("Router returned an empty decision (attempt %d) for: %s", attempt + 1, query)
+            logger.warning("Router returned no part or reply (attempt %d) for: %s", attempt + 1, query)
     except Exception as exc:
         logger.error("Router failed across all providers: %s", exc)
         raise RouterUnavailableError(str(exc)) from exc
@@ -304,6 +323,8 @@ async def route_message(
 
     refers = max(0, int(parsed.refers_to_turn or 0))
     clarification = _clean(parsed.clarification_question)
+    if clarification == ROUTER_REFUSAL_MESSAGE:
+        clarification = None  # the model echoed our refusal: treat it as a decision to decline
     reply = _clean(parsed.reply)
 
     if parsed.parts:
