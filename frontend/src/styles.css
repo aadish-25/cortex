@@ -976,3 +976,15 @@ h1, h2, h3 { font-family: 'Manrope', 'DM Sans', sans-serif; letter-spacing: -.03
 .debug-time { font-size: 10px; opacity: 0.6; }
 .debug-error .debug-message { color: var(--danger, #e03131); }
 .debug-details { margin: 2px 0 6px 30px; padding: 6px 8px; background: var(--surface-2, #f6f7f9); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 260px; overflow: auto; }
+
+/* Chat box @mentions: a highlight layer behind a transparent-text textarea, and the tool menu. */
+.mention-input { position: relative; }
+.composer .mention-input textarea { position: relative; z-index: 1; scrollbar-gutter: stable; color: transparent; caret-color: var(--text); background: transparent; }
+.composer .mention-input textarea::selection { color: transparent; background: var(--primary-soft); }
+.mention-layer { position: absolute; z-index: 0; inset: 0; scrollbar-gutter: stable; padding: 4px 2px; overflow: hidden; color: var(--text); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; pointer-events: none; box-sizing: border-box; }
+.mention-chip { color: var(--primary); background: var(--primary-soft); border-radius: 4px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }
+.mention-menu { position: absolute; z-index: 20; left: 0; bottom: calc(100% + 6px); min-width: 220px; padding: 5px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
+.mention-menu-title { padding: 4px 8px 6px; color: var(--muted-2); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+.mention-menu button { display: flex; width: 100%; align-items: baseline; gap: 8px; padding: 7px 8px; color: var(--text); background: transparent; border: 0; border-radius: 7px; text-align: left; cursor: pointer; font-size: 12px; }
+.mention-menu button.active { background: var(--surface-hover, rgba(148, 163, 184, 0.12)); }
+.mention-menu button small { color: var(--muted); font-size: 10px; }
