@@ -147,6 +147,26 @@ INITIAL_USERS = [
         "department": "Security",
         "clearance_level": ClearanceLevel.INTERNAL,
     },
+    {
+        "name": "Manager (Enterprise)",
+        "username": "manager_ent",
+        "email": "manager.ent@cortex.local",
+        "password": "manager123",
+        "job_title": "Customer Delivery Lead",
+        "role": Role.MANAGER,
+        "department": "Enterprise",
+        "clearance_level": ClearanceLevel.CONFIDENTIAL,
+    },
+    {
+        "name": "Employee (Enterprise)",
+        "username": "employee_ent",
+        "email": "employee.ent@cortex.local",
+        "password": "employee123",
+        "job_title": "Customer Success Manager",
+        "role": Role.EMPLOYEE,
+        "department": "Enterprise",
+        "clearance_level": ClearanceLevel.INTERNAL,
+    },
 ]
 
 
