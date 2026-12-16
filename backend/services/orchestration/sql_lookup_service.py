@@ -286,7 +286,7 @@ def intent_from_planner(
     ticket_id: Optional[str] = None,
     department: Optional[str] = None,
 ) -> Optional[Tuple[SQLLookupIntent, Dict[str, Any]]]:
-    """Maps the planner's typed SQL sub-action to a handler without another LLM call."""
+    """Maps the router's typed SQL sub-action to a handler without another LLM call."""
     intent = _ACTION_TO_INTENT.get(tool_action or "")
     if intent is None:
         return None
@@ -309,8 +309,8 @@ async def execute_sql_lookup(
     department: Optional[str] = None,
 ) -> SQLLookupResult:
     """
-    Main entrypoint for structured SQL lookups in the DAG orchestrator.
-    Uses the planner's typed sub-action when present; the separate intent classifier only runs
+    Main entrypoint for structured SQL lookups (the sql executor).
+    Uses the router's typed sub-action when present; the separate intent classifier only runs
     for callers that do not provide one (offline fallback, direct API use).
     """
     planned = intent_from_planner(tool_action, query, ticket_id=ticket_id, department=department)

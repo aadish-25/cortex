@@ -1,0 +1,313 @@
+"""Orchestrator: runs one chat turn's work, from routing to the evidence synthesis will read.
+
+    message ─► router (1 LLM call: understand + plan parts)
+                 ├─ small talk ─► the router's own reply, done
+                 └─ parts ─► executors (parallel; a part with depends_on waits for its inputs)
+                               └─► results point at something not fetched yet?
+                                      yes ─► router.replan with the results ─► run new parts
+                                      (at most 2 extra rounds, 8 parts in total)
+                               └─► evidence + confidence for synthesis
+
+The router decides what to do; the orchestrator does it and owns everything that needs results or
+rules: running and waiting, RBAC and step limits, the replan loop, confidence from evidence,
+which chunks an answer used (saved on the message), and the debug trace.
+"""
+import asyncio
+from dataclasses import dataclass, field
+import logging
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from qdrant_client import QdrantClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.db.database import async_session
+from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
+from backend.models.user import User
+from backend.services.executors import ExecutorContext, render_evidence, run_part
+from backend.services.executors.upstream import extract_upstream_context, format_observations
+from backend.services.orchestration.router import (
+    RouterUnavailableError,
+    part_signature,
+    replan,
+    route_message,
+)
+from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
+from backend.services.retrieval.reranker_service import ConfidenceLevel
+from backend.services.retrieval.retrieval_service import SearchResult
+
+logger = logging.getLogger(__name__)
+
+MAX_EXTRA_ROUNDS = 2
+MAX_TOTAL_PARTS = 8
+MAX_NEW_PARTS_PER_ROUND = 3
+
+# Rounds that used one of these routes get a replan check; chat, tickets and plain SQL do not.
+_REPLAN_AFTER_ROUTES = {PlanTaskType.INTERNAL_RAG, PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH}
+
+StepCallback = Callable[[Dict[str, Any]], Awaitable[None]]
+
+
+@dataclass
+class OrchestratorResponse:
+    plan: ExecutionPlan
+    final_response: str
+    citations: List[str] = field(default_factory=list)
+    citation_map: Dict[int, str] = field(default_factory=dict)
+    evidence_chunks: List[Dict[str, Any]] = field(default_factory=list)
+    action_draft: Optional[Dict[str, Any]] = None
+    confidence: ConfidenceLevel = ConfidenceLevel.HIGH
+    reranker_scores: List[float] = field(default_factory=list)
+    top_reranker_score: Optional[float] = None
+    reranker_model: Optional[str] = None
+    # Small talk: the router's own reply. When set, there is nothing to synthesize.
+    direct_reply: Optional[str] = None
+    # Routes that produced this answer, e.g. "INTERNAL_RAG" or "INTERNAL_RAG+STRUCTURED_LOOKUP".
+    route: str = ""
+    # Server-side record saved on the assistant message (chunk ids, scores, standalone queries).
+    evidence_record: Dict[str, Any] = field(default_factory=dict)
+    # True when the earlier answer's chunks were reused ("explain in detail").
+    elaborated: bool = False
+
+
+def _step_message(task: PlanTask) -> tuple[str, str]:
+    """Stage name and progress line shown while a part runs."""
+    if task.type == PlanTaskType.INTERNAL_RAG:
+        return "hybrid_search", "Searching company documents"
+    if task.type == PlanTaskType.GITHUB_SEARCH:
+        return "github_search", "Looking through the GitHub repository"
+    if task.type == PlanTaskType.DRIVE_SEARCH:
+        return "drive_search", "Searching Google Drive"
+    if task.type == PlanTaskType.STRUCTURED_LOOKUP:
+        if task.tool_action == ToolAction.JIRA_GET_ISSUE:
+            return "sql_lookup", "Fetching the Jira ticket"
+        return "sql_lookup", "Reading your records"
+    if task.type == PlanTaskType.EXTERNAL_WEB:
+        return "web_search", "Searching the web"
+    if task.type == PlanTaskType.ACTION_WORKFLOW:
+        return "action_workflow", "Preparing a ticket draft"
+    if task.type == PlanTaskType.ADMIN_OPERATION:
+        return "admin_operation", "Running an admin check"
+    return "direct_chat", "Thinking it over"
+
+
+def _referenced_answer(history: List[ChatMessage], refers_to_turn: int) -> Optional[ChatMessage]:
+    """The assistant message a follow-up points at: 1 = the previous answer, 2 = the one before."""
+    if refers_to_turn <= 0:
+        return None
+    answers = [m for m in history if m.role == ChatRole.ASSISTANT]
+    if refers_to_turn > len(answers):
+        return None
+    return answers[-refers_to_turn]
+
+
+def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elaborate: bool, trace: TurnTrace) -> List[str]:
+    """For a follow-up on a document answer: keep it on document search (sticky route) and return
+    the earlier answer's chunk ids so they compete in the new search."""
+    if referenced is None or not referenced.evidence:
+        return []
+    chunk_ids = [str(c) for c in referenced.evidence.get("chunk_ids") or [] if c]
+    was_grounded = "INTERNAL_RAG" in (referenced.route or "") and bool(chunk_ids)
+    if not was_grounded:
+        return []
+    has_rag = any(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks)
+    if elaborate and not has_rag:
+        # "explain in detail" after a document answer must not drift into general chat.
+        for i, t in enumerate(plan.tasks):
+            if t.type == PlanTaskType.DIRECT_CHAT and not t.needs_clarification:
+                plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.INTERNAL_RAG})
+                has_rag = True
+                trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
+                break
+    return chunk_ids if (elaborate and has_rag) else []
+
+
+async def orchestrate_turn(
+    client: QdrantClient,
+    session: AsyncSession,
+    user: User,
+    query: str,
+    history: Optional[List[ChatMessage]] = None,
+    trace: Optional[TurnTrace] = None,
+    retrieval_top_k: int = 5,
+    on_step: Optional[StepCallback] = None,
+) -> OrchestratorResponse:
+    """Route, run and gather one turn. Raises RouterUnavailableError when no model can route."""
+    history = list(history or [])
+    trace = trace or TurnTrace()
+
+    async def emit(stage: str, message: str) -> None:
+        if on_step is not None:
+            await on_step({"stage": stage, "message": message})
+
+    # 1. Route
+    await emit("routing", "Understanding your message")
+    t0 = time.perf_counter()
+    try:
+        routed = await route_message(query=query, history=history, user_role=user.role.value)
+    except RouterUnavailableError as exc:
+        trace.error("router", "No model could route the message", reason=FailureReason.ROUTER_DOWN, error=str(exc))
+        raise
+    plan = routed.plan
+    trace.ok(
+        "router",
+        "Small talk: router replied directly" if routed.reply else f"{len(plan.tasks)} part(s)",
+        ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        parts=[{"id": t.id, "route": t.type.value, "query": t.query, "depends_on": t.depends_on or None}
+               for t in plan.tasks] if not routed.reply else None,
+        refers_to_turn=routed.refers_to_turn or None,
+        elaborate=routed.elaborate or None,
+        clarification=next((t.clarification_question for t in plan.tasks if t.needs_clarification), None),
+    )
+    if routed.refused:
+        trace.warn("router", "The router declined this request", reason=FailureReason.REFUSED)
+
+    if routed.reply:
+        return OrchestratorResponse(
+            plan=plan,
+            final_response="",
+            direct_reply=routed.reply,
+            route="SMALL_TALK",
+        )
+
+    referenced = _referenced_answer(history, routed.refers_to_turn)
+    seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
+
+    # 2. Execute rounds
+    outputs: Dict[int, Any] = {}
+    all_citations: List[str] = []
+    seen = {part_signature(t) for t in plan.tasks}
+
+    async def run_one(task: PlanTask, isolated: bool) -> None:
+        stage, message = _step_message(task)
+        await emit(stage, message)
+        upstream = extract_upstream_context({d: outputs[d] for d in task.depends_on if d in outputs})
+        seeds = seed_chunk_ids if task.type == PlanTaskType.INTERNAL_RAG else []
+        t_start = time.perf_counter()
+
+        async def _go(db: AsyncSession) -> tuple[Any, List[str]]:
+            ctx = ExecutorContext(
+                client=client, session=db, user=user, trace=trace, history=history,
+                upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds,
+            )
+            return await run_part(task, ctx)
+
+        try:
+            if isolated:
+                # Parallel parts each get their own session: an AsyncSession is not safe to share.
+                async with async_session() as db:
+                    output, cites = await _go(db)
+            else:
+                output, cites = await _go(session)
+        except Exception as exc:
+            logger.error("Executor %s failed for part %d", task.type.value, task.id, exc_info=True)
+            trace.error(f"executor.{task.type.value.lower()}", "Executor crashed", reason=FailureReason.TOOL_ERROR, error=str(exc))
+            output, cites = {"status": "TOOL_ERROR", "message": "This lookup failed unexpectedly."}, []
+        task.status = "COMPLETED"
+        task.output = output
+        task.citations = cites
+        outputs[task.id] = output
+        all_citations.extend(cites)
+        trace.ok(f"part.{task.id}", f"{task.type.value} finished", ms=round((time.perf_counter() - t_start) * 1000.0, 1))
+
+    async def run_batch(batch: List[PlanTask]) -> None:
+        pending = list(batch)
+        while pending:
+            ready = [t for t in pending if all(d in outputs for d in t.depends_on)]
+            if not ready:  # unreachable dependencies: run the rest without them
+                ready = pending
+            await asyncio.gather(*(run_one(t, isolated=len(ready) > 1) for t in ready))
+            pending = [t for t in pending if t.id not in outputs]
+
+    await run_batch(list(plan.tasks))
+
+    # 3. Replan loop: look at the results and add parts while they point at something unfetched.
+    last_round = list(plan.tasks)
+    for round_no in range(1, MAX_EXTRA_ROUNDS + 1):
+        if any(isinstance(o, dict) and o.get("status") == "ACTION_DRAFT_PENDING" for o in outputs.values()):
+            break
+        if not any(t.type in _REPLAN_AFTER_ROUTES for t in last_round):
+            break
+        budget = min(MAX_NEW_PARTS_PER_ROUND, MAX_TOTAL_PARTS - len(plan.tasks))
+        if budget <= 0:
+            break
+        await emit("replanning", "Checking whether anything else is needed")
+        t_r = time.perf_counter()
+        new_tasks, note = await replan(
+            query=query,
+            completed=list(plan.tasks),
+            observations=format_observations(plan.tasks, outputs),
+            next_id=max((t.id for t in plan.tasks), default=0) + 1,
+            max_new=budget,
+            user_role=user.role.value,
+            seen=seen,
+        )
+        trace.ok(
+            "replan",
+            f"Round {round_no + 1}: {len(new_tasks)} new part(s)" if new_tasks else "Results are sufficient",
+            ms=round((time.perf_counter() - t_r) * 1000.0, 1),
+            note=note,
+            parts=[{"id": t.id, "route": t.type.value, "query": t.query} for t in new_tasks] or None,
+        )
+        if note:
+            plan.reflection_notes.append(f"Round {round_no + 1}: {note}")
+        if not new_tasks:
+            break
+        plan.tasks.extend(new_tasks)
+        plan.rounds_executed = round_no + 1
+        await run_batch(new_tasks)
+        last_round = new_tasks
+
+    # 4. Gather evidence for synthesis
+    evidence_text, book = render_evidence(plan.tasks, outputs)
+    searches = [o for o in outputs.values() if isinstance(o, SearchResult)]
+    levels = [s.confidence for s in searches]
+    # The best evidence any document search produced: one weak search in a multi-part question
+    # must not throw away the parts that were found.
+    if not levels or ConfidenceLevel.HIGH in levels:
+        confidence = ConfidenceLevel.HIGH
+    elif ConfidenceLevel.FUZZY in levels:
+        confidence = ConfidenceLevel.FUZZY
+    else:
+        confidence = ConfidenceLevel.LOW
+
+    action_draft = None
+    for o in outputs.values():
+        if isinstance(o, dict) and o.get("status") == "ACTION_DRAFT_PENDING" and o.get("draft"):
+            action_draft = o["draft"]
+
+    scores: List[float] = []
+    reranker_model: Optional[str] = None
+    for s in searches:
+        reranker_model = reranker_model or s.reranker_model
+        if s.reranker_scores:
+            scores.extend(float(x) for x in s.reranker_scores)
+        elif s.top_score is not None:
+            scores.append(float(s.top_score))
+
+    routes = []
+    for t in plan.tasks:
+        if t.type.value not in routes:
+            routes.append(t.type.value)
+    evidence_record = {
+        "chunk_ids": [c["chunk_id"] for c in book.evidence_chunks if c.get("chunk_id")],
+        "scores": {c["chunk_id"]: c.get("score") for c in book.evidence_chunks if c.get("chunk_id")},
+        "queries": [t.query for t in plan.tasks if t.type == PlanTaskType.INTERNAL_RAG],
+        "confidence": confidence.value,
+    }
+
+    return OrchestratorResponse(
+        plan=plan,
+        final_response=evidence_text,
+        citations=list(book.citation_map.values()) or list(dict.fromkeys(all_citations)),
+        citation_map=book.citation_map,
+        evidence_chunks=book.evidence_chunks,
+        action_draft=action_draft,
+        confidence=confidence,
+        reranker_scores=scores,
+        top_reranker_score=max(scores) if scores else None,
+        reranker_model=reranker_model,
+        route="+".join(routes),
+        evidence_record=evidence_record,
+        elaborated=bool(seed_chunk_ids),
+    )

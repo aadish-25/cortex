@@ -228,7 +228,7 @@ class AdminAgent:
         tool_action: Optional[ToolAction] = None,
     ) -> Dict[str, Any]:
         """Map admin operational requests to the narrow tool catalog.
-        Uses the planner's `tool_action`, or the helper LLM `AdminToolSelection` classifier when
+        Uses the router's `tool_action`, or the helper LLM `AdminToolSelection` classifier when
         called without one. There is no keyword fallback.
         """
         normalized = query.strip()
@@ -240,7 +240,7 @@ class AdminAgent:
         tool_name: Optional[str] = None
         arguments: Dict[str, Any] = {}
 
-        # 1. Primary path A: Structured tool_action already chosen by LLM query planner
+        # 1. Primary path A: tool_action already chosen by the router
         if tool_action == ToolAction.ADMIN_HEALTH:
             tool_name, arguments = "inspect_system_health", {}
         elif tool_action == ToolAction.ADMIN_AUDIT_LOGS:
@@ -259,7 +259,7 @@ class AdminAgent:
                 return {"status": "ADMIN_TOOL_RESULT", "message": "Specify a document ID or filename so I can inspect its status."}
             tool_name, arguments = "get_document_status", {"identifier": identifier}
 
-        # 2. Primary path B: Fast LLM structured classification when called directly without planner tool_action
+        # 2. Primary path B: Fast LLM structured classification when called directly without a router tool_action
         if tool_name is None and llm_service.is_configured():
             try:
                 selection = await llm_service.generate_structured(

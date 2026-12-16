@@ -21,9 +21,10 @@ from backend.models.query_quality import QueryQualityLog
 from backend.models.user import User
 from backend.services.memory.memory_manager import MemoryCommandResult, memory_manager
 from backend.services.memory.style import ResponseStyle, load_response_style, render_style_rules
-from backend.services.orchestration.dag_orchestrator import orchestrate_dag_execution
+from backend.services.orchestration.orchestrator import orchestrate_turn
 from backend.services.retrieval.retrieval_service import FALLBACK_STRING
-from backend.services.orchestration.query_planner import PlannerUnavailableError
+from backend.services.orchestration.router import RouterUnavailableError
+from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
 from backend.services.orchestration.llm_service import llm_service
 from backend.core.tokens import estimate_token_count
 from backend.services.orchestration.memory_service import memory_service
@@ -54,6 +55,14 @@ def _spawn_background(coro: Any) -> "asyncio.Task[Any]":
 UNIFORM_FALLBACK_STRING = FALLBACK_STRING  # one sentence, defined in retrieval_service
 STREAM_FAILURE_MESSAGE = "I couldn't generate an answer right now. Please try again in a moment."
 
+# One short user-facing message per failure reason. Details go to the debug trace, not here.
+FAILURE_MESSAGES: Dict[FailureReason, str] = {
+    FailureReason.PROMPT_TOO_LONG: "Your message is too long. Please shorten it to {limit} words or fewer.",
+    FailureReason.ROUTER_DOWN: "The assistant is temporarily unavailable (no language model answered). Please try again in a minute.",
+    FailureReason.MODEL_RATE_LIMITED: "The language model is rate-limited right now. Please try again in a minute.",
+    FailureReason.TOOL_ERROR: "Something went wrong while answering. Please try again.",
+}
+
 
 def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
     """
@@ -63,7 +72,7 @@ def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
     tasks = orch_res.plan.tasks if (orch_res and getattr(orch_res, "plan", None)) else []
     task_types = [t.type for t in tasks]
 
-    # A planner clarification question is the one task text meant for the user.
+    # A router clarification question is the one task text meant for the user.
     for t in tasks:
         if t.type == PlanTaskType.DIRECT_CHAT and t.needs_clarification and t.clarification_question:
             return t.clarification_question
@@ -239,7 +248,7 @@ class ChatService:
     Coordinates:
       - Two-tier Long-Term Memory (Hot User Profile + Cold Archival Qdrant lookup)
       - Sliding context window with 8,000-token ceiling and executive summarization
-      - DAG query planning, multi-retrieval execution & context isolation
+      - Orchestrator: router, executors, replan loop
       - Prompt Sandboxing (<retrieved_context>) & Contradiction Detection
       - Typed SSE Event Streaming (step, token, citations, action_card, done)
       - Redis Stream Replay Buffer (chat_stream:{message_id}) with 10-minute TTL
@@ -278,6 +287,29 @@ class ChatService:
         stream_key = f"chat_stream:{assistant_msg_id}"
         request_token_version = user.token_version
         turn_t0 = time.perf_counter()
+        trace = TurnTrace()
+
+        async def _debug_frame() -> AsyncIterator[str]:
+            """The per-turn debug trace, only when DEBUG_TRACE is on."""
+            if not settings.DEBUG_TRACE:
+                return
+            payload = trace.to_payload()
+            eid_ = await redis_manager.append_stream_event(stream_key, "turn_debug", json.dumps(payload, default=str))
+            yield format_sse_frame("turn_debug", payload, event_id=eid_)
+
+        if append_user_message and not last_event_id and len(user_message.split()) > settings.MAX_PROMPT_WORDS:
+            words = len(user_message.split())
+            trace.warn("ingress", f"Message has {words} words (limit {settings.MAX_PROMPT_WORDS})",
+                       reason=FailureReason.PROMPT_TOO_LONG)
+            yield format_sse_frame("error", {
+                "code": FailureReason.PROMPT_TOO_LONG.value,
+                "retryable": False,
+                "error": FAILURE_MESSAGES[FailureReason.PROMPT_TOO_LONG].format(limit=settings.MAX_PROMPT_WORDS),
+                "message": FAILURE_MESSAGES[FailureReason.PROMPT_TOO_LONG].format(limit=settings.MAX_PROMPT_WORDS),
+            })
+            if settings.DEBUG_TRACE:
+                yield format_sse_frame("turn_debug", trace.to_payload())
+            return
 
         # 1. Handle Reconnection Replay if client provided last_event_id
         # F9 Fix: Use the client-supplied message_id as the stream key on reconnect.
@@ -552,6 +584,32 @@ class ChatService:
             )
             yield format_sse_frame("done", done_payload, event_id=eid)
 
+        async def _direct_reply(text: str, route: str) -> AsyncIterator[str]:
+            eid_ = await redis_manager.append_stream_event(stream_key, "token", json.dumps({"delta": text}))
+            yield format_sse_frame("token", {"delta": text}, event_id=eid_)
+            latency = round((time.perf_counter() - turn_t0) * 1000.0, 2)
+            saved = await memory_service.append_message(
+                session=session,
+                conversation_id=conversation.id,
+                sender="assistant",
+                content=text,
+                message_id=assistant_msg_id,
+                parent_message_id=parent_message_id,
+                variant_index=variant_index,
+                is_complete=True,
+                latency_ms=latency,
+                route=route,
+            )
+            payload = {
+                "message_id": str(saved.id),
+                "conversation_id": str(conversation.id),
+                "is_near_ceiling": is_near_ceiling,
+                "model": selected_model or settings.GROQ_DEFAULT_MODEL,
+                "latency_ms": latency,
+            }
+            eid_ = await redis_manager.append_stream_event(stream_key, "done", json.dumps(payload))
+            yield format_sse_frame("done", payload, event_id=eid_)
+
         effective_query = user_message
 
         # Emit Initial Step: Context Normalization & Query Planning
@@ -573,7 +631,7 @@ class ChatService:
         user_profile_context = memory_service.build_user_context_block(user)
 
         # Tier 2 (Cold Archival): Zero-LLM-cost hybrid retrieval (Redis prefs + fast-exit + local Qdrant + PG fallback).
-        # The planner does not read these memories (only synthesis does), so the lookup runs alongside
+        # The router does not read these memories (only synthesis does), so the lookup runs alongside
         # planning and execution. It gets its own DB session: an AsyncSession must not be shared
         # between concurrent tasks.
         async def _retrieve_archival_memories() -> Tuple[List[str], float]:
@@ -594,7 +652,7 @@ class ChatService:
         memory_task = asyncio.create_task(_retrieve_archival_memories())
         input_latency_ms = round((time.perf_counter() - turn_t0) * 1000.0, 2)
 
-        # 7. Execute Bounded Iterative Plan-Execute-Reflect DAG Orchestration
+        # 7. Orchestrator: router -> executors -> replan loop -> evidence
         try:
             step_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
@@ -602,15 +660,14 @@ class ChatService:
                 await step_queue.put(payload)
 
             orch_task = asyncio.create_task(
-                orchestrate_dag_execution(
+                orchestrate_turn(
                     client=client,
                     session=session,
                     user=user,
                     query=effective_query,
                     history=chat_history,
+                    trace=trace,
                     retrieval_top_k=5,
-                    input_latency_ms=input_latency_ms,
-                    memory_latency_ms=0.0,
                     on_step=_emit_runtime_step,
                 )
             )
@@ -637,20 +694,27 @@ class ChatService:
                 yield format_sse_frame("step", live_step, event_id=eid)
 
             orch_res = None if memory_only else await orch_task
-        except PlannerUnavailableError as e:
+        except RouterUnavailableError as e:
             memory_task.cancel()
-            logger.error("Planner unavailable: %s", e)
-            err_payload = {"error": "The assistant is temporarily unavailable. Please try again in a minute."}
+            logger.error("Router unavailable: %s", e)
+            reason = FailureReason.MODEL_RATE_LIMITED if "rate" in str(e).lower() else FailureReason.ROUTER_DOWN
+            err_payload = {"error": FAILURE_MESSAGES[reason], "code": reason.value}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)
+            async for frame in _debug_frame():
+                yield frame
             return
         except Exception as e:
             memory_task.cancel()
-            # Details stay in the server log; the user never sees raw exception text.
-            logger.error("DAG Orchestration failed: %s", e, exc_info=True)
-            err_payload = {"error": "Something went wrong while answering. Please try again."}
+            # Details stay in the server log (and the debug trace in development).
+            logger.error("Orchestration failed: %s", e, exc_info=True)
+            trace.error("orchestrator", "Orchestration crashed", reason=FailureReason.TOOL_ERROR,
+                        error=f"{type(e).__name__}: {e}")
+            err_payload = {"error": FAILURE_MESSAGES[FailureReason.TOOL_ERROR], "code": FailureReason.TOOL_ERROR.value}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)
+            async for frame in _debug_frame():
+                yield frame
             return
 
         memory_cmd_result = await _collect_memory_result()
@@ -665,14 +729,24 @@ class ChatService:
 
         if orch_res is None or (memory_cmd_result.handled and memory_cmd_result.is_pure_memory_command):
             memory_task.cancel()
+            trace.ok("memory", "Pure memory command: answered by the memory manager")
             async for frame in _memory_only_reply(memory_cmd_result):
+                yield frame
+            async for frame in _debug_frame():
+                yield frame
+            return
+
+        if orch_res.direct_reply and not (memory_cmd_result.handled and memory_cmd_result.factual_summary):
+            # Small talk: the router already wrote the reply. No synthesis call.
+            memory_task.cancel()
+            async for frame in _direct_reply(orch_res.direct_reply, orch_res.route):
+                yield frame
+            async for frame in _debug_frame():
                 yield frame
             return
 
         archival_memories, memory_latency_ms = await memory_task
-        memory_node = (orch_res.dag_trace or {}).get("node_details", {}).get("memory_context")
-        if isinstance(memory_node, dict):
-            memory_node["latency_ms"] = memory_latency_ms
+        trace.ok("memory", f"{len(archival_memories)} saved memory item(s) loaded", ms=memory_latency_ms)
 
         # Persist de-identified quality telemetry AND query audit trail entry for admin review.
         is_fallback_turn = UNIFORM_FALLBACK_STRING in (orch_res.final_response or "")
@@ -771,15 +845,6 @@ class ChatService:
         )
         yield format_sse_frame("citations", citations_payload, event_id=eid)
 
-        # Emit DAG Trace event for execution inspection
-        if orch_res.dag_trace:
-            eid = await redis_manager.append_stream_event(
-                stream_key,
-                "dag_trace",
-                json.dumps(orch_res.dag_trace, default=str),
-            )
-            yield format_sse_frame("dag_trace", orch_res.dag_trace, event_id=eid)
-
         # Emit Final Step: Grounded Streaming Synthesis
         synth_step_payload = {
             "step": total_steps,
@@ -822,8 +887,17 @@ class ChatService:
                 orch_res.final_response = "**Action Notice:** The ticketing workflow service is temporarily unavailable. Please retry your request in a few moments."
 
         # Check for Low Confidence or Missing Context Fallback
-        if (orch_res.confidence == ConfidenceLevel.LOW or not orch_res.final_response.strip()) and not orch_res.action_draft and not has_non_rag_task:
+        # A fresh document question with LOW evidence gets the fixed "not found" reply with no model
+        # call. An "explain in detail" follow-up never does: the earlier answer is in the history.
+        if (
+            (orch_res.confidence == ConfidenceLevel.LOW or not orch_res.final_response.strip())
+            and not orch_res.action_draft
+            and not has_non_rag_task
+            and not orch_res.elaborated
+        ):
             full_assistant_text = resolve_contextual_fallback(orch_res, user_message)
+            trace.warn("synthesis", "Skipped: no usable evidence, sent the fixed not-found reply",
+                       reason=FailureReason.NO_MATCH, confidence=orch_res.confidence.value)
             streamed_text = full_assistant_text
             generation_complete = True
             eid = await redis_manager.append_stream_event(
@@ -908,6 +982,8 @@ class ChatService:
 
             except Exception as stream_err:
                 logger.error("Streaming failed (%s); falling back to direct synthesis text", stream_err)
+                trace.error("synthesis", "Streaming failed", reason=FailureReason.STREAM_FAILED,
+                            error=f"{type(stream_err).__name__}: {stream_err}", streamed_chars=len(streamed_text))
                 if not streamed_text:
                     # Complete miss. Never show orch_res.final_response here: it is the raw evidence
                     # dump (chunks, citation maps, possibly injected text), not an answer.
@@ -937,28 +1013,8 @@ class ChatService:
                     )
                     yield format_sse_frame("interrupted", interrupted_payload, event_id=eid)
 
-        # 9. Update DAG trace synthesis node with actual measured streaming span and re-emit
+        # 9. Synthesis timing for the debug trace
         stream_synth_ms = round((time.perf_counter() - synth_t0) * 1000.0, 2)
-        if orch_res.dag_trace and "node_details" in orch_res.dag_trace:
-            synth_node = orch_res.dag_trace["node_details"].get("synthesis")
-            if isinstance(synth_node, dict):
-                join_ms = float(synth_node.get("latency_ms", 0.0))
-                synth_node["latency_ms"] = round(join_ms + stream_synth_ms, 2)
-                executed_ids = set(orch_res.dag_trace.get("executed_node_ids") or [])
-                orch_res.dag_trace["total_latency_ms"] = round(
-                    sum(
-                        float(info.get("latency_ms", 0.0))
-                        for nid, info in orch_res.dag_trace["node_details"].items()
-                        if nid in executed_ids
-                    ),
-                    2,
-                )
-                eid = await redis_manager.append_stream_event(
-                    stream_key,
-                    "dag_trace",
-                    json.dumps(orch_res.dag_trace, default=str),
-                )
-                yield format_sse_frame("dag_trace", orch_res.dag_trace, event_id=eid)
 
         # 10. Post-synthesis Citation Lexical & Factual Grounding Verification
         verification_summary = None
@@ -1009,7 +1065,20 @@ class ChatService:
             variant_index=variant_index,
             is_complete=generation_complete,
             latency_ms=turn_latency_ms,
+            route=orch_res.route or None,
+            evidence=orch_res.evidence_record or None,
         )
+        if generation_complete and full_assistant_text and not any(
+            e.stage == "synthesis" for e in trace.entries
+        ):
+            trace.ok("synthesis", "Answer streamed", ms=stream_synth_ms, chars=len(full_assistant_text),
+                     model=selected_model or settings.GROQ_DEFAULT_MODEL)
+        if verification_summary:
+            trace.ok("citations", "Citation check ran", **{
+                k: v for k, v in verification_summary.items() if isinstance(v, (int, float, str, bool))
+            })
+        async for frame in _debug_frame():
+            yield frame
 
         # 11. Emit 'done' only on complete generation; interrupted was already emitted above
         if generation_complete:
