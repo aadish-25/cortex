@@ -130,9 +130,9 @@ async def _route(message, decision):
 @pytest.mark.asyncio
 async def test_jira_spaces_kept_with_a_mention_and_moved_without():
     part = RouterPart(id=1, route=PlanTaskType.STRUCTURED_LOOKUP, query="list Jira spaces", tool_action=ToolAction.JIRA_LIST_PROJECTS)
-    kept = await _route("@jira which spaces do you have", RouterDecision(parts=[part], tools_mentioned=["jira"]))
+    kept = await _route("@jira which spaces do you have", RouterDecision(parts=[part]))
     assert kept.plan.tasks[0].tool_action == ToolAction.JIRA_LIST_PROJECTS
-    moved = await _route("which spaces do you have", RouterDecision(parts=[part], tools_mentioned=["jira"]))
+    moved = await _route("which spaces do you have", RouterDecision(parts=[part]))
     assert moved.plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
 
 

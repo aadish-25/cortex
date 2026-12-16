@@ -43,19 +43,27 @@ def test_named_in_message_needs_the_word_or_mention():
     assert named_in_message("I took a test-drive") == set()
 
 
-def test_router_and_message_must_agree():
-    assert mentioned_connectors("@drive find the SRS", ["drive"]) == {"drive"}
-    # The model listed it, but the message never says it (carried over from history).
-    assert mentioned_connectors("what is the answer engine", ["drive"]) == set()
-    # The message has the word, but the model did not mean the tool.
-    assert mentioned_connectors("I went for a drive", []) == set()
+def test_only_the_current_message_counts():
+    assert mentioned_connectors("@drive find the SRS") == {"drive"}
+    assert mentioned_connectors("which jira spaces do you have") == {"jira"}
+    assert mentioned_connectors("what is the answer engine") == set()
+
+
+@pytest.mark.asyncio
+async def test_router_is_told_which_connectors_the_message_names():
+    result, gen = await _route("which jira spaces u have", RouterDecision(parts=[
+        RouterPart(id=1, route=PlanTaskType.STRUCTURED_LOOKUP, query="list Jira spaces", tool_action=ToolAction.JIRA_LIST_PROJECTS)]))
+    assert "<named_connectors>jira</named_connectors>" in gen.await_args.kwargs["prompt"]
+    assert result.plan.tasks[0].tool_action == ToolAction.JIRA_LIST_PROJECTS
+    _, gen = await _route("what is the answer engine", RouterDecision(reply="hi"))
+    assert "<named_connectors>none</named_connectors>" in gen.await_args.kwargs["prompt"]
 
 
 # ---------- routing ----------
 
 @pytest.mark.asyncio
 async def test_connector_part_kept_when_message_names_it():
-    result, _ = await _route("@drive find the SRS", RouterDecision(parts=[_drive_part()], tools_mentioned=["drive"]))
+    result, _ = await _route("@drive find the SRS", RouterDecision(parts=[_drive_part()]))
     assert result.plan.tasks[0].type == PlanTaskType.DRIVE_SEARCH
     assert result.tools_mentioned == ["drive"]
     assert result.connector_downgrades == []
@@ -67,7 +75,7 @@ async def test_drive_from_an_earlier_turn_does_not_stick():
         ChatMessage(role=ChatRole.USER, content="@drive find the SRS"),
         ChatMessage(role=ChatRole.ASSISTANT, content="Found SRS.pdf", route="DRIVE_SEARCH"),
     ]
-    decision = RouterDecision(parts=[_drive_part()], tools_mentioned=["drive"])
+    decision = RouterDecision(parts=[_drive_part()])
     result, _ = await _route("what is the answer engine", decision, history=history)
     task = result.plan.tasks[0]
     assert task.type == PlanTaskType.INTERNAL_RAG
@@ -78,8 +86,7 @@ async def test_drive_from_an_earlier_turn_does_not_stick():
 
 @pytest.mark.asyncio
 async def test_unknown_mention_never_reaches_a_connector():
-    decision = RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GITHUB_SEARCH, query="hello")],
-                              tools_mentioned=["cat", "github"])
+    decision = RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GITHUB_SEARCH, query="hello")])
     result, _ = await _route("@cat hello", decision)
     assert result.plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
     assert result.tools_mentioned == []
@@ -163,7 +170,7 @@ async def test_file_links_alone_are_not_sufficient():
                     "opened_file": {"id": "f1", "name": "SRS.pdf", "content": "Answer engine ..."}}, []
         return {"status": "SUCCESS", "query": task.query, "files": [{"id": "f1", "name": "SRS.pdf", "webViewLink": "x"}]}, ["x"]
 
-    routed = RouteResult(plan=plan, tools_mentioned=["drive"])
+    routed = RouteResult(plan=plan)
     with patch.object(orch, "route_message", new=AsyncMock(return_value=routed)), \
          patch.object(orch, "run_part", new=fake_run), \
          patch.object(orch, "replan", new=AsyncMock(return_value=([], "enough"))):

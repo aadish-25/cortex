@@ -5,7 +5,7 @@ means adding one module and one line below.
 """
 import re
 from types import ModuleType
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from backend.models.chat import PlanTask, PlanTaskType
 from backend.services.executors import action, admin, chat, drive, github, rag, sql, web
@@ -44,14 +44,10 @@ def named_in_message(message: str) -> Set[str]:
     }
 
 
-def mentioned_connectors(message: str, model_listed: Iterable[str]) -> Set[str]:
-    """Connectors the turn may use: the ones the router listed that the message really names.
-
-    Both must agree. The router alone could carry a connector over from an earlier turn; the words
-    alone would count "test drive" as Drive. Only the current message counts, never history.
-    """
-    listed = {str(n).strip().lstrip("@").lower() for n in (model_listed or [])}
-    return listed & named_in_message(message)
+def mentioned_connectors(message: str) -> Set[str]:
+    """Connectors the turn may use: the ones the current message names (word or @mention).
+    Only the current message counts, never the history."""
+    return named_in_message(message)
 
 
 def available_connectors(user: Any) -> List[Dict[str, Any]]:

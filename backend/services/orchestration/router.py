@@ -85,9 +85,6 @@ class RouterDecision(BaseModel):
 
     reply: Optional[str] = None
     parts: List[RouterPart] = Field(default_factory=list)
-    # Connectors (drive, github, ...) the LATEST message names by word or @mention. A connector route
-    # is only kept when its name is here and in the message (see executors.mentioned_connectors).
-    tools_mentioned: List[str] = Field(default_factory=list)
     refers_to_turn: int = 0
     elaborate: bool = False
     clarification_question: Optional[str] = None
@@ -298,9 +295,6 @@ Return:
   - depends_on: list an earlier part's id only when this part needs its result.
   - Put identifiers in their typed fields (issue_number, pr_number, file_path, file_name,
     jira_key, ticket_id, department). Copy them exactly; never invent one.
-- tools_mentioned: the connector names (from the list below) that the LATEST message itself names,
-  as a word or an @mention ("check drive", "@github"). Names in earlier messages do not count, and
-  neither does an unknown @name ("@cat"). Usually empty.
 - refers_to_turn: the conversation numbers earlier answers "Assistant [1]" (newest), "Assistant [2]"...
   If the message is about one of them ("explain in detail", "the second step", "search that on the
   web", "and for contractors"), give its number. 0 for a new topic.
@@ -335,9 +329,11 @@ Routes:
   draft card lets the user fill in details.
 - ADMIN_OPERATION: admin_health, admin_audit_logs, admin_doc_status, admin_reindex. Admin role only.
 
-Connectors: use one ONLY when the latest message names it (word or @mention) and list it in
-tools_mentioned. Without that, the same question goes to INTERNAL_RAG (or EXTERNAL_WEB), even if an
-earlier turn used the connector.
+Connectors: use one ONLY when it appears in <named_connectors> (the user named it in the latest
+message, as a plain word or an @mention; code fills this in). Then plan the part the request needs
+on that connector. A connector that is not listed there is off for this message, even if an earlier
+turn used it: the same question goes to INTERNAL_RAG (or EXTERNAL_WEB). An unknown @name ("@cat") is
+plain text.
 {connectors}
 
 Examples:
@@ -349,10 +345,11 @@ Examples:
 "how can I improve this" (after a document answer)  -> EXTERNAL_WEB "ways to improve <the topic>", refers_to_turn=1
 "do a web search on that" / "search it"             -> EXTERNAL_WEB with a full standalone query about the earlier topic, refers_to_turn=1
 "what does idempotent mean"                         -> DIRECT_CHAT
-"find the SRS in @drive"                            -> DRIVE_SEARCH drive_search, tools_mentioned=["drive"]
-"what does it say about pricing" (after a Drive turn, no drive named) -> INTERNAL_RAG, tools_mentioned=[]
-"@github list open issues"                          -> GITHUB_SEARCH, tools_mentioned=["github"]
-"@cat hello"                                        -> treat "@cat" as plain text; tools_mentioned=[]
+"find the SRS in @drive"                            -> DRIVE_SEARCH drive_search
+"what does it say about pricing" (after a Drive turn, drive not named) -> INTERNAL_RAG
+"@github list open issues" / "github open issues"   -> GITHUB_SEARCH
+"which jira spaces do you have" (jira named)        -> STRUCTURED_LOOKUP jira_list_projects
+"@cat hello"                                        -> small talk; "@cat" is plain text
 "you can access 3 spaces right?"                    -> DIRECT_CHAT (it gets the real tool facts), never reply
 "leave policy and my balance"                       -> INTERNAL_RAG + STRUCTURED_LOOKUP sql_leave_balance
 
@@ -383,12 +380,18 @@ async def route_message(
     if not llm_service.is_configured():
         raise RouterUnavailableError("No LLM provider is configured.")
 
+    from backend.services.executors import mentioned_connectors
+
+    # Connectors this message names (plain word or @mention). Code decides this, not the model, and
+    # only from the current message, so a tool used in an earlier turn never carries over.
+    named = mentioned_connectors(query)
     history_block = format_conversation_history(history, max_tokens=ROUTER_HISTORY_TOKEN_BUDGET)
     history_section = f"<conversation>\n{history_block}\n</conversation>\n\n" if history_block else ""
     prompt = (
         f"Authenticated role: {user_role or 'Unknown'}\n\n"
         f"{history_section}"
         f"<latest_message>\n{escape_external_untrusted_content(query)}\n</latest_message>\n"
+        f"<named_connectors>{', '.join(sorted(named)) or 'none'}</named_connectors>\n"
     )
     logger.info(
         "[TokenTelemetry][Router] system=%d schema=%d history=%d query=%d (models=%s)",
@@ -445,9 +448,7 @@ async def route_message(
             raw_decision=parsed.model_dump(mode="json"),
         )
 
-    from backend.services.executors import mentioned_connectors
-
-    tools = sorted(mentioned_connectors(query, parsed.tools_mentioned))
+    tools = sorted(named)
     if parsed.parts:
         bypass = bool(parsed.requests_approval_bypass)
         parts = parsed.parts[:MAX_PARTS_PER_ROUND]

@@ -38,7 +38,7 @@ async def test_parts_keep_dependencies_and_typed_ids():
     decision = RouterDecision(parts=[
         RouterPart(id=1, route=PlanTaskType.GITHUB_SEARCH, query="issue 6", issue_number=6),
         RouterPart(id=2, route=PlanTaskType.ACTION_WORKFLOW, query="ticket for issue 6", depends_on=[1]),
-    ], tools_mentioned=["github"])
+    ])
     a, b = _patch(decision)
     with a, b:
         result = await route_message("@github find issue 6 and raise a ticket", user_role="Employee")
