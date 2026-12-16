@@ -10,7 +10,6 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend.core.config import settings
-from backend.services.integrations.github_service import GitHubService
 from backend.services.integrations.google_drive_service import GoogleDriveService
 from backend.core.rate_limiter import rate_limiter
 
@@ -20,35 +19,19 @@ async def main():
     print(" CORTEX PHASE 6: INTEGRATION CONNECTIVITY PING")
     print("=" * 60)
 
-    # 1. GitHub Connectivity Ping
-    print("\n[1/3] Testing GitHub MCP Client...")
-    github = GitHubService()
-    if not github.is_configured:
+    # 1. GitHub MCP Connectivity Ping (read-only server, allowlisted tools only)
+    print("\n[1/3] Testing GitHub MCP server...")
+    if not settings.GITHUB_API_TOKEN.strip():
         print("  ❌ GitHub API Token is NOT configured in .env!")
     else:
-        print(f"  ✓ Token present (repo: {github.default_repo})")
-        # Test code search
-        search_res = await github.search_code("token_version")
-        status = search_res.get("status")
-        total = search_res.get("total_count", 0)
-        items = search_res.get("items", [])
-        print(f"  ✓ GitHub Code Search: status={status}, total_matches={total}")
-        for it in items[:3]:
-            print(f"    - {it.get('name')} ({it.get('path')})")
-
-        # Test issues list
-        issues_res = await github.list_issues()
-        i_items = issues_res.get("issues", [])
-        print(f"  ✓ GitHub Issues: status={issues_res.get('status')}, count={len(i_items)}")
-        for i in i_items[:3]:
-            print(f"    - #{i.get('number')}: {i.get('title')}")
-
-        # Test PR list
-        prs_res = await github.list_pull_requests()
-        pr_items = prs_res.get("pull_requests", [])
-        print(f"  ✓ GitHub Pull Requests: status={prs_res.get('status')}, open_prs={len(pr_items)}")
-        for pr in pr_items[:2]:
-            print(f"    - #{pr.get('number')}: {pr.get('title')}")
+        from backend.services.executors.github import _server_config
+        from backend.services.integrations.mcp_client import McpToolError, open_mcp
+        try:
+            async with open_mcp(_server_config()) as conn:
+                tools = await conn.list_tools()
+                print(f"  ✓ Connected; {len(tools)} allowlisted tool(s): {', '.join(t.name for t in tools)}")
+        except McpToolError as exc:
+            print(f"  ❌ {exc}")
 
     # 2. Redis Rate Limiter Connectivity Ping
     print("\n[2/3] Testing Redis Token Bucket Rate Limiter...")
