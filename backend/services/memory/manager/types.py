@@ -4,6 +4,9 @@ from typing import Any, Dict, List, Optional
 from backend.models.memory import UserMemory
 
 EXACT_DUPLICATE_THRESHOLD = 0.88
+# Untuned: 0.52 has not been measured against any labelled set. Leave it as is until a retrieval
+# eval (relevant vs. unrelated memories per query) picks a value; it is the only threshold used for
+# reading memories, so changing it by feel shifts every turn's context.
 MEMORY_RETRIEVAL_THRESHOLD = 0.52
 
 

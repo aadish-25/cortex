@@ -521,6 +521,14 @@ async def test_zero_llm_retrieval_without_first_person_pronouns_and_missing_memo
         assert any("concise" in m for m in retrieved)
         llm_spy.assert_not_called()
 
+        # The preference comes from the always-loaded list only, never a second time from the search.
+        assert sum("concise" in m for m in retrieved) == 1
+        pref_hits = await manager.store.semantic_search(
+            session, mem_qdrant, user_rich.id, "concise bullet-point answers", threshold=0.2,
+            exclude_categories=["preference"],
+        )
+        assert all(m.category != "preference" for m, _ in pref_hits)
+
         # Scenario 21: Unrelated factual question triggers 0 LLM calls and does not inject unrelated project memory
         with patch("backend.services.memory.memory_manager.llm_service.generate_structured", llm_spy):
             factual = await manager.retrieve_relevant_memories(

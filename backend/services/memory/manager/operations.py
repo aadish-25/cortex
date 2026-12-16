@@ -1,7 +1,7 @@
 """Applies one planned memory operation for its owner. The model plans; this code checks and writes."""
 
 import logging
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 import uuid
 
 from qdrant_client import QdrantClient
@@ -22,9 +22,17 @@ from backend.services.memory.store.repository import MemoryStore
 logger = logging.getLogger(__name__)
 
 
-# Minimum similarity for a delete that names no memory id. Kept far above the retrieval threshold
-# so "forget X" never removes a loosely related memory.
-LOOSE_DELETE_THRESHOLD = 0.75
+# How many candidate memories a "which one?" delete question lists at most.
+DELETE_CANDIDATE_LIMIT = 5
+
+
+def _delete_candidates_question(candidates: List[UserMemory]) -> str:
+    bullets = "\n".join(f"- **[{m.category}]** {m.content}" for m in candidates)
+    return (
+        "Which of these memories should I delete?\n"
+        f"{bullets}\n"
+        "Tell me which ones to remove, or say \"none\" to keep them all."
+    )
 
 
 async def execute_operation(
@@ -184,16 +192,22 @@ async def execute_operation(
             if valid_uuids:
                 deleted_rows = await store.bulk_delete_memories(session=session, client=client, user_id=user.id, memory_ids=valid_uuids)
             elif op.search_query:
-                # A loose delete removes at most the single closest memory, and only a close match.
+                # A delete that names no memory id never guesses: similarity alone cannot tell which
+                # memory the user meant. List the closest candidates and ask; the user's answer comes
+                # back next turn, when the planner can name the exact ids.
                 hits = await store.semantic_search(
                     session=session,
                     client=client,
                     user_id=user.id,
                     query=op.search_query,
-                    limit=1,
-                    threshold=LOOSE_DELETE_THRESHOLD,
+                    limit=DELETE_CANDIDATE_LIMIT,
+                    threshold=MEMORY_RETRIEVAL_THRESHOLD,
                 )
-                deleted_rows = await store.bulk_delete_memories(session=session, client=client, user_id=user.id, memory_ids=[m.id for m, _ in hits])
+                candidates = [m for m, _ in hits]
+                if candidates:
+                    result.actions_performed[-1] = "CLARIFY"
+                    result.clarification_question = _delete_candidates_question(candidates)
+                deleted_rows = []
             elif op.category:
                 # Never wipe a whole category from a guess: ask which memories to remove.
                 result.actions_performed[-1] = "CLARIFY"
