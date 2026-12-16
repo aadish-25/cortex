@@ -519,6 +519,9 @@ export function AdminUsers() {
                       <option value="HR">HR</option>
                       <option value="Finance">Finance</option>
                       <option value="Enterprise">Enterprise</option>
+                      <option value="IT">IT</option>
+                      <option value="Legal">Legal</option>
+                      <option value="Security">Security</option>
                     </select>
                   </label>
                   <label>
