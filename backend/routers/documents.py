@@ -2,7 +2,8 @@ import logging
 import asyncio
 from typing import List, Optional
 import uuid
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func
@@ -21,6 +22,7 @@ from backend.services.ingestion.document_service import (
     finalize_document_activation,
     has_stored_source_file,
     persist_document_file,
+    read_stored_source_file,
     record_document_processing_log,
     get_document_by_id,
     list_documents_for_user_page,
@@ -261,6 +263,44 @@ async def list_document_versions(
         })
         for v in versions
     ]
+
+_SOURCE_MEDIA_TYPES = {
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
+@router.get("/{doc_id}/file")
+async def get_document_version_file(
+    doc_id: uuid.UUID,
+    current_user: User = Depends(require_document_manager),
+    session: AsyncSession = Depends(get_db),
+):
+    """Returns the stored source file of exactly this document version (not the family's latest)."""
+    doc = await get_document_by_id(session=session, doc_id=doc_id, user=current_user)
+    if current_user.role == Role.MANAGER and doc.department != current_user.department:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Managers can only open documents belonging to their own department")
+    if not has_stored_source_file(doc.storage_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The source file for this version is no longer stored")
+    try:
+        content = await asyncio.to_thread(read_stored_source_file, doc.storage_path)  # type: ignore[arg-type]
+    except Exception:
+        logging.getLogger(__name__).exception("Could not read stored source for %s", doc.id)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not read the stored source file for this version")
+    stem, dot, ext = doc.filename.rpartition(".")
+    extension = f".{ext.lower()}" if dot else ""
+    download_name = f"{stem or doc.filename}_v{doc.version}{extension}"
+    return Response(
+        content=content,
+        media_type=_SOURCE_MEDIA_TYPES.get(extension, "application/octet-stream"),
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(download_name)}",
+            "Cache-Control": "no-store",
+        },
+    )
+
 
 @router.get("/{doc_id}", response_model=DocumentRead)
 async def get_document(

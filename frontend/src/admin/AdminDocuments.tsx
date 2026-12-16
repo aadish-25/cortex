@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { FileText, History, Plus, RefreshCw, RotateCcw, ScrollText, Search, Trash2, UploadCloud, X } from 'lucide-react'
-import { api, ApiError } from '../api/client'
+import { ExternalLink, FileText, History, Plus, RefreshCw, RotateCcw, ScrollText, Search, Trash2, UploadCloud, X } from 'lucide-react'
+import { api, ApiError, apiUrl } from '../api/client'
 import type { DocumentRecord, Page } from '../api/types'
 import { Modal } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
@@ -258,7 +258,27 @@ export function AdminDocuments() {
     }
   }
 
+  async function openVersionFile(ver: DocumentRecord) {
+    // Open the tab synchronously so the browser does not block it as a popup, then load this exact version's file into it.
+    const tab = window.open('', '_blank')
+    try {
+      const response = await fetch(apiUrl(`/api/v1/documents/${ver.id}/file`), { credentials: 'include', cache: 'no-store' })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null)
+        throw new Error(payload?.detail ? String(payload.detail) : `Could not open v${ver.version} (${response.status})`)
+      }
+      const blobUrl = URL.createObjectURL(await response.blob())
+      if (tab) tab.location.href = blobUrl
+      else window.open(blobUrl, '_blank')
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
+    } catch (err) {
+      tab?.close()
+      showToast(err instanceof Error ? err.message : `Could not open v${ver.version}.`, true)
+    }
+  }
+
   async function openVersions(doc: DocumentRecord) {
+    setVersionsList([])
     setVersionsTarget(doc)
     setVersionsLoading(true)
     try {
@@ -706,9 +726,16 @@ export function AdminDocuments() {
                   </thead>
                   <tbody>
                     {versionsList.map((ver) => (
-                      <tr key={ver.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                      <tr
+                        key={ver.id}
+                        style={{
+                          borderBottom: '1px solid var(--border)',
+                          background: ver.id === versionsTarget.id ? 'var(--primary-soft)' : undefined,
+                        }}
+                      >
                         <td style={{ padding: '10px 12px', fontWeight: 600 }}>
                           v{ver.version} {ver.is_latest && <span style={{ fontSize: 10, background: 'rgba(16, 185, 129, 0.1)', color: '#10b981', padding: '2px 6px', borderRadius: 4, marginLeft: 6 }}>LATEST</span>}
+                          {ver.id === versionsTarget.id && !ver.is_latest && <span style={{ fontSize: 10, background: 'var(--surface-soft)', color: 'var(--primary)', padding: '2px 6px', borderRadius: 4, marginLeft: 6 }}>SELECTED</span>}
                         </td>
                         <td style={{ padding: '10px 12px' }}>{ver.clearance_level}</td>
                         <td style={{ padding: '10px 12px' }}>
@@ -717,7 +744,17 @@ export function AdminDocuments() {
                           </span>
                         </td>
                         <td style={{ padding: '10px 12px' }}>{new Date(ver.uploaded_at).toLocaleString()}</td>
-                        <td style={{ padding: '10px 12px', textAlign: 'right' }}>
+                        <td style={{ padding: '10px 12px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button
+                            className="secondary-button compact-button"
+                            style={{ fontSize: 11, padding: '3px 8px', marginRight: ver.is_latest ? 0 : 6, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                            disabled={!ver.has_source_file}
+                            title={ver.has_source_file ? `Open the v${ver.version} file` : 'Source file for this version is not stored'}
+                            onClick={() => void openVersionFile(ver)}
+                          >
+                            <ExternalLink size={11} />
+                            Open v{ver.version}
+                          </button>
                           {!ver.is_latest && (
                             <button
                               className="secondary-button compact-button"
