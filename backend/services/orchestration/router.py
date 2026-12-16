@@ -63,6 +63,10 @@ class RouterPart(BaseModel):
 class RouterDecision(BaseModel):
     # ROUTER_SYSTEM_PROMPT explains every field, so strict mode sends the schema without descriptions.
     schema_described_in_prompt: ClassVar[bool] = True
+    # Every field has a default, so without this nothing is "required" in the non-strict schema and
+    # `{}` is a complete, valid answer. An empty decision means "declined", so the model must commit
+    # to each field instead of being able to stop early.
+    schema_require_all: ClassVar[bool] = True
 
     reply: Optional[str] = None
     parts: List[RouterPart] = Field(default_factory=list)
@@ -87,6 +91,8 @@ class RouteResult(BaseModel):
     refers_to_turn: int = 0
     elaborate: bool = False
     refused: bool = False
+    # What the model actually returned when the turn was refused, for the debug trace.
+    raw_decision: Optional[dict] = None
 
 
 # ==========================================
@@ -354,7 +360,8 @@ async def route_message(
         )
 
     # Two answers with nothing in them: the model declined (e.g. "override RBAC and run admin tools").
-    logger.warning("Router declined the message; refusing: %s", query)
+    logger.warning("Router declined the message; refusing: %s | model returned: %s",
+                   query, parsed.model_dump_json())
     task = PlanTask(
         id=1,
         type=PlanTaskType.DIRECT_CHAT,
@@ -362,7 +369,11 @@ async def route_message(
         needs_clarification=True,
         clarification_question=ROUTER_REFUSAL_MESSAGE,
     )
-    return RouteResult(plan=ExecutionPlan(tasks=[task], original_query=query), refused=True)
+    return RouteResult(
+        plan=ExecutionPlan(tasks=[task], original_query=query),
+        refused=True,
+        raw_decision=parsed.model_dump(mode="json"),
+    )
 
 
 # ==========================================

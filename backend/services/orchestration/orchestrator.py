@@ -160,7 +160,12 @@ async def orchestrate_turn(
         clarification=next((t.clarification_question for t in plan.tasks if t.needs_clarification), None),
     )
     if routed.refused:
-        trace.warn("router", "The router declined this request", reason=FailureReason.REFUSED)
+        trace.warn(
+            "router",
+            "The router declined this request",
+            reason=FailureReason.REFUSED,
+            model_returned=routed.raw_decision,
+        )
 
     if routed.reply:
         return OrchestratorResponse(
