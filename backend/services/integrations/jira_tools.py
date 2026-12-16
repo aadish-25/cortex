@@ -107,7 +107,8 @@ def _require_configured() -> None:
         raise JiraToolError("NOT_CONFIGURED")
 
 
-def _require_read(user: Any, project_key: str) -> None:
+async def _require_read(user: Any, project_key: str) -> None:
+    await jira_service.user_space(user)
     if not jira_service.can_read_project(user, project_key):
         raise JiraToolError("FORBIDDEN", f"You do not have permission to use Jira space {project_key}.")
 
@@ -122,10 +123,11 @@ async def _call(method: str, path: str, **kw: Any) -> Any:
         raise JiraToolError("UNREACHABLE") from exc
 
 
-def _readable_projects(user: Any) -> Optional[List[str]]:
+async def _readable_projects(user: Any) -> Optional[List[str]]:
     """None = no restriction (admin); otherwise the spaces this user may read."""
     if getattr(user, "role", None) == Role.ADMIN:
         return None
+    await jira_service.user_space(user)
     return sorted({k for k in jira_service.project_map.values() if jira_service.can_read_project(user, k)})
 
 
@@ -171,7 +173,7 @@ async def list_projects(args: NoArgs, user: Any) -> Dict[str, Any]:
 
 async def search_issues(args: SearchIssuesArgs, user: Any) -> Dict[str, Any]:
     _require_configured()
-    jql = build_jql(args, _readable_projects(user))
+    jql = build_jql(args, await _readable_projects(user))
     want = max(1, min(int(args.max_results or 20), MAX_SEARCH_RESULTS))
     issues: List[Dict[str, Any]] = []
     token: Optional[str] = None
@@ -203,7 +205,7 @@ async def get_issue(args: IssueKeyArgs, user: Any) -> Dict[str, Any]:
 async def add_comment(args: AddCommentArgs, user: Any) -> Dict[str, Any]:
     _require_configured()
     key = _clean_key(args.issue_key)
-    _require_read(user, key.split("-", 1)[0])
+    await _require_read(user, key.split("-", 1)[0])
     if not (args.body or "").strip():
         raise JiraToolError("BAD_REQUEST", "The comment is empty.")
     res = await _call("POST", f"/rest/api/3/issue/{key}/comment", json_data={"body": _adf(args.body)})
@@ -213,7 +215,7 @@ async def add_comment(args: AddCommentArgs, user: Any) -> Dict[str, Any]:
 async def transition_issue(args: TransitionIssueArgs, user: Any) -> Dict[str, Any]:
     _require_configured()
     key = _clean_key(args.issue_key)
-    _require_read(user, key.split("-", 1)[0])
+    await _require_read(user, key.split("-", 1)[0])
     available = (await _call("GET", f"/rest/api/3/issue/{key}/transitions")).get("transitions") or []
     target = (args.to_status or "").strip().lower()
     match = next((t for t in available if (t.get("name") or "").lower() == target

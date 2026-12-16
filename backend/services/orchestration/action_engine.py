@@ -62,17 +62,26 @@ class DraftAccessDeniedError(ActionError):
 
 
 
-def _space_for(department: str) -> tuple[str, Optional[str]]:
-    """(Jira space, note). A department with no mapped space goes to the default space, and the
-    note says so, so the user sees it on the card instead of finding the ticket somewhere else."""
-    mapped = jira_service.project_for_department(department)
-    if mapped:
-        return mapped, None
+async def _space_for(department: str) -> tuple[str, Optional[str], list]:
+    """(Jira space, note, choices), worked out from the spaces Jira reports.
+
+    When no space clearly is the department's, the space is left empty and `choices` lists Jira's
+    real spaces, so the user picks one on the card instead of the ticket quietly landing in the
+    default space. Only when Jira can't be asked does it fall back to the default space (and say so).
+    """
+    key, choices = await jira_service.space_for_department(department)
+    if key:
+        return key, None, []
+    if choices:
+        return "", (
+            f"Cortex couldn't tell which Jira space is for the '{department}' department. "
+            "Pick the space on the card before you confirm."
+        ), choices
     default = jira_service.default_project_key
     return default, (
-        f"No Jira space is mapped to the '{department}' department, so this draft is in the default "
+        f"No Jira space is known for the '{department}' department, so this draft is in the default "
         f"space {default}. Change the department on the card if it belongs elsewhere."
-    )
+    ), []
 
 class ActionEngine:
     """
@@ -120,6 +129,7 @@ class ActionEngine:
             jira_key=payload.jira_key,
             jira_url=payload.jira_url,
             routing_note=payload.routing_note,
+            space_choices=payload.space_choices,
         )
 
     async def create_draft(
@@ -151,7 +161,7 @@ class ActionEngine:
             )
 
         target_dept = request.department or guard_result.department or user.department or "Engineering"
-        target_project, routing_note = _space_for(target_dept)
+        target_project, routing_note, space_choices = await _space_for(target_dept)
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES)
@@ -174,6 +184,7 @@ class ActionEngine:
             status=ActionDraftStatus.PENDING,
             feasibility_reason=guard_result.refusal_reason,
             routing_note=routing_note,
+            space_choices=space_choices,
         )
 
         draft = ActionDraft(
@@ -233,6 +244,7 @@ class ActionEngine:
             raise ActionError(f"'{tool_name}' is not a write tool that can be drafted.")
         tool.args(**args)  # validate now, not at confirm time
         project_key = str(args.get("issue_key") or "").split("-", 1)[0].upper()
+        await jira_service.user_space(user)
         if not jira_service.can_read_project(user, project_key):
             raise DraftAccessDeniedError(f"You do not have permission to use Jira space {project_key}.")
         department = next((d.title() for d, k in jira_service.project_map.items() if k == project_key), project_key)
@@ -331,6 +343,7 @@ class ActionEngine:
         priority: Optional[TicketPriority] = None,
         department: Optional[str] = None,
         domain_fields: Optional[Dict[str, Any]] = None,
+        project_key: Optional[str] = None,
     ) -> ActionDraftResponse:
         """Updates fields of a pending ActionDraft before user commits it."""
         stmt = sa_select(ActionDraft).where(ActionDraft.id == draft_id).with_for_update()
@@ -364,7 +377,14 @@ class ActionEngine:
             payload.department = department.strip()
             if draft.action_type == "RAISE_TICKET":
                 # The space follows the department; before, the draft kept its old space.
-                payload.project_key, payload.routing_note = _space_for(payload.department)
+                payload.project_key, payload.routing_note, payload.space_choices = await _space_for(payload.department)
+        if project_key is not None and project_key.strip() and draft.action_type == "RAISE_TICKET":
+            # The user picked a space on the card: only one Jira actually has (or one already offered).
+            picked = project_key.strip().upper()
+            known = {c["key"] for c in payload.space_choices} or {p["key"] for p in await jira_service.live_projects()}
+            if known and picked not in known:
+                raise ActionError(f"Jira has no space {picked}.")
+            payload.project_key, payload.routing_note, payload.space_choices = picked, None, []
         if domain_fields is not None:
             payload.domain_fields.update(domain_fields)
 
@@ -412,6 +432,9 @@ class ActionEngine:
             if datetime.now(timezone.utc) > expires_at:
                 raise DraftExpiredError(f"Action draft {draft_id} has expired. Please ask again.")
             return None, await self._confirm_tool_draft(session, user, draft)
+
+        if not draft.is_committed and not payload_check.project_key:
+            raise ActionError("Pick the Jira space for this ticket on the card first.")
 
         # 1. Idempotency Check: if already committed, return the existing ticket
         if draft.is_committed:

@@ -37,6 +37,7 @@ class FieldInfo(BaseModel):
     required: bool
     kind: str
     help: str
+    advanced: bool = False
     # Non-secret fields only; a secret's value is never sent.
     value: Optional[Any] = None
     is_set: bool
@@ -100,7 +101,7 @@ def _info(c) -> ConnectorAdminInfo:
         env_val = _env_value(f.env)
         current = connector_store.value(c.name, f.key, env_val)
         fields.append(FieldInfo(
-            key=f.key, label=f.label, secret=f.secret, required=f.required, kind=f.kind, help=f.help,
+            key=f.key, label=f.label, secret=f.secret, required=f.required, kind=f.kind, help=f.help, advanced=f.advanced,
             value=None if f.secret else current,
             is_set=current not in (None, "", {}, []),
             source=connector_store.source(c.name, f.key, env_val),
@@ -112,7 +113,7 @@ def _info(c) -> ConnectorAdminInfo:
         configured = False
     test = connector_store.last_test.get(c.name)
     if connector_store.secrets_unreadable(c.name):
-        state, msg = "error", "Saved secrets cannot be decrypted with the current CONNECTOR_SECRETS_KEY."
+        state, msg = "error", "Saved tokens can no longer be read (the secrets key changed). Enter them again."
     elif not enabled:
         state, msg = "disabled", None
     elif not configured:

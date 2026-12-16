@@ -92,6 +92,7 @@ class ActionDraftUpdateRequest(BaseModel):
     priority: Optional[TicketPriority] = None
     department: Optional[str] = None
     domain_fields: Optional[dict] = None
+    project_key: Optional[str] = None
 
 
 @router.patch("/{draft_id}", response_model=ActionDraftResponse)
@@ -114,6 +115,7 @@ async def update_action_draft(
             priority=payload.priority,
             department=payload.department,
             domain_fields=payload.domain_fields,
+            project_key=payload.project_key,
         )
     except DraftNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

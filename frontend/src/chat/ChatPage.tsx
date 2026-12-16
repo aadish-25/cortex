@@ -490,6 +490,9 @@ function ActionDraftCard({ draft }: { draft: any }) {
   const [editDescription, setEditDescription] = useState(currentDraft.description || '')
   const [editPriority, setEditPriority] = useState(currentDraft.priority || 'MEDIUM')
   const [editNotes, setEditNotes] = useState(currentDraft.domain_fields?.notes || '')
+  // Set when Cortex couldn't tell the department's Jira space: the user picks one of Jira's real spaces.
+  const spaceChoices: Array<{ key: string; name: string }> = currentDraft.space_choices || []
+  const [editSpace, setEditSpace] = useState(currentDraft.project_key || '')
   const [submitting, setSubmitting] = useState(false)
   const [reviewError, setReviewError] = useState('')
 
@@ -498,6 +501,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
     setEditDescription(currentDraft.description || '')
     setEditPriority(currentDraft.priority || 'MEDIUM')
     setEditNotes(currentDraft.domain_fields?.notes || '')
+    setEditSpace(currentDraft.project_key || '')
     setReviewError('')
     setIsReviewOpen(true)
   }
@@ -517,7 +521,12 @@ function ActionDraftCard({ draft }: { draft: any }) {
     const nextDescription = editDescription.trim()
     const nextPriority = editPriority
     const nextNotes = editNotes.trim()
+    const nextSpace = editSpace.trim()
     if (!nextTitle || !nextDescription) return
+    if (spaceChoices.length > 0 && !nextSpace) {
+      setReviewError('Pick the Jira space for this ticket.')
+      return
+    }
 
     setIsReviewOpen(false)
     setStatus('SUBMITTING')
@@ -529,7 +538,8 @@ function ActionDraftCard({ draft }: { draft: any }) {
         nextTitle !== (currentDraft.title || '') ||
         nextDescription !== (currentDraft.description || '') ||
         nextPriority !== (currentDraft.priority || 'MEDIUM') ||
-        nextNotes !== (currentDraft.domain_fields?.notes || '')
+        nextNotes !== (currentDraft.domain_fields?.notes || '') ||
+        nextSpace !== (currentDraft.project_key || '')
       ) {
         const updated = await api<any>(`/api/v1/actions/${currentDraft.draft_id}`, {
           method: 'PATCH',
@@ -538,6 +548,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
             description: nextDescription,
             priority: nextPriority,
             domain_fields: nextNotes ? { notes: nextNotes } : {},
+            ...(nextSpace && nextSpace !== (currentDraft.project_key || '') ? { project_key: nextSpace } : {}),
           }),
         })
         setCurrentDraft((prev: any) => ({ ...prev, ...updated }))
@@ -586,7 +597,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
           </span>
           <div className="action-draft-meta-tags">
             <span className="workflow-tag">PROPOSED JIRA WORKFLOW</span>
-            <span className="project-key-tag">[{currentDraft.project_key || 'ENG'}]</span>
+            <span className="project-key-tag">[{currentDraft.project_key || 'space to pick'}]</span>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -696,11 +707,23 @@ function ActionDraftCard({ draft }: { draft: any }) {
         <Modal title="Review & Submit Jira Ticket" onClose={closeReviewModal} wide>
           <form className="stack-form" onSubmit={handleConfirmSubmit}>
             <div style={{ padding: '10px 14px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, fontSize: 11 }}>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TARGET KEY</small><strong>Jira-[{currentDraft.project_key || 'ENG'}]-PENDING</strong></div>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PROJECT SPACE</small><strong>[{currentDraft.project_key || 'ENG'}]</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TARGET KEY</small><strong>Jira-[{editSpace || '?'}]-PENDING</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PROJECT SPACE</small><strong>[{editSpace || '?'}]</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>DEPARTMENT</small><strong>{currentDraft.department || 'Engineering'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>REQUESTER</small><strong>{user?.name}</strong></div>
             </div>
+
+            {spaceChoices.length > 0 && (
+              <label style={{ marginTop: 10 }}>
+                Jira space *
+                <select value={editSpace} onChange={(e) => setEditSpace(e.target.value)} required>
+                  <option value="">Pick the space this ticket belongs in</option>
+                  {spaceChoices.map((space) => (
+                    <option key={space.key} value={space.key}>{space.name ? `${space.name} (${space.key})` : space.key}</option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <label style={{ marginTop: 10 }}>
               Summary / Title *

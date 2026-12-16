@@ -66,8 +66,8 @@ class Settings(BaseSettings):
     ]
     # Tool calls one connector part may make in its loop (the model picks each next call).
     CONNECTOR_MAX_TOOL_STEPS: int = 3
-    # Fernet key that encrypts connector tokens saved from the admin Connectors page (see
-    # backend/core/secret_box.py). Without it, connectors still read their settings from .env.
+    # Optional Fernet key for connector tokens saved from the Connectors page. Empty = Cortex makes
+    # and keeps its own key (see backend/core/secret_box.py).
     CONNECTOR_SECRETS_KEY: str = ""
     GOOGLE_DRIVE_API_KEY: str = ""
     GOOGLE_DRIVE_ROOT_FOLDER_ID: str = ""

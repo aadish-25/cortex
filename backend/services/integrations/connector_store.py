@@ -103,7 +103,7 @@ class ConnectorStore:
                 entry.secrets = secret_box.decrypt(row.secrets_encrypted)
             except secret_box.SecretKeyMissingError:
                 entry.secrets_unreadable = bool(row.secrets_encrypted)
-                logger.error("Saved secrets for connector '%s' cannot be decrypted (check CONNECTOR_SECRETS_KEY).", row.name)
+                logger.error("Saved secrets for connector '%s' cannot be decrypted (the secrets key changed).", row.name)
             saved[row.name] = entry
         self._saved = saved
         self._loaded_at = time.monotonic()

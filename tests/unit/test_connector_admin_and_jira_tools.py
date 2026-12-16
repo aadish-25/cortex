@@ -89,14 +89,13 @@ def test_unreadable_secrets_are_flagged_not_crashing():
 def test_services_read_saved_settings(store_rows):
     store_rows(
         _row("jira", {"base_url": "https://saved.atlassian.net/", "email": "bot@example.test",
-                      "project_map": {"finance": "FIN2"}, "default_project": "ops"}, {"api_token": FAKE_TOKEN}),
+                      "default_project": "ops"}, {"api_token": FAKE_TOKEN}),
         _row("github", {"repo": "acme/app"}, {"token": FAKE_TOKEN}),
     )
     from backend.services.executors.github import github_repo, github_token
 
     assert jira_service.base_url == "https://saved.atlassian.net"
     assert jira_service.is_configured
-    assert jira_service.project_for_department("Finance") == "FIN2"
     assert jira_service.default_project_key == "OPS"
     assert (github_repo(), github_token()) == ("acme/app", FAKE_TOKEN)
 
@@ -131,19 +130,45 @@ def test_admin_save_validation():
         ConnectorSaveRequest(settings={"api_token": "x"}),          # secret sent as a plain setting
         ConnectorSaveRequest(secrets={"email": "x"}),                # plain field sent as a secret
         ConnectorSaveRequest(settings={"nope": "x"}),                # unknown field
-        ConnectorSaveRequest(settings={"project_map": "not json"}),  # bad JSON
+        ConnectorSaveRequest(settings={"project_map": "{}"}),        # the old manual map is gone
         ConnectorSaveRequest(settings={"base_url": "ftp://x"}),      # not a URL
     ):
         with pytest.raises(HTTPException):
             _validate(jira, body)
-    ok = ConnectorSaveRequest(settings={"project_map": '{"finance": "FNA"}'})
-    _validate(jira, ok)
-    assert ok.settings["project_map"] == {"finance": "FNA"}
+    _validate(jira, ConnectorSaveRequest(settings={"base_url": "https://x.atlassian.net"}))
 
 
 def test_every_connector_has_a_descriptor():
     for c in executors.CONNECTORS.values():
         assert c.fields and c.test is not None and c.label
+
+
+def test_forms_ask_only_the_essentials():
+    """Anything Cortex can work out itself is not asked; optional extras sit under Advanced."""
+    shown = {name: [f.key for f in c.fields if not f.advanced] for name, c in executors.CONNECTORS.items()}
+    advanced = {name: [f.key for f in c.fields if f.advanced] for name, c in executors.CONNECTORS.items()}
+    assert shown == {"drive": ["api_key", "root_folder_id"], "github": ["token"], "jira": ["base_url", "email", "api_token"]}
+    assert advanced == {"drive": ["oauth_token"], "github": ["repo"], "jira": ["default_project"]}
+    assert not any(f.kind == "json" for c in executors.CONNECTORS.values() for f in c.fields)
+
+
+def test_secrets_key_is_made_once_without_setup(tmp_path, monkeypatch):
+    key_file = tmp_path / "secrets" / "connector.key"
+    monkeypatch.setenv("CONNECTOR_SECRETS_KEY_FILE", str(key_file))
+    monkeypatch.setattr(secret_box.settings, "CONNECTOR_SECRETS_KEY", "")
+    token = secret_box.encrypt({"api_token": FAKE_TOKEN})
+    first = key_file.read_text()
+    assert secret_box.is_available() and secret_box.decrypt(token) == {"api_token": FAKE_TOKEN}
+    assert key_file.read_text() == first  # reused, never remade
+    monkeypatch.setattr(secret_box.settings, "CONNECTOR_SECRETS_KEY", KEY)  # .env key wins when set
+    assert secret_box.decrypt(secret_box.encrypt({"a": "b"}), key=KEY) == {"a": "b"}
+
+
+def test_drive_folder_link_is_read_as_its_id(store_rows):
+    from backend.services.integrations.google_drive_service import google_drive_service
+
+    store_rows(_row("drive", {"root_folder_id": "https://drive.google.com/drive/folders/1AbC-d_9?usp=sharing"}))
+    assert google_drive_service.root_folder_id == "1AbC-d_9"
 
 
 # ---------- Jira tools ----------
@@ -278,3 +303,91 @@ async def test_confirm_runs_the_tool_with_the_edited_comment():
         resp = await action_engine._confirm_tool_draft(session, _user(), draft)
     assert run.await_args.args[0].body == "edited text"
     assert draft.is_committed and resp.jira_key == "FNA-3"
+
+
+# ---------- Jira space worked out from Jira's own spaces ----------
+
+SPACES = [{"key": "FIN", "name": "Money Matters", "description": "Budgets, audits, invoices"},
+          {"key": "PPL", "name": "People", "description": ""}]
+
+
+@pytest.fixture
+def fresh_learned():
+    saved = dict(jira_service._learned)
+    jira_service._learned.clear()
+    yield
+    jira_service._learned.clear()
+    jira_service._learned.update(saved)
+
+
+@pytest.mark.asyncio
+async def test_department_space_is_matched_from_jira_and_remembered(fresh_learned):
+    from backend.services.integrations.jira_service import _SpaceMatch
+
+    pick = AsyncMock(return_value=_SpaceMatch(project_key="fin"))
+    with patch.object(jira_service, "live_projects", new=AsyncMock(return_value=SPACES)), \
+         patch("backend.services.orchestration.llm_service.llm_service.is_configured", return_value=True), \
+         patch("backend.services.orchestration.llm_service.llm_service.generate_structured", new=pick):
+        assert (await jira_service.space_for_department("Finance"))[0] == "FIN"
+        assert (await jira_service.space_for_department("finance"))[0] == "FIN"   # remembered
+        assert (await jira_service.space_for_department("People"))[0] == "PPL"    # exact name, no LLM call
+    assert pick.await_count == 1
+    assert jira_service.can_read_project(_user(dept="Finance"), "FIN")
+
+
+@pytest.mark.asyncio
+async def test_unclear_department_offers_the_real_spaces(fresh_learned):
+    from backend.services.integrations.jira_service import _SpaceMatch
+
+    with patch.object(jira_service, "live_projects", new=AsyncMock(return_value=SPACES)), \
+         patch("backend.services.orchestration.llm_service.llm_service.is_configured", return_value=True), \
+         patch("backend.services.orchestration.llm_service.llm_service.generate_structured",
+               new=AsyncMock(return_value=_SpaceMatch(project_key="NOPE"))):
+        from backend.services.orchestration import action_engine as engine_mod
+        key, note, choices = await engine_mod._space_for("Enterprise")
+    assert key == "" and "Pick" in note
+    assert [c["key"] for c in choices] == ["FIN", "PPL"]
+
+
+@pytest.mark.asyncio
+async def test_ticket_with_no_space_cannot_be_confirmed_until_one_is_picked(fresh_learned):
+    import datetime as dt
+    import uuid
+    from backend.models.action_draft import ActionDraft, ActionDraftPayload
+    from backend.services.orchestration.action_engine import ActionError, action_engine
+
+    user = _user(Role.ADMIN)
+    user.id = uuid.uuid4()
+    payload = ActionDraftPayload(department="Enterprise", project_key="", title="t", description="d",
+                                 routing_note="pick", space_choices=[{"key": "FIN", "name": "Money"}])
+    draft = ActionDraft(user_id=user.id, payload=payload.model_dump_json(),
+                        expires_at=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10))
+    session = MagicMock()
+    session.commit, session.refresh = AsyncMock(), AsyncMock()
+    session.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=draft)))
+    with pytest.raises(ActionError):
+        await action_engine.confirm_draft(session, user, draft.id)
+    with pytest.raises(ActionError):
+        await action_engine.update_draft(session, user, draft.id, project_key="ENG")  # not one of Jira's spaces
+    resp = await action_engine.update_draft(session, user, draft.id, project_key="fin")
+    assert (resp.project_key, resp.routing_note, resp.space_choices) == ("FIN", None, [])
+
+
+# ---------- GitHub: token only, repositories found from it ----------
+
+@pytest.mark.asyncio
+async def test_github_repos_come_from_the_token_and_calls_stay_inside_them(store_rows, monkeypatch):
+    from backend.services.executors import github
+
+    store_rows(_row("github", {}, {"token": FAKE_TOKEN}))
+    github._detected.clear()
+    monkeypatch.setattr(github.settings, "GITHUB_DEFAULT_REPO", "")  # no repositories set anywhere
+    resp = MagicMock(status_code=200, json=MagicMock(return_value=[{"full_name": "acme/api"}, {"full_name": "acme/web"}]))
+    with patch.object(github, "_get", new=AsyncMock(return_value=resp)):
+        assert await github.resolve_repos() == ["acme/api", "acme/web"]
+    schema = {"properties": {"owner": {}, "repo": {}}}
+    assert github._force_repo({"owner": "acme", "repo": "web"}, schema) == {"owner": "acme", "repo": "web"}
+    assert github._force_repo({"owner": "evil", "repo": "x"}, schema) == {"owner": "acme", "repo": "api"}
+    q = github._force_repo({"query": "repo:evil/x login bug"}, {"properties": {"query": {}}})["query"]
+    assert q == "repo:acme/api repo:acme/web login bug"
+    github._detected.clear()

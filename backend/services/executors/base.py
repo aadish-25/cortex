@@ -50,9 +50,10 @@ class ConnectorField:
     label: str
     secret: bool = False        # encrypted at rest, write-only (never sent back to the browser)
     required: bool = False
-    kind: str = "text"          # text | url | json (json: a mapping such as department -> space)
+    kind: str = "text"          # text | url | json
     env: Optional[str] = None   # the .env setting used when nothing is saved
     help: str = ""
+    advanced: bool = False      # optional, shown folded under "Advanced"; Cortex works it out otherwise
 
 
 @dataclass(frozen=True)

@@ -80,13 +80,13 @@ CONNECTORS = (
         is_configured=lambda: _jira_service().is_configured,
         access=_jira_access,
         facts=lambda user: (
-            "Jira spaces Cortex files tickets into (from its department map; @jira can list them live):\n"
+            "Jira spaces Cortex knows of (departments matched so far; @jira can list them live):\n"
             + _space_facts([
                 {**sp, "can_read": _jira_service().can_read_project(user, sp["key"])}
                 for sp in _jira_service().configured_spaces()
             ])
-            + "\nA new ticket goes to the space of the department it is for; a department with no space goes "
-            "to the default space and the draft says so."
+            + "\nA new ticket goes to the space of the department it is for, worked out from Jira's own spaces; "
+            "when it is not clear, the draft card asks the user to pick the space."
         ),
         fields=(
             ConnectorField("base_url", "Jira site URL", required=True, kind="url", env="JIRA_BASE_URL",
@@ -94,10 +94,8 @@ CONNECTORS = (
             ConnectorField("email", "Account email", required=True, env="JIRA_API_EMAIL"),
             ConnectorField("api_token", "API token", secret=True, required=True, env="JIRA_API_TOKEN",
                            help="Atlassian API token for that account"),
-            ConnectorField("default_project", "Default space key", env="JIRA_DEFAULT_PROJECT_KEY",
-                           help="Used when a department has no space"),
-            ConnectorField("project_map", "Department to space map", kind="json",
-                           help='JSON, e.g. {"finance": "FNA", "hr": "HRSD"}. Empty = built-in map.'),
+            ConnectorField("default_project", "Fallback space key", env="JIRA_DEFAULT_PROJECT_KEY", advanced=True,
+                           help="Optional; used only when Jira can't be reached to find a department's space"),
         ),
         test=_test_connection,
     ),

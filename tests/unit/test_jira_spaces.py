@@ -42,11 +42,13 @@ def test_project_for_department_never_falls_back():
     assert jira_service.project_for_department("") is None
 
 
-def test_unknown_department_goes_to_default_with_a_note():
-    key, note = engine_mod._space_for("Enterprise")
-    assert key == jira_service.default_project_key
+@pytest.mark.asyncio
+async def test_without_jira_an_unknown_department_goes_to_default_with_a_note():
+    # Jira can't be asked (tests never call it): the seed map answers, else the default space.
+    key, note, choices = await engine_mod._space_for("Enterprise")
+    assert key == jira_service.default_project_key and choices == []
     assert note and "Enterprise" in note
-    assert engine_mod._space_for("Finance") == ("FNA", None)
+    assert await engine_mod._space_for("Finance") == ("FNA", None, [])
 
 
 async def _draft(request, user, guard_dept):

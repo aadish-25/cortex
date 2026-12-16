@@ -10,6 +10,7 @@ interface FieldInfo {
   required: boolean
   kind: 'text' | 'url' | 'json' | string
   help: string
+  advanced?: boolean
   value?: unknown
   is_set: boolean
   source: 'saved' | 'env' | 'unset'
@@ -47,7 +48,7 @@ function initialValue(field: FieldInfo): string {
 }
 
 /** One connector: its fields (secrets write-only), test, on/off and remove. */
-function ConnectorCard({ connector, encryptionReady, onChanged }: { connector: ConnectorInfo; encryptionReady: boolean; onChanged: (next?: ConnectorInfo) => void }) {
+function ConnectorCard({ connector, onChanged }: { connector: ConnectorInfo; onChanged: (next?: ConnectorInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -125,8 +126,36 @@ function ConnectorCard({ connector, encryptionReady, onChanged }: { connector: C
     }
   }
 
+  function renderField(field: FieldInfo) {
+    return (
+      <label key={field.key}>
+        <span className="connector-field-label">
+          {field.secret && <KeyRound size={12} />} {field.label}{field.required ? ' *' : ''}
+          <small className={`connector-source ${field.source}`}>{SOURCE_TEXT[field.source]}</small>
+        </span>
+        {field.kind === 'json' ? (
+          <textarea
+            value={values[field.key] ?? ''}
+            onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
+            placeholder={field.help}
+            spellCheck={false}
+          />
+        ) : (
+          <input
+            type={field.secret ? 'password' : field.kind === 'url' ? 'url' : 'text'}
+            value={values[field.key] ?? ''}
+            autoComplete={field.secret ? 'new-password' : 'off'}
+            onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
+            // A saved secret is never sent back: the box stays empty and shows it is set.
+            placeholder={field.secret ? (field.is_set ? '•••••••• saved (leave empty to keep)' : field.help || 'Not set') : field.help}
+          />
+        )}
+        {field.help && field.kind !== 'json' && <small className="connector-help">{field.help}</small>}
+      </label>
+    )
+  }
+
   const StatusIcon = connector.status === 'connected' ? CheckCircle2 : connector.status === 'error' ? AlertCircle : connector.status === 'disabled' ? CircleOff : Plug
-  const hasSecrets = connector.fields.some((field) => field.secret)
 
   return (
     <section className="panel connector-card">
@@ -147,35 +176,12 @@ function ConnectorCard({ connector, encryptionReady, onChanged }: { connector: C
       </div>
       {connector.status_message && connector.status !== 'set_up' && <p className="panel-subtitle connector-status-message">{connector.status_message}</p>}
       <form className="stack-form connector-form" onSubmit={save}>
-        {connector.fields.map((field) => (
-          <label key={field.key}>
-            <span className="connector-field-label">
-              {field.secret && <KeyRound size={12} />} {field.label}{field.required ? ' *' : ''}
-              <small className={`connector-source ${field.source}`}>{SOURCE_TEXT[field.source]}</small>
-            </span>
-            {field.kind === 'json' ? (
-              <textarea
-                value={values[field.key] ?? ''}
-                onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
-                placeholder={field.help}
-                spellCheck={false}
-              />
-            ) : (
-              <input
-                type={field.secret ? 'password' : field.kind === 'url' ? 'url' : 'text'}
-                value={values[field.key] ?? ''}
-                autoComplete={field.secret ? 'new-password' : 'off'}
-                onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
-                // A saved secret is never sent back: the box stays empty and shows it is set.
-                placeholder={field.secret ? (field.is_set ? '•••••••• set (leave empty to keep)' : field.help || 'Not set') : field.help}
-                disabled={field.secret && !encryptionReady}
-              />
-            )}
-            {field.help && field.kind !== 'json' && <small className="connector-help">{field.help}</small>}
-          </label>
-        ))}
-        {hasSecrets && !encryptionReady && (
-          <p className="connector-warning">Secrets can't be saved here until CONNECTOR_SECRETS_KEY is set in .env. Values in .env keep working.</p>
+        {connector.fields.filter((field) => !field.advanced).map(renderField)}
+        {connector.fields.some((field) => field.advanced) && (
+          <details className="connector-advanced" open={connector.fields.some((field) => field.advanced && field.source === 'saved')}>
+            <summary>Advanced (optional)</summary>
+            {connector.fields.filter((field) => field.advanced).map(renderField)}
+          </details>
         )}
         {message && <p className={message.ok ? 'connector-ok' : 'connector-error'}>{message.text}</p>}
         <div className="connector-buttons">
@@ -231,7 +237,7 @@ export function AdminConnectors() {
         <div>
           <p className="eyebrow">Administration</p>
           <h1>Connectors</h1>
-          <p className="page-subtitle">Connect the tools people can call with @name in chat. Tokens are encrypted and never shown again after saving.</p>
+          <p className="page-subtitle">Connect the tools people can call with @name in chat. Only the essentials are asked; Cortex works out the rest. Tokens are encrypted and never shown again after saving.</p>
         </div>
         <button className="secondary-button" onClick={() => void load()}><RefreshCw size={15} /> Refresh</button>
       </header>
@@ -239,7 +245,7 @@ export function AdminConnectors() {
       {!data && !error && <p className="page-subtitle">Loading…</p>}
       <div className="connector-grid">
         {data?.connectors.map((connector) => (
-          <ConnectorCard key={connector.name} connector={connector} encryptionReady={data.encryption_ready} onChanged={replace} />
+          <ConnectorCard key={connector.name} connector={connector} onChanged={replace} />
         ))}
       </div>
     </div>

@@ -88,7 +88,10 @@ class GoogleDriveService:
     def root_folder_id(self) -> str:
         if self._root_folder_override is not None:
             return self._root_folder_override.strip()
-        return str(connector_store.value("drive", "root_folder_id", settings.GOOGLE_DRIVE_ROOT_FOLDER_ID)).strip()
+        raw = str(connector_store.value("drive", "root_folder_id", settings.GOOGLE_DRIVE_ROOT_FOLDER_ID)).strip()
+        # A pasted folder link (".../drive/folders/<id>?usp=sharing") works as well as the bare id.
+        match = re.search(r"/folders/([\w-]+)", raw) or re.search(r"[?&]id=([\w-]+)", raw)
+        return match.group(1) if match else raw
 
     @property
     def is_configured(self) -> bool:
