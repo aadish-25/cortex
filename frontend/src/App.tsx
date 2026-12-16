@@ -14,6 +14,7 @@ import { AdminUsers } from './admin/AdminUsers'
 import { AdminAudit } from './admin/AdminAudit'
 import { AdminQuality } from './admin/AdminQuality'
 import { AdminBilling } from './admin/AdminBilling'
+import { AdminConnectors } from './admin/AdminConnectors'
 
 export default function App() {
   return <ThemeProvider><AuthProvider><Routes>
@@ -34,6 +35,7 @@ export default function App() {
           <Route path="/admin/audit" element={<AdminAudit />} />
           <Route path="/admin/quality" element={<AdminQuality />} />
           <Route path="/admin/billing" element={<AdminBilling />} />
+          <Route path="/admin/connectors" element={<AdminConnectors />} />
         </Route>
       </Route>
     </Route>
