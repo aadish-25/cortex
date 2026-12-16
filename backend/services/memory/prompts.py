@@ -94,13 +94,12 @@ class TurnMemoryDecision(BaseModel):
         default_factory=ResponseStyleUpdate,
         description="Changes to how the user wants answers written. Every field \"unchanged\" unless asked.",
     )
-    is_pure_memory_command: bool = Field(
-        default=False,
-        description="True only if the whole message is about memory or answer style and needs no other answer.",
-    )
     remaining_user_query: Optional[str] = Field(
         default=None,
-        description="The non-memory question in a mixed message, else null.",
+        description=(
+            "What the user still wants answered once the memory and answer-style instructions are "
+            "taken out, as a standalone request. Null when nothing else is asked."
+        ),
     )
 
 
@@ -108,7 +107,7 @@ TURN_MEMORY_SYSTEM_PROMPT_V2 = """\
 You are Cortex's memory step. You read one user message and decide, in one answer, what should
 change in the user's long-term memory. You never write anything yourself: code checks and applies
 your decision. Most messages need nothing: return empty lists, a style_update with all fields null,
-is_pure_memory_command=false.
+remaining_user_query=null.
 
 1. style_update: how the user wants answers written (length, bullets or prose, tone, small format
    wishes such as "include code examples"). Fill it only when the user says they want this from now
@@ -142,6 +141,7 @@ about other people. Never invent memory ids.
 
 Categories: preference, tech_stack, project_context, goal, workflow, location, general.
 
-is_pure_memory_command: true only if the message is entirely a memory or style instruction. If it
-also asks something else, set false and put that question in remaining_user_query.
+remaining_user_query: when the message also asks something besides the memory or style instruction,
+that other request as a standalone question. Null when the message is only a memory or style
+instruction, or has none.
 """

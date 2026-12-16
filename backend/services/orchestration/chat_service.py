@@ -741,7 +741,7 @@ class ChatService:
                 nonlocal memory_only
                 if done.cancelled() or done.exception() is not None:
                     return
-                if done.result().is_pure_memory_command and not orch_task.done():
+                if done.result().is_memory_only and not orch_task.done():
                     memory_only = True
                     orch_task.cancel()
 
@@ -792,14 +792,22 @@ class ChatService:
             )
             yield format_sse_frame("memory_event", memory_sse_payload, event_id=eid)
 
-        if orch_res is None or (memory_cmd_result.handled and memory_cmd_result.is_pure_memory_command):
+        if orch_res is None or memory_cmd_result.is_memory_only:
             memory_task.cancel()
-            trace.ok("memory", "Pure memory command: answered by the memory manager")
+            trace.ok("memory", "Memory-only message: answered by the memory manager")
             async for frame in _memory_only_reply(memory_cmd_result):
                 yield frame
             async for frame in _debug_frame():
                 yield frame
             return
+
+        # A message that mixes a memory instruction with a question: memory has done its part, so
+        # the answer is written for the leftover question only, not for the memory instruction.
+        answer_query = (
+            memory_cmd_result.remaining_user_query
+            if memory_cmd_result.handled and memory_cmd_result.remaining_user_query
+            else user_message
+        )
 
         if orch_res.direct_reply and not (memory_cmd_result.handled and memory_cmd_result.factual_summary):
             # A refusal: the router's stated reason, word for word. No synthesis call.
@@ -974,7 +982,7 @@ class ChatService:
             and not orch_res.elaborated
         ):
             full_assistant_text = _with_leftovers(
-                resolve_contextual_fallback(orch_res, user_message), orch_res.leftover_queries,
+                resolve_contextual_fallback(orch_res, answer_query), orch_res.leftover_queries,
             )
             trace.warn("synthesis", "Skipped: no usable evidence, sent the fixed not-found reply",
                        reason=FailureReason.NO_MATCH, confidence=orch_res.confidence.value)
@@ -989,7 +997,7 @@ class ChatService:
         else:
             # Build sandboxed prompt with prompt injection defense
             system_prompt, sandboxed_user_prompt = build_sandboxed_prompt(
-                user_message=user_message,
+                user_message=answer_query,
                 raw_evidence=orch_res.final_response,
                 archival_memories=archival_memories,
                 conversation_history=chat_history,

@@ -56,8 +56,8 @@ def _llm(decision: TurnMemoryDecision):
     return stack
 
 
-def _ops(*ops: PlannedMemoryOperation, pure: bool = True) -> TurnMemoryDecision:
-    return TurnMemoryDecision(operations=list(ops), is_pure_memory_command=pure)
+def _ops(*ops: PlannedMemoryOperation) -> TurnMemoryDecision:
+    return TurnMemoryDecision(operations=list(ops))
 
 
 async def _make_user(name: str, department: str = "Engineering", role: Role = Role.EMPLOYEE) -> User:
@@ -97,7 +97,6 @@ async def test_explicit_add_concise_preference(manager, mem_qdrant):
                 category="preference",
             )
         ],
-        is_pure_memory_command=True,
     )
     async with async_session() as session:
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
@@ -109,7 +108,7 @@ async def test_explicit_add_concise_preference(manager, mem_qdrant):
                 user_message="Remember that I prefer concise answers.",
             )
         assert res.handled is True
-        assert res.is_pure_memory_command is True
+        assert res.is_memory_only is True
         assert len(res.saved) == 1
         assert res.saved[0]["text"] == "Prefers concise answers."
         assert res.saved[0]["category"] == "preference"
@@ -132,7 +131,6 @@ async def test_explicit_add_tech_preference(manager, mem_qdrant):
                 category="tech_stack",
             )
         ],
-        is_pure_memory_command=True,
     )
     async with async_session() as session:
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
@@ -165,7 +163,6 @@ async def test_explicit_update_supersedes_old_memory(manager, mem_qdrant):
                     target_memory_ids=[str(old_mem.id)],
                 )
             ],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan)):
@@ -205,7 +202,6 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         # A category with no memory ids never wipes the category: it asks which ones to delete.
         plan_cat_only = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, category="preference")],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_cat_only)):
@@ -216,7 +212,6 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         # Scenario 4: Forget coding preferences (the parser names the matching memory ids)
         plan_cat = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(m_pref.id)], category="preference")],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_cat)):
@@ -227,7 +222,6 @@ async def test_explicit_delete_by_category_and_personal_and_all(manager, mem_qdr
         # Scenario 5: Delete everything about my personal life
         plan_personal = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(m_personal.id)], category="general")],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=plan_personal)):
@@ -284,7 +278,6 @@ async def test_compound_explicit_command_plus_question_and_ambiguous_delete(mana
                 )
             ],
             remaining_user_query="Based on my current projects, recommend a backend architecture.",
-            is_pure_memory_command=False,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=compound_plan)):
@@ -293,7 +286,7 @@ async def test_compound_explicit_command_plus_question_and_ambiguous_delete(mana
                 "I've switched to PostgreSQL. Based on my current projects, recommend a backend architecture.",
             )
         assert res.handled is True
-        assert res.is_pure_memory_command is False
+        assert res.is_memory_only is False
         assert "recommend a backend architecture" in (res.remaining_user_query or "")
         assert len(res.updated) == 1
 
@@ -423,7 +416,6 @@ async def test_user_isolation_same_department_and_spoofed_ids(manager, mem_qdran
         assert await manager.store.soft_delete_memory(session, mem_qdrant, user_a.id, mem_b.id) is False
         spoof_plan = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.DELETE, target_memory_ids=[str(mem_b.id)])],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=spoof_plan)):
@@ -558,7 +550,6 @@ async def test_reliability_llm_failure_persistence_failure_idempotency_and_concu
         # Scenario 25: Persistence failure NEVER falsely claims memory was saved
         add_plan = TurnMemoryDecision(
             operations=[PlannedMemoryOperation(op=MemoryOpType.ADD, content="Prefers Rust.", category="tech_stack")],
-            is_pure_memory_command=True,
         )
         with patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
              patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=AsyncMock(return_value=add_plan)), \
@@ -659,11 +650,10 @@ async def test_answer_style_goes_to_response_style_not_memories(manager, mem_qdr
     async with async_session() as session:
         decision = TurnMemoryDecision(
             style_update=ResponseStyleUpdate(format="bullets", length="detailed", applies_from_now_on=True),
-            is_pure_memory_command=True,
         )
         with _llm(decision):
             res = await manager.handle_explicit_command(session, mem_qdrant, user, "i like bullet points in asnwer")
-        assert res.handled is True and res.is_pure_memory_command is True
+        assert res.handled is True and res.is_memory_only is True
         style = await load_response_style(session, user.id)
         assert style.format == "bullets" and style.length == "detailed"
         _, total = await manager.store.list_memories(session, user.id)
@@ -678,3 +668,60 @@ async def test_answer_style_goes_to_response_style_not_memories(manager, mem_qdr
         assert res2.handled is False
         _, total = await manager.store.list_memories(session, user.id)
         assert total == 1
+
+
+# =====================================================================
+# Memory-only vs memory plus a question: decided from remaining_user_query alone
+# =====================================================================
+
+def test_is_memory_only_comes_from_the_leftover_question_alone():
+    """One signal: handled with no leftover is memory-only; any leftover question is not."""
+    from backend.services.memory.manager.types import MemoryCommandResult
+
+    assert MemoryCommandResult(handled=True).is_memory_only is True
+    assert MemoryCommandResult(handled=True, remaining_user_query="   ").is_memory_only is True
+    assert MemoryCommandResult(handled=True, remaining_user_query="Explain prompt engineering.").is_memory_only is False
+    # Nothing memory-related happened: the normal pipeline answers the message.
+    assert MemoryCommandResult(handled=False).is_memory_only is False
+    assert "is_pure_memory_command" not in TurnMemoryDecision.model_fields
+
+
+@pytest.mark.asyncio
+async def test_bullet_point_preference_alone_is_memory_only(manager, mem_qdrant):
+    """'add to memory that I like bullet points': the memory reply is the whole answer."""
+    user = await _make_user("Ira")
+    async with async_session() as session:
+        decision = TurnMemoryDecision(
+            style_update=ResponseStyleUpdate(format="bullets", applies_from_now_on=True),
+        )
+        with _llm(decision):
+            res = await manager.handle_explicit_command(
+                session, mem_qdrant, user, "add to memory that I like bullet points",
+            )
+        assert res.handled is True
+        assert res.remaining_user_query is None
+        assert res.is_memory_only is True
+        assert res.factual_summary
+
+
+@pytest.mark.asyncio
+async def test_bullet_point_preference_with_question_keeps_the_question(manager, mem_qdrant):
+    """Memory change plus a question: memory is saved, the leftover question still gets answered."""
+    user = await _make_user("Kabir")
+    leftover = "Explain prompt engineering and prompt tracking in bullet points."
+    async with async_session() as session:
+        decision = TurnMemoryDecision(
+            style_update=ResponseStyleUpdate(format="bullets", applies_from_now_on=True),
+            remaining_user_query=f"  {leftover}  ",
+        )
+        with _llm(decision):
+            res = await manager.handle_explicit_command(
+                session, mem_qdrant, user,
+                "explain prompt engineering and prompt tracking in bullets, and add to memory that I like bullet points",
+            )
+        assert res.handled is True
+        assert res.is_memory_only is False
+        assert res.remaining_user_query == leftover
+        assert res.factual_summary  # the memory-change note that goes into the answer prompt
+        style = await load_response_style(session, user.id)
+        assert style.format == "bullets"
