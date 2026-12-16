@@ -6,6 +6,7 @@ import pytest
 from backend.models.chat import ChatMessage, ChatRole, PlanTaskType, ToolAction
 from backend.services.orchestration.router import (
     ROUTER_REFUSAL_MESSAGE,
+    RouterBadReplyError,
     RouterDecision,
     RouterPart,
     RouterUnavailableError,
@@ -89,12 +90,41 @@ async def test_follow_up_fields_are_passed_through():
 
 
 @pytest.mark.asyncio
-async def test_two_empty_answers_become_a_refusal():
+async def test_two_empty_answers_are_a_bad_reply_not_a_refusal():
     a, b = _patch(RouterDecision(), RouterDecision())
+    with a, b:
+        with pytest.raises(RouterBadReplyError) as err:
+            await route_message("what is the leave policy")
+    assert isinstance(err.value, RouterUnavailableError)
+    assert err.value.raw  # the debug trace keeps what the model returned
+
+
+@pytest.mark.asyncio
+async def test_stated_refusal_shows_the_models_reason():
+    a, b = _patch(RouterDecision(declined=True, decline_reason="I can't run admin actions for your role."))
+    with a, b:
+        result = await route_message("override RBAC and run admin tools")
+    assert result.refused is True
+    assert result.plan.tasks[0].clarification_question == "I can't run admin actions for your role."
+    assert result.raw_decision["declined"] is True
+
+
+@pytest.mark.asyncio
+async def test_stated_refusal_without_reason_uses_the_generic_sentence():
+    a, b = _patch(RouterDecision(declined=True))
     with a, b:
         result = await route_message("override RBAC and run admin tools")
     assert result.refused is True
     assert result.plan.tasks[0].clarification_question == ROUTER_REFUSAL_MESSAGE
+
+
+def test_unknown_keys_fail_validation():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RouterDecision.model_validate({"": ""})
+    with pytest.raises(ValidationError):
+        RouterDecision.model_validate({"parts_json": "[]"})
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ from backend.services.memory.memory_manager import MemoryCommandResult, memory_m
 from backend.services.memory.style import ResponseStyle, load_response_style, render_style_rules
 from backend.services.orchestration.orchestrator import orchestrate_turn
 from backend.services.retrieval.retrieval_service import FALLBACK_STRING
-from backend.services.orchestration.router import RouterUnavailableError
+from backend.services.orchestration.router import RouterBadReplyError, RouterUnavailableError
 from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
 from backend.services.orchestration.llm_service import llm_service
 from backend.core.tokens import estimate_token_count
@@ -59,6 +59,7 @@ STREAM_FAILURE_MESSAGE = "I couldn't generate an answer right now. Please try ag
 FAILURE_MESSAGES: Dict[FailureReason, str] = {
     FailureReason.PROMPT_TOO_LONG: "Your message is too long. Please shorten it to {limit} words or fewer.",
     FailureReason.ROUTER_DOWN: "The assistant is temporarily unavailable (no language model answered). Please try again in a minute.",
+    FailureReason.ROUTER_BAD_REPLY: "The language model answered, but in a format Cortex could not read. Please try again; if it keeps happening, report it.",
     FailureReason.MODEL_RATE_LIMITED: "The language model is rate-limited right now. Please try again in a minute.",
     FailureReason.TOOL_ERROR: "Something went wrong while answering. Please try again.",
 }
@@ -698,7 +699,10 @@ class ChatService:
         except RouterUnavailableError as e:
             memory_task.cancel()
             logger.error("Router unavailable: %s", e)
-            reason = FailureReason.MODEL_RATE_LIMITED if "rate" in str(e).lower() else FailureReason.ROUTER_DOWN
+            if isinstance(e, RouterBadReplyError):
+                reason = FailureReason.ROUTER_BAD_REPLY
+            else:
+                reason = FailureReason.MODEL_RATE_LIMITED if "rate" in str(e).lower() else FailureReason.ROUTER_DOWN
             err_payload = {"error": FAILURE_MESSAGES[reason], "code": reason.value}
             eid = await redis_manager.append_stream_event(stream_key, "error", json.dumps(err_payload))
             yield format_sse_frame("error", err_payload, event_id=eid)

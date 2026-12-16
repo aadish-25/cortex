@@ -30,6 +30,7 @@ from backend.services.orchestration.router import (
     RouterUnavailableError,
     part_signature,
     replan,
+    RouterBadReplyError,
     route_message,
 )
 from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
@@ -145,6 +146,10 @@ async def orchestrate_turn(
     t0 = time.perf_counter()
     try:
         routed = await route_message(query=query, history=history, user_role=user.role.value)
+    except RouterBadReplyError as exc:
+        trace.error("router", "The model answered, but the router reply was unusable",
+                    reason=FailureReason.ROUTER_BAD_REPLY, model_returned=exc.raw)
+        raise
     except RouterUnavailableError as exc:
         trace.error("router", "No model could route the message", reason=FailureReason.ROUTER_DOWN, error=str(exc))
         raise
@@ -164,7 +169,15 @@ async def orchestrate_turn(
             "router",
             "The router declined this request",
             reason=FailureReason.REFUSED,
+            decline_reason=routed.plan.tasks[0].clarification_question,
             model_returned=routed.raw_decision,
+        )
+        # The model's stated reason is shown word for word, with no synthesis call to reword it.
+        return OrchestratorResponse(
+            plan=plan,
+            final_response="",
+            direct_reply=routed.plan.tasks[0].clarification_question,
+            route="REFUSED",
         )
 
     if routed.reply:

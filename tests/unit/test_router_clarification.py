@@ -1,6 +1,8 @@
 """A router decision with no parts must not end the turn as a refusal."""
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from backend.models.chat import PlanTaskType
 from backend.services.orchestration import router
 from backend.services.orchestration.router import RouterDecision, RouterPart, route_message
@@ -37,12 +39,10 @@ async def test_clarification_only_is_retried_and_planned_on_second_try():
     assert result.plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
 
 
-async def test_empty_twice_with_echoed_refusal_is_refused():
+async def test_empty_twice_with_echoed_refusal_is_a_bad_reply():
     empty = RouterDecision(clarification_question=router.ROUTER_REFUSAL_MESSAGE)
-    result, gen = await _route([empty, empty])
-    assert gen.await_count == 2
-    assert result.refused is True
-    assert result.plan.tasks[0].needs_clarification is True
+    with pytest.raises(router.RouterBadReplyError):
+        await _route([empty, empty])
 
 
 async def test_real_clarification_question_is_kept():
