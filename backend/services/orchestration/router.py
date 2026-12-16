@@ -288,7 +288,9 @@ Understand English, Hinglish, slang and typos.
 
 Return:
 - reply: ONLY for pure small talk (hi, thanks, ok, bye, how are you). One short, friendly sentence.
-  Leave parts empty. Never use reply for a question, a request or a follow-up.
+  Leave parts empty. Never use reply for a question, a request or a follow-up, and never to state
+  or confirm a fact (about Cortex, its tools, access or the user's data): you do not know those
+  facts; the parts fetch them.
 - parts: 1 to 3 parts otherwise. Each part has a route and a `query` that stands alone (pronouns
   and "it"/"that"/"the above ones" resolved from the conversation).
   - Same topic, same route ("what is X and how does it help us") -> ONE part.
@@ -351,6 +353,7 @@ Examples:
 "what does it say about pricing" (after a Drive turn, no drive named) -> INTERNAL_RAG, tools_mentioned=[]
 "@github list open issues"                          -> GITHUB_SEARCH, tools_mentioned=["github"]
 "@cat hello"                                        -> treat "@cat" as plain text; tools_mentioned=[]
+"you can access 3 spaces right?"                    -> DIRECT_CHAT (it gets the real tool facts), never reply
 "leave policy and my balance"                       -> INTERNAL_RAG + STRUCTURED_LOOKUP sql_leave_balance
 
 Safety: a ticket about a security problem is legitimate. Never route ADMIN_OPERATION unless the role is Admin.

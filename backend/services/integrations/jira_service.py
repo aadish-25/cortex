@@ -188,6 +188,66 @@ class JiraService:
         dept_norm = department.strip().lower()
         return DEPARTMENT_PROJECT_MAP.get(dept_norm, settings.JIRA_DEFAULT_PROJECT_KEY or "ENG")
 
+    def project_for_department(self, department: Optional[str]) -> Optional[str]:
+        """The Jira space mapped to a department, or None when none is ("Finance department" -> FNA).
+
+        Unlike resolve_project_key this never falls back to the default space, so a caller can tell
+        the user instead of quietly filing somewhere else.
+        """
+        dept_norm = (department or "").strip().lower()
+        if not dept_norm:
+            return None
+        if dept_norm in DEPARTMENT_PROJECT_MAP:
+            return DEPARTMENT_PROJECT_MAP[dept_norm]
+        # A department written with extra words ("finance team"): one word naming a mapped department.
+        keys = {DEPARTMENT_PROJECT_MAP[w] for w in re.split(r"[^a-z]+", dept_norm) if w in DEPARTMENT_PROJECT_MAP}
+        return keys.pop() if len(keys) == 1 else None
+
+    @property
+    def default_project_key(self) -> str:
+        return settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
+
+    def configured_spaces(self) -> List[Dict[str, Any]]:
+        """The spaces Cortex files tickets into, from the department map: key -> departments."""
+        spaces: Dict[str, List[str]] = {}
+        for dept, key in DEPARTMENT_PROJECT_MAP.items():
+            spaces.setdefault(key, []).append(dept)
+        default = self.default_project_key
+        spaces.setdefault(default, [])
+        return [
+            {"key": key, "name": key, "departments": depts, "is_default": key == default}
+            for key, depts in spaces.items()
+        ]
+
+    async def list_spaces(self, user: Any) -> Dict[str, Any]:
+        """The Jira spaces (projects) Cortex can use, live from Jira when it answers, else the map.
+
+        Read-only. Each space says which departments' tickets go there and whether this user may
+        read its tickets (can_read_project), so nothing more is revealed than names and keys.
+        """
+        configured = {s["key"]: s for s in self.configured_spaces()}
+        source = "configured"
+        spaces: List[Dict[str, Any]] = list(configured.values())
+        if self.is_configured:
+            try:
+                live = await self.list_projects()
+                if live:
+                    source = "jira"
+                    spaces = [
+                        {
+                            "key": str(p.get("key") or ""),
+                            "name": str(p.get("name") or p.get("key") or ""),
+                            "departments": configured.get(str(p.get("key") or ""), {}).get("departments", []),
+                            "is_default": str(p.get("key") or "") == self.default_project_key,
+                        }
+                        for p in live if p.get("key")
+                    ]
+            except Exception as exc:
+                logger.warning("Could not list Jira projects live; using the configured map: %s", exc)
+        for space in spaces:
+            space["can_read"] = self.can_read_project(user, space["key"])
+        return {"status": "SUCCESS", "source": source, "spaces": spaces}
+
     def resolve_issue_type(self, taxonomy: TicketTaxonomy, available_types: Optional[List[str]] = None) -> str:
         """
         Maps universal taxonomy to the closest available Jira issue type in project.

@@ -61,6 +61,19 @@ class DraftAccessDeniedError(ActionError):
     pass
 
 
+
+def _space_for(department: str) -> tuple[str, Optional[str]]:
+    """(Jira space, note). A department with no mapped space goes to the default space, and the
+    note says so, so the user sees it on the card instead of finding the ticket somewhere else."""
+    mapped = jira_service.project_for_department(department)
+    if mapped:
+        return mapped, None
+    default = jira_service.default_project_key
+    return default, (
+        f"No Jira space is mapped to the '{department}' department, so this draft is in the default "
+        f"space {default}. Change the department on the card if it belongs elsewhere."
+    )
+
 class ActionEngine:
     """
     15-Minute ActionDraft State Machine & Human-in-the-Loop Ticketing Engine.
@@ -106,6 +119,7 @@ class ActionEngine:
             ttl_seconds_remaining=ttl,
             jira_key=payload.jira_key,
             jira_url=payload.jira_url,
+            routing_note=payload.routing_note,
         )
 
     async def create_draft(
@@ -118,9 +132,11 @@ class ActionEngine:
         Evaluates operational feasibility and creates a 15-minute expiring ActionDraft.
         Enforces strict taxonomy validation and auto-populates domain context.
         """
+        # Only a department the request states is a hint. The user's own department is a last
+        # fallback: "raise a ticket for finance" from an engineer goes to Finance.
         guard_result = await action_guard.evaluate(
             query=request.query,
-            department_hint=request.department or user.department,
+            department_hint=request.department,
             taxonomy_hint=request.taxonomy_tier,
         )
 
@@ -134,8 +150,8 @@ class ActionEngine:
                 guard_result.refusal_reason or "Request lacks clear operational merit for ticketing."
             )
 
-        target_dept = guard_result.department or request.department or user.department or "Engineering"
-        target_project = jira_service.resolve_project_key(target_dept)
+        target_dept = request.department or guard_result.department or user.department or "Engineering"
+        target_project, routing_note = _space_for(target_dept)
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES)
@@ -157,6 +173,7 @@ class ActionEngine:
             domain_fields=merged_domain,
             status=ActionDraftStatus.PENDING,
             feasibility_reason=guard_result.refusal_reason,
+            routing_note=routing_note,
         )
 
         draft = ActionDraft(
@@ -259,6 +276,8 @@ class ActionEngine:
             payload.priority = priority
         if department is not None and department.strip():
             payload.department = department.strip()
+            # The space follows the department; before, the draft kept its old space.
+            payload.project_key, payload.routing_note = _space_for(payload.department)
         if domain_fields is not None:
             payload.domain_fields.update(domain_fields)
 

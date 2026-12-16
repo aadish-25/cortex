@@ -112,6 +112,7 @@ class ToolAction(str, Enum):
     GITHUB_PR_DIFF = "github_pr_diff"
     GITHUB_WORKFLOW_STATUS = "github_workflow_status"
     JIRA_GET_ISSUE = "jira_get_issue"
+    JIRA_LIST_PROJECTS = "jira_list_projects"
     SQL_MY_TICKETS = "sql_my_tickets"
     SQL_TICKET_STATUS = "sql_ticket_status"
     SQL_LEAVE_BALANCE = "sql_leave_balance"

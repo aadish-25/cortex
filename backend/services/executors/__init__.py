@@ -67,6 +67,23 @@ def available_connectors(user: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def connector_facts(user: Any) -> List[str]:
+    """Each available connector's own facts for this user (see Connector.facts)."""
+    out: List[str] = []
+    for c in CONNECTORS.values():
+        if c.facts is None:
+            continue
+        try:
+            if not (c.is_configured() and c.access(user)[0]):
+                continue
+            text = (c.facts(user) or "").strip()
+        except Exception:
+            continue
+        if text:
+            out.append(f"{c.label} (@{c.name}): {text}")
+    return out
+
+
 async def run_part(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
     return await EXECUTORS[task.type].run(task, ctx)
 
@@ -87,5 +104,5 @@ def render_evidence(tasks: List[PlanTask], outputs: Dict[int, Any]) -> tuple[str
 
 __all__ = [
     "CONNECTORS", "EXECUTORS", "Connector", "EvidenceBook", "ExecutorContext", "available_connectors",
-    "connector_for", "mentioned_connectors", "named_in_message", "render_evidence", "render_status", "run_part",
+    "connector_facts", "connector_for", "mentioned_connectors", "named_in_message", "render_evidence", "render_status", "run_part",
 ]

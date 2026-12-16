@@ -56,6 +56,9 @@ class Connector:
     is_configured: Callable[[], bool]
     # (allowed, reason) for one user, checked before any call.
     access: Callable[[Any], Tuple[bool, str]]
+    # Facts about this connector for one user ("Jira spaces: ENG for engineering ..."), shown to the
+    # model when the user asks what Cortex can do or reach. No network call; None = nothing to add.
+    facts: Optional[Callable[[Any], str]] = None
 
 
 @dataclass

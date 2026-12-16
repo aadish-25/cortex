@@ -19,6 +19,8 @@ class ActionDraftPayload(SQLModel):
     jira_key: Optional[str] = None
     jira_url: Optional[str] = None
     feasibility_reason: Optional[str] = None
+    # Set when the department maps to no Jira space and the draft went to the default space.
+    routing_note: Optional[str] = None
 
 
 class ActionDraft(SQLModel, table=True):
@@ -58,6 +60,7 @@ class ActionDraftCreateRequest(SQLModel):
 
 
 class ActionDraftResponse(SQLModel):
+    routing_note: Optional[str] = None
     draft_id: uuid.UUID
     action_type: str
     user_id: uuid.UUID

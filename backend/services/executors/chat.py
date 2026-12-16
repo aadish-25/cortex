@@ -13,7 +13,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             f"Clarification Request: {task.clarification_question}\n"
             "Ask the user this clarification question directly and concisely."
         ), []
-    from backend.services.executors import available_connectors
+    from backend.services.executors import available_connectors, connector_facts
 
     capabilities = [
         "- Search and cite the user's ingested documents (scoped to their department and clearance).",
@@ -27,11 +27,15 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         )
     capabilities.append("- Look up the user's leave balance, tickets, and profile, and draft Jira tickets for approval.")
     capabilities.append("- Remember personal preferences in the user's Memories.")
+    facts = connector_facts(ctx.user)
+    facts_block = ("\nConnected tool facts (true for this user; answer questions about tools and access from these):\n"
+                   + "\n".join(facts)) if facts else ""
     return (
         "DIRECT_CHAT_CONTEXT:\n"
         "Cortex can do the following for this user:\n"
         + "\n".join(capabilities)
-        + "\nAnswer the user's message naturally and briefly."
+        + facts_block
+        + "\nAnswer the user's message naturally and briefly. Never claim a tool, space or access that is not listed here."
     ), []
 
 

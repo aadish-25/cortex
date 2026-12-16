@@ -607,6 +607,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
           <span><strong>Requester:</strong> {user?.name || 'Employee'}</span>
         </div>
         <p className="ticket-description">{currentDraft.description || 'No description provided.'}</p>
+        {Boolean(currentDraft.routing_note) && <p className="ticket-routing-note">{currentDraft.routing_note}</p>}
         {Boolean(currentDraft.domain_fields?.notes) && (
           <div className="ticket-notes-box">
             <small>ATTACHED NOTES / DETAILS:</small>

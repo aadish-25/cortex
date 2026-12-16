@@ -20,7 +20,9 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         from backend.services.orchestration.action_engine import action_engine
 
         draft = await action_engine.create_draft(
-            ctx.session, ctx.user, ActionDraftCreateRequest(query=task.query, domain_fields=domain_fields)
+            ctx.session, ctx.user, ActionDraftCreateRequest(
+                query=task.query, department=task.department, domain_fields=domain_fields,
+            )
         )
     except Exception as exc:
         ctx.trace.error("action.draft", "Ticket draft could not be created", reason=FailureReason.TOOL_ERROR, error=str(exc))
@@ -40,7 +42,10 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         "ttl_seconds_remaining": draft.ttl_seconds_remaining,
         "project_key": draft.project_key,
         "department": draft.department,
-        "message": f"Prepared official {draft.department} ticket draft for '{draft.title}' (Space: {draft.project_key}, TTL: 15 mins).",
+        "message": (
+            f"Prepared official {draft.department} ticket draft for '{draft.title}' (Space: {draft.project_key}, TTL: 15 mins)."
+            + (f" Note: {draft.routing_note}" if draft.routing_note else "")
+        ),
     }, []
 
 
