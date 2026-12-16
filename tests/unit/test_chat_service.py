@@ -175,7 +175,7 @@ async def test_stream_chat_turn_direct_chat(sample_user):
 @pytest.mark.asyncio
 async def test_stream_chat_turn_low_confidence_fallback(sample_user, monkeypatch):
     """Verifies that low confidence retrieval emits the exact UNIFORM_FALLBACK_STRING."""
-    from backend.services.orchestration.dag_orchestrator import OrchestratorResponse
+    from backend.services.orchestration.orchestrator import OrchestratorResponse
     from backend.models.chat import ExecutionPlan
 
     # Mock orchestrator to simulate low confidence / missing documentation
@@ -188,7 +188,7 @@ async def test_stream_chat_turn_low_confidence_fallback(sample_user, monkeypatch
         )
 
     monkeypatch.setattr(
-        "backend.services.orchestration.chat_service.orchestrate_dag_execution",
+        "backend.services.orchestration.chat_service.orchestrate_turn",
         mock_low_confidence,
     )
 

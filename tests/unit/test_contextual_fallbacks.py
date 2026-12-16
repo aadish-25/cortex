@@ -4,7 +4,7 @@ from backend.services.orchestration.chat_service import (
     UNIFORM_FALLBACK_STRING,
     resolve_contextual_fallback,
 )
-from backend.services.orchestration.dag_orchestrator import OrchestratorResponse
+from backend.services.orchestration.orchestrator import OrchestratorResponse
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 

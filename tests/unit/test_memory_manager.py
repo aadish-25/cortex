@@ -590,14 +590,14 @@ async def test_reliability_llm_failure_persistence_failure_idempotency_and_concu
 
 
 @pytest.mark.asyncio
-async def test_pure_explicit_memory_command_bypasses_dag_in_chat_stream(mem_qdrant):
-    """End-to-end stream_chat_turn: explicit memory command bypasses DAG/RAG and emits memory_event."""
+async def test_pure_explicit_memory_command_bypasses_orchestrator_in_chat_stream(mem_qdrant):
+    """End-to-end stream_chat_turn: explicit memory command bypasses the orchestrator and emits memory_event."""
     user = await _make_user("Lakshmi")
     dag_spy = AsyncMock()
 
     async with async_session() as session:
         events = []
-        with patch("backend.services.orchestration.chat_service.orchestrate_dag_execution", dag_spy), \
+        with patch("backend.services.orchestration.chat_service.orchestrate_turn", dag_spy), \
              _llm(_ops(PlannedMemoryOperation(
                  op=MemoryOpType.ADD, content="Prefers concise technical explanations.", category="preference"
              ))):

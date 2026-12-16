@@ -107,7 +107,8 @@ async def run_evidence_gate(
     from backend.db.database import async_session
     from backend.db.qdrant import get_qdrant_client
     from backend.models.chat import PlanTask, PlanTaskType
-    from backend.services.orchestration.dag_orchestrator import execute_task
+    from backend.services.executors import ExecutorContext, run_part
+    from backend.services.orchestration.turn_trace import TurnTrace
     from backend.services.retrieval.reranker_service import ConfidenceLevel, rerank_chunks
     from backend.services.retrieval.retrieval_service import (
         build_3d_rbac_filter,
@@ -191,7 +192,7 @@ async def run_evidence_gate(
 
                 else:  # B2_full_pipeline
                     task = PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query=query)
-                    out, _ = await execute_task(task, qc, session, user, {})
+                    out, _ = await run_part(task, ExecutorContext(client=qc, session=session, user=user, trace=TurnTrace()))
                     sres = out
                     calls_retrieval_stage = tracker.total_calls - calls_before
                     chunks = list(sres.chunks[:5]) if sres.chunks else []

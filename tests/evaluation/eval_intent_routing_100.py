@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # ==========================================
 
 from typing import Sequence
-from backend.services.orchestration.query_planner import plan_and_decompose_query
+from backend.services.orchestration.router import route_message
 
 
 class EvaluatedItem(BaseModel):
@@ -50,14 +50,10 @@ def score_intent_match(
 
 
 async def evaluate_production_router(batch: List[Dict[str, Any]]) -> List[EvaluatedItem]:
-    """Evaluates queries through the real production `plan_and_decompose_query` router."""
+    """Evaluates queries through the real production router (`route_message`)."""
     results: List[EvaluatedItem] = []
     for item in batch:
-        plan = await plan_and_decompose_query(
-            query=item["query"],
-            history=[],
-            summary="",
-        )
+        plan = (await route_message(query=item["query"], history=[])).plan
         detected = [task.type for task in plan.tasks if task.type is not None]
         if not detected:
             detected = [PlanTaskType.DIRECT_CHAT]
@@ -246,7 +242,7 @@ async def run_benchmark_100(mode: str = "production"):
     print(" CORTEX — 100-QUERY INTENT ROUTING BENCHMARK")
     print(f" Mode: {mode} | N={len(BENCHMARK_100_QUERIES)} | Scoring: Strict Exact-Set Match")
     if mode == "prompt_only":
-        print(" WARNING: prompt_only evaluates an inline prompt, NOT plan_and_decompose_query (do not cite).")
+        print(" WARNING: prompt_only evaluates an inline prompt, NOT the production router (do not cite).")
     print("=" * 80)
 
     batch_size = 25

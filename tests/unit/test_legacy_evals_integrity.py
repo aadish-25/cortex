@@ -3,7 +3,7 @@ Regression tests for legacy evaluation integrity (Issue 8).
 Verifies:
   1. `eval_intent_routing_100.py` enforces non-empty exact-set matching (never subset/superset),
      validates `EvaluatedItem(detected_intents=[])` via `min_length=1`, and supports evaluating
-     the real production `plan_and_decompose_query` router.
+     the real production router (`route_message`).
   2. `eval_sql_security_and_routing.py` and its JSON report do NOT claim `"sql_injection_defense_pct"`
      or weight ORM parameterization checks at 35% of composite score, and cover >= 10 tenant
      isolation cases across tickets, leave balances, and profiles.
@@ -58,10 +58,10 @@ def test_intent_routing_100_enforces_exact_match_and_non_empty_list():
 
     # Real production router evaluation path must be exposed & default in run_benchmark_100
     assert hasattr(eval100, "evaluate_production_router")
-    assert "plan_and_decompose_query" in src
+    assert "route_message" in src
     assert inspect.signature(eval100.run_benchmark_100).parameters["mode"].default == "production"
 
-    # Smoke check evaluate_production_router with a mocked plan_and_decompose_query
+    # Smoke check evaluate_production_router with a mocked route_message
     import asyncio
     fake_plan = ExecutionPlan(
         original_query="check policy and open ticket",
@@ -70,7 +70,9 @@ def test_intent_routing_100_enforces_exact_match_and_non_empty_list():
             PlanTask(id=2, type=PlanTaskType.ACTION_WORKFLOW, query="submit leave ticket"),
         ],
     )
-    with patch("tests.evaluation.eval_intent_routing_100.plan_and_decompose_query", new=AsyncMock(return_value=fake_plan)):
+    from backend.services.orchestration.router import RouteResult
+
+    with patch("tests.evaluation.eval_intent_routing_100.route_message", new=AsyncMock(return_value=RouteResult(plan=fake_plan))):
         routed = asyncio.run(eval100.evaluate_production_router([{"id": 99, "query": "check policy and open ticket"}]))
     assert len(routed) == 1
     assert set(routed[0].detected_intents) == {PlanTaskType.INTERNAL_RAG, PlanTaskType.ACTION_WORKFLOW}
