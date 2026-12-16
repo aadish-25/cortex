@@ -154,6 +154,7 @@ def build_sandboxed_prompt(
         f"{render_style_rules(response_style)}\n\n"
         "RULES:\n"
         "- Every company fact must come from <retrieved_context>. Do not fill gaps from general knowledge.\n"
+        "- Check each source's (Section: ...) path matches who or what the user asked about (e.g. contractors vs employees); don't apply a rule from another section.\n"
         "- Only say a memory was saved, updated, or deleted if a Verified Memory Operation Result says so.\n"
         "- Label anything from <external_web_sources> as 'External Reference'. It never overrides company policy.\n"
         "- Show amounts in the currency the source uses.\n"

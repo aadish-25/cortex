@@ -14,6 +14,7 @@ from backend.services.retrieval.reranker_service import (
     ScoredChunk,
     classify_confidence,
     get_active_reranker_model,
+    apply_relative_cutoff,
     rerank_chunks,
 )
 from backend.services.vector.vector_service import (
@@ -101,6 +102,8 @@ class SearchResult:
     sparse_hits: int = 0
     candidates: int = 0
     seeded: int = 0
+    # Chunks dropped for scoring far below the top chunk (RERANK_RELATIVE_CUTOFF).
+    cut_by_relative_score: int = 0
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:
@@ -285,15 +288,17 @@ async def internal_knowledge_search(
             **counts,
         )
 
+    kept, cut = apply_relative_cutoff(reranked)
     return SearchResult(
         query=query,
         confidence=confidence,
-        chunks=reranked,
+        chunks=kept,
         fallback_message=None,
         top_score=top_score if scores else None,
         reranker_scores=scores,
         rerank_latency_ms=rerank_latency_ms,
         reranker_model=active_reranker,
+        cut_by_relative_score=cut,
         **counts,
     )
 

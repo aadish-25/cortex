@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import re
 from typing import List, Optional
 
+from backend.core.config import settings
 from backend.services.ingestion.ingestion_service import ParsedSection
 
 
@@ -66,14 +67,19 @@ def chunk_sections(
     title: str,
     version: int,
     department: str,
-    chunk_size: int = 500,
-    chunk_overlap: int = 100,
+    chunk_size: Optional[int] = None,
+    chunk_overlap: Optional[int] = None,
 ) -> List[DocumentChunk]:
     """
     Splits parsed sections along semantic paragraph, sentence, and word boundaries
     with bounded sentence/unit overlap (never slicing mid-word), and prepends
-    Decision D6 Contextual Identity Headers.
+    Decision D6 Contextual Identity Headers. Sizes default to
+    settings.CHUNK_SIZE_CHARS / CHUNK_OVERLAP_CHARS.
     """
+    if chunk_size is None:
+        chunk_size = settings.CHUNK_SIZE_CHARS
+    if chunk_overlap is None:
+        chunk_overlap = settings.CHUNK_OVERLAP_CHARS
     if chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer.")
     # Guard against degenerate or infinite overlap configurations

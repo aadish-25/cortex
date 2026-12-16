@@ -15,6 +15,7 @@ from backend.services.retrieval.reranker_service import (
     ConfidenceLevel,
     ScoredChunk,
     get_active_reranker_model,
+    apply_relative_cutoff,
     rerank_chunks,
 )
 from backend.services.retrieval.retrieval_service import (
@@ -111,10 +112,12 @@ async def execute_crag_recovery(
                 top_score,
                 recovery_threshold,
             )
+            kept, cut = apply_relative_cutoff(reranked)
             return SearchResult(
                 query=original_query,
                 confidence=ConfidenceLevel.HIGH,
-                chunks=reranked,
+                chunks=kept,
+                cut_by_relative_score=cut,
                 fallback_message=None,
                 top_score=top_score_val,
                 reranker_scores=scores_val,

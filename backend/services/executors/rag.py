@@ -56,6 +56,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         seeded=result.seeded or None,
         top_score=round(result.top_score, 3) if result.top_score is not None else None,
         confidence=result.confidence.value,
+        cut_by_relative_score=result.cut_by_relative_score or None,
         rerank_ms=result.rerank_latency_ms,
     )
 
@@ -130,7 +131,11 @@ def render(output: Any, book: EvidenceBook) -> str:
             department=getattr(chunk, "department", ""),
             score=round(float(chunk.score), 4),
         )
-        blocks.append(f"[{anchor}] [{chunk.citation}]\n{chunk.text}")
+        section = getattr(chunk, "section", "") or ""
+        # The heading path tells the model which branch of the document this
+        # came from (e.g. "Leave > Contractors" vs "Leave > Employees").
+        where = f" (Section: {section})" if section and not section.startswith("Page ") else ""
+        blocks.append(f"[{anchor}] [{chunk.citation}]{where}\n{chunk.text}")
     index = "\n".join(f"[{n}] {c}" for n, c in book.citation_map.items() if n >= first_anchor)
     text = "\n\n".join(blocks) + f"\n\nCitation Map:\n{index}"
     if output.notice:
