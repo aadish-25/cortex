@@ -170,6 +170,7 @@ class Settings(BaseSettings):
     # Internal pipeline constants
     QDRANT_COLLECTION: str = "cortex_documents"
     QDRANT_USER_MEMORIES_COLLECTION: str = "cortex_user_memories"
+    QDRANT_QUERY_CACHE_COLLECTION: str = "cortex_query_cache"
     MAX_CONVERSATION_TOKENS: int = 8000
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
     RERANKER_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
@@ -192,6 +193,14 @@ class Settings(BaseSettings):
     # read 512 tokens, so keep CHUNK_SIZE_CHARS + header well under ~1,800 chars.
     CHUNK_SIZE_CHARS: int = 1000
     CHUNK_OVERLAP_CHARS: int = 150
+
+    # Semantic retrieval cache: a near-identical standalone query (cosine >= threshold)
+    # from the same access group reuses the earlier chunk ids. Chunks are re-fetched
+    # with the user's RBAC filter and re-ranked; only a HIGH result is served.
+    # Answers are never cached. Any document change clears the cache.
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.95
+    SEMANTIC_CACHE_TTL_HOURS: int = 24
 
 
 settings = Settings()  # type: ignore[call-arg]

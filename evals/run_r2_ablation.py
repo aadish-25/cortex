@@ -53,6 +53,7 @@ async def run_one_ablation(
     collection_name: str,
 ) -> Dict[str, Any]:
     from backend.core.config import settings
+    settings.SEMANTIC_CACHE_ENABLED = False  # every eval question must run a real search
     from backend.db.database import async_session
     from backend.db.qdrant import get_qdrant_client
     from backend.models.chat import PlanTask, PlanTaskType

@@ -19,6 +19,7 @@ from backend.models.document_log import DocumentProcessingLog
 from backend.models.enums import AuditCategory, CLEARANCE_RANK, ClearanceLevel, DocumentStatus, Role
 from backend.models.user import User
 from backend.services.auth.audit_service import log_audit_event
+from backend.services.retrieval.semantic_cache import invalidate_query_cache
 from backend.services.vector.vector_service import purge_superseded_versions
 
 logger = logging.getLogger(__name__)
@@ -303,6 +304,7 @@ async def delete_document(
             )
         ),
     )
+    invalidate_query_cache(qdrant_client)
 
     # 2. Delete row from SQL database
     doc_id_value = doc.id

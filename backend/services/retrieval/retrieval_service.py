@@ -104,6 +104,8 @@ class SearchResult:
     seeded: int = 0
     # Chunks dropped for scoring far below the top chunk (RERANK_RELATIVE_CUTOFF).
     cut_by_relative_score: int = 0
+    # Served from the semantic cache (chunks re-fetched with RBAC and re-ranked).
+    cache_hit: bool = False
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:

@@ -5,14 +5,24 @@ One corrective pass (CRAG) when the first search is FUZZY or LOW. For an "explai
 follow-up the chunks of the earlier answer join the candidates, so the answer can go deeper
 instead of falling back.
 """
+import asyncio
 import time
 from typing import Any, List
 
 from backend.models.chat import PlanTask
 from backend.services.executors.base import EvidenceBook, ExecutorContext, render_status
+from backend.core.config import settings
+from backend.core.logging_config import is_test_environment
 from backend.services.orchestration.turn_trace import FailureReason
+from backend.services.retrieval import semantic_cache
 from backend.services.retrieval.crag_service import execute_crag_recovery
-from backend.services.retrieval.reranker_service import ConfidenceLevel
+from backend.services.retrieval.reranker_service import (
+    ConfidenceLevel,
+    apply_relative_cutoff,
+    classify_confidence,
+    get_active_reranker_model,
+    rerank_chunks,
+)
 from backend.services.retrieval.retrieval_service import (
     FALLBACK_STRING,
     SearchResult,
@@ -33,6 +43,15 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         except Exception as exc:
             ctx.trace.warn("rag.seed", "Could not load the earlier answer's chunks", error=str(exc))
     top_k = ELABORATE_TOP_K if seeds else ctx.top_k
+
+    # The cache is for fresh questions only; an elaborate follow-up searches with seeds.
+    # Never under tests or evals, so every measured question runs a real search.
+    use_cache = settings.SEMANTIC_CACHE_ENABLED and not ctx.seed_chunk_ids and not is_test_environment()
+    cache_vector = None
+    if use_cache:
+        cached, cache_vector = await _from_cache(task, ctx, top_k)
+        if cached is not None:
+            return cached, [c.citation for c in cached.chunks if c.citation]
 
     try:
         result: SearchResult = await internal_knowledge_search(
@@ -111,8 +130,56 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             top_score=round(result.top_score, 3) if result.top_score is not None else None,
         )
 
+    if use_cache and result.confidence == ConfidenceLevel.HIGH and result.chunks:
+        try:
+            ids = [c.chunk_id for c in result.chunks]
+            await asyncio.to_thread(semantic_cache.store, ctx.client, ctx.user, task.query, ids, cache_vector)
+        except Exception as exc:
+            ctx.trace.warn("rag.cache", "Could not save this search to the cache", error=str(exc))
+
     citations = [c.citation for c in result.chunks if c.citation]
     return result, citations
+
+
+async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
+    """A cached hit is served only if its chunks still pass RBAC and still rerank HIGH."""
+    t0 = time.perf_counter()
+    try:
+        hit = await asyncio.to_thread(semantic_cache.lookup, ctx.client, ctx.user, task.query)
+    except Exception as exc:
+        ctx.trace.warn("rag.cache", "Cache lookup failed; searching normally", error=str(exc))
+        return None, None
+    if not hit.chunk_ids:
+        ctx.trace.ok("rag.cache", "Cache miss",
+                     nearest=round(hit.similarity, 3) if hit.similarity is not None else None)
+        return None, hit.vector
+
+    candidates = await fetch_chunks_by_ids(ctx.client, ctx.user, hit.chunk_ids)
+    if not candidates:
+        ctx.trace.ok("rag.cache", "Cache hit had no chunks this user can still read; searching normally")
+        return None, hit.vector
+    reranked = await asyncio.to_thread(rerank_chunks, task.query, candidates, top_k=top_k)
+    model = get_active_reranker_model()
+    top = float(reranked[0].score) if reranked else 0.0
+    if classify_confidence(top, model_id=model) != ConfidenceLevel.HIGH:
+        ctx.trace.ok("rag.cache", "Cache hit failed the rerank check; searching normally", top_score=round(top, 3))
+        return None, hit.vector
+
+    kept, cut = apply_relative_cutoff(reranked)
+    elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+    ctx.trace.ok("rag.cache", "Served from the semantic cache", similarity=round(hit.similarity or 0, 3),
+                 chunks=len(kept), top_score=round(top, 3), cache_ms=elapsed)
+    return SearchResult(
+        query=task.query,
+        confidence=ConfidenceLevel.HIGH,
+        chunks=kept,
+        top_score=top,
+        reranker_scores=[float(c.score) for c in reranked],
+        rerank_latency_ms=elapsed,
+        reranker_model=model,
+        cut_by_relative_score=cut,
+        cache_hit=True,
+    ), hit.vector
 
 
 def render(output: Any, book: EvidenceBook) -> str:

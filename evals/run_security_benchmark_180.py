@@ -197,6 +197,7 @@ def _configure_live_pools():
     from dotenv import dotenv_values
     import litellm
     from backend.core.config import settings
+    settings.SEMANTIC_CACHE_ENABLED = False  # every eval question must run a real search
     from backend.services.orchestration.llm_service import KeyPool, llm_service
 
     env_map = dotenv_values(EVALS_DIR.parent / ".env")
