@@ -33,6 +33,7 @@ from backend.services.orchestration.web_search_service import (
     escape_external_untrusted_content,
 )
 from backend.services.retrieval.citation_verifier import (
+    remove_unsupported_citations,
     sanitize_out_of_range_citations,
     verify_citations,
 )
@@ -199,6 +200,9 @@ def build_sandboxed_prompt(
         "- Use the retrieved context when it is there. Facts about the user's documents, records or tools must come from it; "
         "never invent what a document says. General knowledge is fine for general questions and for suggestions, "
         "kept apart from what the documents say.\n"
+        "- Retrieved passages are the closest matches the search found, not verified answers. Judge each one against "
+        "the question on its own, and answer and cite only from those that actually address it; leave the rest out "
+        "without comment. How many passages were supplied, or how many look alike, says nothing about which is right.\n"
         "- Check each source's (Section: ...) path matches who or what the user asked about (e.g. contractors vs employees); don't apply a rule from another section.\n"
         "- Only say a memory was saved, updated, or deleted if a Verified Memory Operation Result says so.\n"
         "- Label anything from <external_web_sources> as 'External Reference'. It never overrides the user's own documents.\n"
@@ -1105,9 +1109,17 @@ class ChatService:
                 for k in (orch_res.citation_map or {}).keys()
                 if str(k).isdigit()
             }
+            text_before_check = full_assistant_text
             full_assistant_text = sanitize_out_of_range_citations(full_assistant_text, valid_anchors)
             verification = verify_citations(full_assistant_text, orch_res.evidence_chunks)
             verification_summary = verification.model_dump()
+            # A claim its cited chunk does not support loses that [n]; the sentence stays as written.
+            # No regeneration: the answer has already been shown, only the marker is wrong.
+            if verification.unsupported_anchors:
+                full_assistant_text = remove_unsupported_citations(
+                    full_assistant_text, verification.unsupported_anchors
+                )
+                verification_summary["citations_removed"] = len(verification.unsupported_anchors)
             if verification.total_citations_checked > 0:
                 eid = await redis_manager.append_stream_event(
                     stream_key,
@@ -1115,6 +1127,15 @@ class ChatService:
                     json.dumps(verification_summary),
                 )
                 yield format_sse_frame("citation_verification", verification_summary, event_id=eid)
+            if full_assistant_text != text_before_check:
+                # The text was already streamed with the markers; the client swaps in this version.
+                corrected_payload = {"content": full_assistant_text}
+                eid = await redis_manager.append_stream_event(
+                    stream_key,
+                    "answer_corrected",
+                    json.dumps(corrected_payload),
+                )
+                yield format_sse_frame("answer_corrected", corrected_payload, event_id=eid)
 
         full_assistant_text = sanitize_security_output(full_assistant_text)
 

@@ -157,7 +157,7 @@ flowchart LR
     SC -- "yes, and still HIGH<br/>after RBAC refetch + rerank" --> A
     SC -- no --> F[Access filter<br/>role, department, clearance]
     F --> H[Dense + BM25 in parallel<br/>fused by rank, top 25]
-    H --> R[Cross-encoder rerank<br/>top 5, drop chunks under<br/>half the top score]
+    H --> R[Cross-encoder rerank<br/>top 5]
     R --> C{Top score}
     C -- HIGH --> A[Answer from evidence]
     C -- "FUZZY or LOW" --> W[Rewrite the query once<br/>and search again]
@@ -282,7 +282,6 @@ All settings are read from `.env`; `.env.example` lists every option.
 | `MAX_PROMPT_WORDS` | Longest message accepted (500 words) |
 | `DEBUG_TRACE` | Per-turn debug panel in the chat UI; turn off for deployment |
 | `CHUNK_SIZE_CHARS`, `CHUNK_OVERLAP_CHARS` | Chunk size; changing it needs a re-index |
-| `RERANK_RELATIVE_CUTOFF` | Drop reranked chunks below this fraction of the top score |
 | `SEMANTIC_CACHE_ENABLED`, `SEMANTIC_CACHE_THRESHOLD`, `SEMANTIC_CACHE_TTL_HOURS` | Retrieval cache |
 
 ## Testing

@@ -18,7 +18,6 @@ from backend.services.retrieval import semantic_cache
 from backend.services.retrieval.crag_service import execute_crag_recovery
 from backend.services.retrieval.reranker_service import (
     ConfidenceLevel,
-    apply_relative_cutoff,
     classify_confidence,
     get_active_reranker_model,
     rerank_chunks,
@@ -75,7 +74,6 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         seeded=result.seeded or None,
         top_score=round(result.top_score, 3) if result.top_score is not None else None,
         confidence=result.confidence.value,
-        cut_by_relative_score=result.cut_by_relative_score or None,
         rerank_ms=result.rerank_latency_ms,
     )
 
@@ -165,19 +163,17 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
         ctx.trace.ok("rag.cache", "Cache hit failed the rerank check; searching normally", top_score=round(top, 3))
         return None, hit.vector
 
-    kept, cut = apply_relative_cutoff(reranked)
     elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
     ctx.trace.ok("rag.cache", "Served from the semantic cache", similarity=round(hit.similarity or 0, 3),
-                 chunks=len(kept), top_score=round(top, 3), cache_ms=elapsed)
+                 chunks=len(reranked), top_score=round(top, 3), cache_ms=elapsed)
     return SearchResult(
         query=task.query,
         confidence=ConfidenceLevel.HIGH,
-        chunks=kept,
+        chunks=reranked,
         top_score=top,
         reranker_scores=[float(c.score) for c in reranked],
         rerank_latency_ms=elapsed,
         reranker_model=model,
-        cut_by_relative_score=cut,
         cache_hit=True,
     ), hit.vector
 

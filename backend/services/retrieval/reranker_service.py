@@ -193,24 +193,6 @@ def rerank_chunks(
     return scored_list[:top_k]
 
 
-def apply_relative_cutoff(
-    chunks: List[ScoredChunk],
-    ratio: Optional[float] = None,
-) -> Tuple[List[ScoredChunk], int]:
-    """Keep chunks scoring at least `ratio` x the top score; the top chunk always stays.
-
-    `chunks` must be sorted best first (rerank_chunks output). Returns the kept
-    chunks and how many were dropped. Ratio defaults to settings.RERANK_RELATIVE_CUTOFF.
-    """
-    if ratio is None:
-        ratio = float(settings.RERANK_RELATIVE_CUTOFF)
-    if not chunks or ratio <= 0:
-        return chunks, 0
-    floor = chunks[0].score * ratio
-    kept = [chunks[0]] + [c for c in chunks[1:] if c.score >= floor]
-    return kept, len(chunks) - len(kept)
-
-
 def warmup_reranker() -> None:
     """Preloads cross-encoder ONNX weights and pre-allocates batch inference buffers at boot."""
     reranker = get_reranker()

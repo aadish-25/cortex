@@ -194,10 +194,6 @@ class Settings(BaseSettings):
     SPARSE_TOP_K: int = 25
     RRF_TOP_K: int = 25
     FINAL_TOP_K: int = 5
-    # Drop reranked chunks scoring below this fraction of the top chunk's score
-    # (the top chunk always stays). Stops weak neighbours of a strong hit from
-    # reaching synthesis. 0 turns the cutoff off.
-    RERANK_RELATIVE_CUTOFF: float = 0.5
 
     # Chunking. Changing these needs a re-index. The embedder and the reranker
     # read 512 tokens, so keep CHUNK_SIZE_CHARS + header well under ~1,800 chars.

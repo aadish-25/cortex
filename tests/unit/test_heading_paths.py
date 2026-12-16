@@ -1,11 +1,10 @@
-"""Heading paths in parsed sections and the relative rerank cutoff."""
+"""Heading paths in parsed sections."""
 from backend.services.ingestion.ingestion_service import (
     HeadingPath,
     _docx_heading_level,
     parse_markdown,
     parse_text,
 )
-from backend.services.retrieval.reranker_service import ScoredChunk, apply_relative_cutoff
 
 
 def test_heading_path_pops_siblings_and_deeper_levels():
@@ -39,20 +38,3 @@ def test_docx_heading_levels():
     assert _docx_heading_level("Heading 1") == 2
     assert _docx_heading_level("Heading 3") == 4
     assert _docx_heading_level("Normal") is None
-
-
-def _chunk(score: float) -> ScoredChunk:
-    return ScoredChunk(chunk_id=str(score), text="t", citation="c", section="s",
-                       department="d", clearance_level="PUBLIC", score=score, payload={})
-
-
-def test_relative_cutoff_keeps_top_and_drops_weak_neighbours():
-    kept, cut = apply_relative_cutoff([_chunk(0.9), _chunk(0.6), _chunk(0.3)], ratio=0.5)
-    assert [c.score for c in kept] == [0.9, 0.6]
-    assert cut == 1
-
-
-def test_relative_cutoff_off_or_empty():
-    chunks = [_chunk(0.9), _chunk(0.1)]
-    assert apply_relative_cutoff(chunks, ratio=0) == (chunks, 0)
-    assert apply_relative_cutoff([], ratio=0.5) == ([], 0)

@@ -1102,6 +1102,12 @@ export function ChatPage() {
       const citationData = event.data as CitationData
       patchMessage(assistantId, { citations: citationData })
       void prefetchEvidenceChunks(citationData?.evidence_chunks)
+    } else if (event.type === 'answer_corrected') {
+      // The citation check dropped [n] markers its source does not support; show the cleaned text.
+      if (typeof event.data?.content === 'string') {
+        flushBufferedTokens()
+        patchMessage(assistantId, { content: event.data.content })
+      }
     } else if (event.type === 'action_card') {
       patchMessage(assistantId, { actionDraft: event.data })
     } else if (event.type === 'memory_event') {
@@ -1557,7 +1563,7 @@ export function ChatPage() {
 
     <div className="composer-area"><form className="composer" onSubmit={submit}><MentionTextarea value={composerValue} tools={mentionTools} onChange={(value) => { if (speech.isListening) { speech.cancelListening() } setInput(value) }} onKeyDown={handleKeyDown} placeholder={speech.isListening ? 'Listening… speak your question' : 'Ask about your documents, search the web, or type @ for a connected tool…'} rows={2} /><div className="composer-footer"><div className="composer-footer-left"><div className="model-picker-wrap"><button type="button" className="model-picker" onClick={() => setShowModelPicker((value) => !value)}><span className="model-indicator" />{models.find((item) => item.id === selectedModel)?.name || 'Default model'}<ChevronDown size={14} /></button>{showModelPicker && <><button type="button" className="menu-dismiss" onClick={() => setShowModelPicker(false)} aria-label="Close model picker" /><div className="model-menu composer-model-menu">{models.map((model) => <button type="button" key={model.id} className={selectedModel === model.id ? 'selected' : ''} onClick={() => { setSelectedModel(model.id); setShowModelPicker(false) }}><span><strong>{model.name}</strong><small>{model.provider} · {model.badge}</small></span>{selectedModel === model.id && <Check size={15} />}</button>)}</div></>}</div><span className="composer-hint">Answers are grounded in sources you can access.</span></div><div className="composer-actions"><span className="keyboard-hint">Shift + Enter for a new line</span><button type="button" className={`mic-button${speech.isListening ? ' listening' : ''}`} disabled={!speech.isSupported} onClick={speech.toggleListening} aria-pressed={speech.isListening} title={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'} aria-label={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'}><Mic size={16} /></button>{isStreaming ? <button type="button" className="stop-button" onClick={stopGeneration} title="Stop response" aria-label="Stop AI response"><Square size={12} fill="currentColor" /></button> : <button className="send-button" type="submit" disabled={!composerValue.trim()} aria-label="Send message"><ArrowUp size={18} /></button>}</div></div></form><p className="composer-disclaimer">Cortex can make mistakes. Check the cited source before acting on important information.</p></div>
 
-    {sourceMessage && <SourcesDrawer open={Boolean(sourceMessage)} onClose={() => { setSourceMessage(null); setSourceNumber(null); setSourceData(null) }} citationValue={sourceData || resolveMessageCitations(sourceMessage, messages)} focusNumber={sourceNumber} />}
+    {sourceMessage && <SourcesDrawer open={Boolean(sourceMessage)} onClose={() => { setSourceMessage(null); setSourceNumber(null); setSourceData(null) }} citationValue={sourceData || resolveMessageCitations(sourceMessage, messages)} focusNumber={sourceNumber} answerText={(messages.find((item) => item.id === sourceMessage.id) || sourceMessage).content} />}
     {dislikeModalTarget && <Modal title="Share feedback" onClose={() => setDislikeModalTarget(null)}><form onSubmit={handleDislikeSubmit}>
       <div className="feedback-categories">
         {FEEDBACK_CATEGORIES.map((cat) => <button type="button" key={cat.id} className={`feedback-pill ${dislikeCategory === cat.id ? 'selected' : ''}`} onClick={() => setDislikeCategory(dislikeCategory === cat.id ? '' : cat.id)}>{cat.label}</button>)}
