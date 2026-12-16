@@ -960,3 +960,19 @@ h1, h2, h3 { font-family: 'Manrope', 'DM Sans', sans-serif; letter-spacing: -.03
 .memory-event-copy span { color: var(--muted); font-size: 10px; }
 
 
+
+/* Debug trace panel (DEBUG_TRACE on the backend) */
+.debug-trace { margin-top: 10px; border: 1px dashed var(--border, #d0d4da); border-radius: 8px; font-size: 12px; }
+.debug-trace-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 10px; background: none; border: 0; color: var(--muted, #6b7280); cursor: pointer; text-align: left; }
+.debug-summary { margin-left: auto; }
+.debug-count-error { color: var(--danger, #e03131); font-weight: 600; }
+.debug-count-warn { color: var(--warning, #e8a33d); font-weight: 600; }
+.debug-list { list-style: none; margin: 0; padding: 0 6px 6px; }
+.debug-row { border-top: 1px solid var(--border, #eceef1); }
+.debug-row-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px; background: none; border: 0; color: inherit; cursor: pointer; text-align: left; }
+.debug-stage { font-size: 11px; opacity: 0.8; min-width: 110px; }
+.debug-message { flex: 1; }
+.debug-reason { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-2, #f1f3f5); }
+.debug-time { font-size: 10px; opacity: 0.6; }
+.debug-error .debug-message { color: var(--danger, #e03131); }
+.debug-details { margin: 2px 0 6px 30px; padding: 6px 8px; background: var(--surface-2, #f6f7f9); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 260px; overflow: auto; }
