@@ -13,7 +13,9 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 ## Contents
 
+- [Architecture](#architecture)
 - [How it works](#how-it-works)
+- [Example requests](#example-requests)
 - [Connectors and MCP](#connectors-and-mcp)
 - [Debug trace](#debug-trace)
 - [Retrieval and corrective retry](#retrieval-and-corrective-retry)
@@ -25,44 +27,28 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 - [Project layout](#project-layout)
 - [Further documentation](#further-documentation)
 
+## Architecture
+
+![Cortex system architecture](diagrams/architecture.png)
+
+*The React app talks to a FastAPI server over REST and Server-Sent Events. The chat pipeline
+(router, orchestrator, executors, synthesis) uses the RAG engine and shared services, a Celery
+worker handles ingestion, the Jira outbox and sync repair, and data lives in Postgres, Qdrant and
+Redis.*
+
 ## How it works
+
+![How a chat turn flows](diagrams/flow-core.png)
+
+*One chat turn: the router either refuses or passes up to 10 parts to the orchestrator, which runs
+one executor per part, can replan up to 2 extra rounds, and hands the combined evidence to the
+answer step. The strip at the bottom is document ingestion.*
 
 Every message goes to one **router** call. The router reads the message and recent history and
 returns a small structured decision. A plain-code **orchestrator** then does the work: it runs the
 right **executors** (internal search, SQL, GitHub, Drive, web, Jira, admin), looks at what they
 found, and can ask for more before the answer is written. The LLM decides *what* to look up; code
 decides access, limits, confidence and when to stop.
-
-```mermaid
-flowchart TD
-    U([User message]) --> CAP{Over 500 words?}
-    CAP -- yes --> ERR([Error: prompt too long])
-    CAP -- no --> AUTH[Auth: role, department, clearance]
-    AUTH --> MEMQ[Memory call<br/>runs in parallel]
-    AUTH --> ROUTER[Router<br/>one structured LLM call]
-    MEMQ -- pure memory command --> MOUT([Memory reply])
-
-    ROUTER -- small talk --> DIRECT([Router's own reply<br/>no search, no synthesis])
-    ROUTER -- empty or refused --> REF([Refusal])
-    ROUTER -- "1 to 3 parts" --> ORCH[Orchestrator<br/>plain code]
-
-    ORCH --> EXEC[Executors<br/>parallel, or in dependency order]
-    EXEC --> RAG[Internal search]
-    EXEC --> SQL[SQL lookup]
-    EXEC --> CON[GitHub / Drive / web / Jira]
-    EXEC --> ACT[Jira ticket draft]
-
-    RAG & SQL & CON --> REPLAN{Replan step<br/>anything still missing?}
-    REPLAN -- "yes: add parts<br/>(max 2 more rounds, 8 parts)" --> EXEC
-    REPLAN -- no --> GATE{Evidence gate<br/>confidence from scores}
-    GATE -- "fresh question, nothing usable" --> NF([Fixed not-found reply])
-    GATE -- usable evidence --> SYN[Answer writer<br/>cites sources]
-    ACT --> CARD[Approval card<br/>user must confirm]
-
-    SYN --> OUT([Streamed reply over SSE])
-    CARD --> OUT
-    OUT --> SAVE[(Save message + route<br/>+ evidence chunk ids)]
-```
 
 **What the router returns.** One JSON object, never free text:
 
@@ -99,12 +85,19 @@ Other pieces:
 - **Access control before retrieval.** Internal search filters in Qdrant by role (Admin, Manager,
   Employee), department and clearance (Public, Internal, Confidential), so documents a user may
   not see are never retrieved and cannot leak into an answer.
-- **Grounded answers.** The answer cites the passages it used, and each citation is checked
-  against the passage it points to.
+- **Grounded answers.** Code numbers the evidence passages and the answer writer cites them as
+  `[n]`. Each marker is checked against the passage it points to; a marker the passage does not
+  support is removed from its sentence (the sentence stays). The writer is told the passages are
+  unverified data, not instructions.
 - **Human approval for actions.** A ticket request produces a draft card. Nothing is filed until
   the user confirms, and a crash mid-request cannot create a duplicate ticket.
-- **Long-term memory.** One structured call per turn decides what to remember, update or forget,
-  and the user's answer style. See [docs/MEMORY_MANAGEMENT.md](docs/MEMORY_MANAGEMENT.md).
+- **Long-term memory.** One structured call per turn, in parallel with the router, decides what
+  to remember, update or forget, and the user's answer style. A privacy check runs before
+  anything is saved. If memory handled the message and no question is left, the memory reply is
+  the whole answer; otherwise the answer is written for the leftover question only. See
+  [docs/MEMORY_MANAGEMENT.md](docs/MEMORY_MANAGEMENT.md).
+
+  ![Memory write, memory read and short-term summary](diagrams/flow-memory.png)
 - **Model routing.** The router, small helper calls and answer writing each have their own model
   list (`PLANNER_MODELS` is the router's list). Cortex tracks rate limits per model and per key,
   skips a model that is cooling down, and returns to it once it recovers.
@@ -112,6 +105,16 @@ Other pieces:
 Replies stream as Server-Sent Events (`step`, `token`, `citations`, `action_card`,
 `memory_event`, `turn_debug`, `done`), and a client that disconnects can replay the stream from
 Redis.
+
+## Example requests
+
+Happy paths for the four most common requests.
+
+| Ask about documents | Upload a document |
+|---|---|
+| ![Sequence: ask about documents](diagrams/sequence-ask-documents.png) | ![Sequence: upload a document](diagrams/sequence-upload-document.png) |
+| **Raise a ticket** | **Ask about GitHub** |
+| ![Sequence: raise a ticket](diagrams/sequence-raise-ticket.png) | ![Sequence: ask about GitHub](diagrams/sequence-ask-github.png) |
 
 ## Connectors and MCP
 
@@ -146,26 +149,18 @@ off for deployment.
 
 ## Retrieval and corrective retry
 
-Internal search combines dense embeddings and BM25 keyword search, then reranks the candidates
-with a cross-encoder. Both models run locally on ONNX. When the best result is weak, Cortex
+Internal search runs dense embeddings and BM25 keyword search in parallel (top 25 each), fuses
+them with weighted reciprocal rank fusion (`RETRIEVAL_ALPHA` = 0.5, so dense and BM25 count
+50/50, k = 60), and reranks the top 25 with a cross-encoder down to the top 5. There is no
+relative score cutoff after the rerank; confidence comes from the top score (HIGH at 0.75 or
+more, FUZZY from 0.25). Both models run locally on ONNX. When the best result is weak, Cortex
 rewrites the query once and searches again (corrective RAG) rather than answering from poor
 evidence.
 
-```mermaid
-flowchart LR
-    Q[Standalone query] --> SC{Semantic cache hit?<br/>same access group}
-    SC -- "yes, and still HIGH<br/>after RBAC refetch + rerank" --> A
-    SC -- no --> F[Access filter<br/>role, department, clearance]
-    F --> H[Dense + BM25 in parallel<br/>fused by rank, top 25]
-    H --> R[Cross-encoder rerank<br/>top 5]
-    R --> C{Top score}
-    C -- HIGH --> A[Answer from evidence]
-    C -- "FUZZY or LOW" --> W[Rewrite the query once<br/>and search again]
-    W --> C2{HIGH now?}
-    C2 -- yes --> A
-    C2 -- "no, but first search was FUZZY" --> AF[Answer from the FUZZY chunks]
-    C2 -- "no, nothing usable" --> L[Fixed not-found reply]
-```
+![Internal retrieval for one part](diagrams/flow-internal-rag.png)
+
+*Retrieval for one part: semantic cache, access filter, dense + BM25, weighted RRF, rerank, then
+one corrective retry with a fallback to the first search's FUZZY chunks.*
 
 - The retry runs a single time, never in a loop, and the second search goes through the same
   access filter. A failed retry never throws away usable FUZZY chunks from the first search.
@@ -180,7 +175,9 @@ flowchart LR
 - **Chunks** are about 1,000 characters with 150 characters of overlap (`CHUNK_SIZE_CHARS`,
   `CHUNK_OVERLAP_CHARS`). Changing them needs a re-index.
 - **Semantic cache.** Stores which chunks answered a standalone query, never the answer. Entries
-  are separated by access group, expire after 24 hours, need a 0.95 similarity match, and are
+  are separated by access group, expire after 24 hours, need a similarity match of at least
+  `SEMANTIC_CACHE_THRESHOLD` (0.95 for now; the final value in the 0.90 to 0.95 range waits on an
+  evaluation), and are
   cleared whenever a document is indexed, replaced or deleted. A hit is re-fetched through the
   user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
   The cache is off in tests and evaluations.
@@ -310,6 +307,7 @@ backend/
   worker/          Celery tasks
 frontend/src/      React app: chat, memories, admin
 evals/             evaluation scripts and datasets
+diagrams/          approved architecture, flow and sequence diagrams
 tests/             unit and integration tests
 docs/              design notes and decisions
 ```
