@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     JIRA_API_TOKEN: str = ""
     JIRA_DEFAULT_PROJECT_KEY: str = "ITSD"
 
+    # Web search: providers are tried in this order, skipping any without a key; DuckDuckGo's HTML
+    # page needs no key and is the last resort.
+    SERPAPI_API_KEY: str = ""
+    TAVILY_API_KEY: str = ""
+    WEB_SEARCH_MAX_RESULTS: int = 6
+    WEB_SEARCH_TIMEOUT_S: float = 8.0
+
     # External MCP Integrations (Phase 6)
     GITHUB_API_TOKEN: str = ""
     GITHUB_DEFAULT_REPO: str = ""

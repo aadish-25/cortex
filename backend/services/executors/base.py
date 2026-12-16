@@ -34,6 +34,8 @@ class ExecutorContext:
     top_k: int = 5
     # Chunk ids of the earlier answer an "explain in detail" follow-up refers to.
     seed_chunk_ids: List[str] = field(default_factory=list)
+    # Web results ({title, url, snippet}) the earlier answer used, for a follow-up on a web answer.
+    seed_web: List[Dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -50,6 +52,7 @@ class EvidenceBook:
         section: str = "",
         department: str = "",
         score: Optional[float] = None,
+        web: Optional[Dict[str, str]] = None,
     ) -> int:
         anchor = len(self.citation_map) + 1
         self.citation_map[anchor] = citation
@@ -62,6 +65,9 @@ class EvidenceBook:
             "text": text,
             "score": score,
         })
+        if web:
+            # Kept server-side with the answer, so a follow-up can reuse the same web sources.
+            self.evidence_chunks[-1]["web"] = web
         return anchor
 
 

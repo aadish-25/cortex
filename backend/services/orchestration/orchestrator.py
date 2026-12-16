@@ -44,7 +44,12 @@ MAX_TOTAL_PARTS = 8
 MAX_NEW_PARTS_PER_ROUND = 3
 
 # Rounds that used one of these routes get a replan check; chat, tickets and plain SQL do not.
-_REPLAN_AFTER_ROUTES = {PlanTaskType.INTERNAL_RAG, PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH}
+_REPLAN_AFTER_ROUTES = {
+    PlanTaskType.INTERNAL_RAG, PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH, PlanTaskType.EXTERNAL_WEB,
+}
+
+# Executor statuses that mean the tool itself failed (not "searched and found nothing relevant").
+_FAILED_STATUSES = {"SEARCH_UNAVAILABLE", "TOOL_ERROR", "ERROR", "RATE_LIMITED"}
 
 StepCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 
@@ -69,6 +74,10 @@ class OrchestratorResponse:
     evidence_record: Dict[str, Any] = field(default_factory=dict)
     # True when the earlier answer's chunks were reused ("explain in detail").
     elaborated: bool = False
+    # Routes whose tool failed this turn (document search excluded: it has its own not-found reply).
+    unavailable_routes: List[str] = field(default_factory=list)
+    # Every part failed and there is no draft: nothing for synthesis to work from.
+    sources_unavailable: bool = False
 
 
 def _step_message(task: PlanTask) -> tuple[str, str]:
@@ -121,6 +130,33 @@ def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], ela
                 trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
                 break
     return chunk_ids if (elaborate and has_rag) else []
+
+
+def _web_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elaborate: bool, trace: TurnTrace) -> List[Dict[str, str]]:
+    """For a follow-up on a web answer: return that answer's web sources so the new web part can
+    reuse them, and keep "explain in detail" on web search instead of general chat."""
+    if referenced is None or not referenced.evidence or "EXTERNAL_WEB" not in (referenced.route or ""):
+        return []
+    seeds = [w for w in referenced.evidence.get("web") or [] if isinstance(w, dict) and w.get("url")]
+    if not seeds:
+        return []
+    has_web = any(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks)
+    if elaborate and not has_web:
+        for i, t in enumerate(plan.tasks):
+            if t.type == PlanTaskType.DIRECT_CHAT and not t.needs_clarification:
+                plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.EXTERNAL_WEB})
+                has_web = True
+                trace.ok("orchestrator.follow_up", "Kept the follow-up on web search (earlier answer used web sources)")
+                break
+    return seeds if has_web else []
+
+
+def _tool_failed(task: PlanTask, outputs: Dict[int, Any]) -> bool:
+    """The part's tool failed. Document search never counts: it has its own not-found reply."""
+    if task.type == PlanTaskType.INTERNAL_RAG:
+        return False
+    o = outputs.get(task.id)
+    return o is None or (isinstance(o, dict) and o.get("status") in _FAILED_STATUSES)
 
 
 async def orchestrate_turn(
@@ -190,6 +226,8 @@ async def orchestrate_turn(
 
     referenced = _referenced_answer(history, routed.refers_to_turn)
     seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
+    seed_web = _web_follow_up(plan, referenced, routed.elaborate, trace)
+    first_round_ids = {t.id for t in plan.tasks}
 
     # 2. Execute rounds
     outputs: Dict[int, Any] = {}
@@ -201,12 +239,13 @@ async def orchestrate_turn(
         await emit(stage, message)
         upstream = extract_upstream_context({d: outputs[d] for d in task.depends_on if d in outputs})
         seeds = seed_chunk_ids if task.type == PlanTaskType.INTERNAL_RAG else []
+        web_seeds = seed_web if task.type == PlanTaskType.EXTERNAL_WEB and task.id in first_round_ids else []
         t_start = time.perf_counter()
 
         async def _go(db: AsyncSession) -> tuple[Any, List[str]]:
             ctx = ExecutorContext(
                 client=client, session=db, user=user, trace=trace, history=history,
-                upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds,
+                upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds, seed_web=web_seeds,
             )
             return await run_part(task, ctx)
 
@@ -259,6 +298,8 @@ async def orchestrate_turn(
             max_new=budget,
             user_role=user.role.value,
             seen=seen,
+            # Web follow-ups only when the whole turn is web search, so no internal text leaves.
+            allow_web=all(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks),
         )
         trace.ok(
             "replan",
@@ -310,9 +351,15 @@ async def orchestrate_turn(
     evidence_record = {
         "chunk_ids": [c["chunk_id"] for c in book.evidence_chunks if c.get("chunk_id")],
         "scores": {c["chunk_id"]: c.get("score") for c in book.evidence_chunks if c.get("chunk_id")},
-        "queries": [t.query for t in plan.tasks if t.type == PlanTaskType.INTERNAL_RAG],
+        "queries": [t.query for t in plan.tasks if t.type in (PlanTaskType.INTERNAL_RAG, PlanTaskType.EXTERNAL_WEB)],
         "confidence": confidence.value,
     }
+    web_sources = [c["web"] for c in book.evidence_chunks if c.get("web")]
+    if web_sources:
+        evidence_record["web"] = web_sources
+    failed = [t for t in plan.tasks if _tool_failed(t, outputs)]
+    unavailable = list(dict.fromkeys(t.type.value for t in failed))
+    sources_unavailable = bool(plan.tasks) and not action_draft and len(failed) == len(plan.tasks)
 
     return OrchestratorResponse(
         plan=plan,
@@ -328,4 +375,6 @@ async def orchestrate_turn(
         route="+".join(routes),
         evidence_record=evidence_record,
         elaborated=bool(seed_chunk_ids),
+        unavailable_routes=unavailable,
+        sources_unavailable=sources_unavailable,
     )

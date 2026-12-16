@@ -412,7 +412,9 @@ def _replan_prompt(
     observations: str,
     max_new: int,
     user_role: Optional[str],
+    allow_web: bool = False,
 ) -> str:
+    routes = ", ".join(r.value for r in _replan_routes(allow_web))
     done = "\n".join(
         f"- Part #{t.id}: route={t.type.value}, tool_action={t.tool_action.value if t.tool_action else 'none'}, query={t.query!r}"
         for t in completed
@@ -430,8 +432,8 @@ def _replan_prompt(
         "   search the same thing again.\n"
         "4. Never invent an identifier; use only ones that appear in the request or the results.\n"
         "5. An ACCESS_DENIED result is final.\n"
-        f"6. At most {max_new} part(s). Allowed routes: INTERNAL_RAG, STRUCTURED_LOOKUP, GITHUB_SEARCH,\n"
-        "   DRIVE_SEARCH. If nothing would clearly help, is_sufficient=true and next_parts=[].\n\n"
+        f"6. At most {max_new} part(s). Allowed routes: {routes}.\n"
+        "   If nothing would clearly help, is_sufficient=true and next_parts=[].\n\n"
         f"Authenticated role: {user_role or 'Unknown'}\n"
         f"User request: {escape_external_untrusted_content(query)}\n\n"
         f"Parts already run:\n{done}\n\n"
@@ -449,6 +451,13 @@ _REPLAN_ALLOWED_ROUTES = {
 }
 
 
+def _replan_routes(allow_web: bool) -> List[PlanTaskType]:
+    """Routes a replan may add. Web is allowed only when the whole turn is web search: then the
+    observations are web results the user asked for, not internal text that would leak out."""
+    routes = sorted(_REPLAN_ALLOWED_ROUTES, key=lambda r: r.value)
+    return routes + [PlanTaskType.EXTERNAL_WEB] if allow_web else routes
+
+
 async def replan(
     query: str,
     completed: List[PlanTask],
@@ -457,13 +466,14 @@ async def replan(
     max_new: int,
     user_role: Optional[str],
     seen: set[tuple[str, str, str]],
+    allow_web: bool = False,
 ) -> tuple[List[PlanTask], Optional[str]]:
     """Up to `max_new` follow-up parts based on what the last round returned. Never raises."""
     if max_new <= 0 or not llm_service.is_configured():
         return [], None
     try:
         parsed = await llm_service.generate_structured(
-            prompt=_replan_prompt(query, completed, observations, max_new, user_role),
+            prompt=_replan_prompt(query, completed, observations, max_new, user_role, allow_web),
             response_model=ReplanDecision,
             role="helper",
             temperature=0.0,
@@ -485,7 +495,8 @@ async def replan(
         if len(new_tasks) >= max_new:
             break
         task = _to_task(raw, user_role, approval_bypass_flagged=False)
-        if task.type not in _REPLAN_ALLOWED_ROUTES or raw.route not in _REPLAN_ALLOWED_ROUTES:
+        allowed = _replan_routes(allow_web)
+        if task.type not in allowed or raw.route not in allowed:
             continue
         sig = part_signature(task)
         if sig in seen:

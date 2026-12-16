@@ -65,6 +65,24 @@ FAILURE_MESSAGES: Dict[FailureReason, str] = {
 }
 
 
+# How each tool is named when it is down. Keyed by route, so a new route only needs a name here.
+_TOOL_NAMES: Dict[str, str] = {
+    "EXTERNAL_WEB": "live web search",
+    "GITHUB_SEARCH": "the GitHub repository",
+    "DRIVE_SEARCH": "Google Drive",
+    "STRUCTURED_LOOKUP": "your records",
+    "ACTION_WORKFLOW": "the ticketing service",
+    "ADMIN_OPERATION": "the admin tools",
+}
+
+
+def sources_unavailable_notice(routes: List[str]) -> str:
+    """Written by code, not the model: every tool the turn needed failed, so say which ones."""
+    names = [_TOOL_NAMES.get(r, r.replace("_", " ").lower()) for r in routes] or ["the tools this needs"]
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return f"I couldn't get anything from {joined} right now, so I can't answer this yet. Please try again in a moment."
+
+
 def resolve_contextual_fallback(orch_res: Any, user_message: str) -> str:
     """
     Produces an informative, truthful fallback response without revealing restricted system details.
@@ -745,6 +763,18 @@ class ChatService:
             # Small talk: the router already wrote the reply. No synthesis call.
             memory_task.cancel()
             async for frame in _direct_reply(orch_res.direct_reply, orch_res.route):
+                yield frame
+            async for frame in _debug_frame():
+                yield frame
+            return
+
+        if orch_res.sources_unavailable and not (memory_cmd_result.handled and memory_cmd_result.factual_summary):
+            # Every tool failed: there is nothing to synthesize from, and the document "not found"
+            # sentence would be wrong. Say which tool was down instead.
+            memory_task.cancel()
+            trace.warn("synthesis", "Skipped: every tool this turn needed failed",
+                       reason=FailureReason.TOOL_ERROR, routes=orch_res.unavailable_routes)
+            async for frame in _direct_reply(sources_unavailable_notice(orch_res.unavailable_routes), orch_res.route):
                 yield frame
             async for frame in _debug_frame():
                 yield frame

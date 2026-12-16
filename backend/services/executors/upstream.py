@@ -92,8 +92,10 @@ def format_observations(tasks: List[PlanTask], outputs: Dict[int, Any]) -> str:
         else:
             ctx = extract_upstream_context({task.id: output})
             meta: List[str] = []
-            if isinstance(output, dict) and output.get("status") in ("ACCESS_DENIED", "TOOL_ERROR", "ERROR"):
+            if isinstance(output, dict) and output.get("status") in ("ACCESS_DENIED", "TOOL_ERROR", "ERROR", "SEARCH_UNAVAILABLE"):
                 meta.append(f"status={output['status']}")
+            if isinstance(output, list) and output and all(isinstance(i, WebSearchResult) for i in output):
+                meta.append(f"web_results={len(output)}")
             if ctx.issue_numbers:
                 meta.append(f"issues={ctx.issue_numbers[:10]}")
             if ctx.file_paths:
