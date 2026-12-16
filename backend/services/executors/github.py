@@ -21,7 +21,8 @@ from pydantic import BaseModel
 from backend.core.config import settings
 from backend.models.chat import PlanTask, PlanTaskType
 from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
-from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, render_status
+from backend.services.executors.base import Connector, ConnectorField, EvidenceBook, ExecutorContext, render_status
+from backend.services.integrations.connector_store import connector_store
 from backend.services.integrations.mcp_client import McpServerConfig, McpToolError, open_mcp
 from backend.services.orchestration.llm_service import llm_service
 from backend.services.orchestration.turn_trace import FailureReason
@@ -54,18 +55,61 @@ def github_access_allowed(user: Any) -> Tuple[bool, str]:
     )
 
 
+def github_token() -> str:
+    """Saved on the admin Connectors page, else GITHUB_API_TOKEN from .env."""
+    return str(connector_store.value("github", "token", settings.GITHUB_API_TOKEN)).strip()
+
+
+def github_repo() -> str:
+    """owner/repo every call is pinned to: saved on the Connectors page, else GITHUB_DEFAULT_REPO."""
+    return str(connector_store.value("github", "repo", settings.GITHUB_DEFAULT_REPO)).strip()
+
+
+async def _test_connection() -> Tuple[bool, str]:
+    """One read of the repository's metadata with the token (REST, not MCP: no tool loop)."""
+    import httpx
+
+    token, repo = github_token(), github_repo()
+    if not token or not repo or "/" not in repo:
+        return False, "GitHub is not set up (a token and a repository as owner/repo are needed)."
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                         "User-Agent": "Cortex-Connector-Test"},
+            )
+    except httpx.HTTPError:
+        return False, "GitHub could not be reached."
+    if resp.status_code == 200:
+        data = resp.json()
+        return True, f"Connected to {data.get('full_name', repo)} ({'private' if data.get('private') else 'public'})."
+    return False, {
+        401: "GitHub rejected the token.",
+        403: "The token has no access to this repository (or is rate limited).",
+        404: f"Repository {repo} was not found, or the token cannot see it.",
+    }.get(resp.status_code, f"GitHub returned an error (HTTP {resp.status_code}).")
+
+
 CONNECTORS = (
     Connector(
         name="github",
         label="GitHub",
         route=PlanTaskType.GITHUB_SEARCH,
         description=(
-            "code, issues, pull requests, commits or CI in the connected repository. Put the "
+            "route GITHUB_SEARCH: code, issues, pull requests, commits or CI in the connected repository. Put the "
             "issue/PR number or file path in its field when the user gave one."
         ),
         claims=lambda task: task.type == PlanTaskType.GITHUB_SEARCH,
-        is_configured=lambda: bool(settings.GITHUB_API_TOKEN.strip() and settings.GITHUB_DEFAULT_REPO.strip()),
+        is_configured=lambda: bool(github_token() and github_repo()),
         access=github_access_allowed,
+        fields=(
+            ConnectorField("token", "Access token", secret=True, required=True, env="GITHUB_API_TOKEN",
+                           help="Fine-grained token with read-only access to the repository"),
+            ConnectorField("repo", "Repository", required=True, env="GITHUB_DEFAULT_REPO",
+                           help="owner/repo; every call is pinned to it"),
+        ),
+        test=_test_connection,
     ),
 )
 
@@ -75,7 +119,7 @@ def _server_config() -> McpServerConfig:
         name="GitHub",
         url=settings.GITHUB_MCP_URL,
         headers={
-            "Authorization": f"Bearer {settings.GITHUB_API_TOKEN.strip()}",
+            "Authorization": f"Bearer {github_token()}",
             "X-MCP-Toolsets": settings.GITHUB_MCP_TOOLSETS,
             "X-MCP-Readonly": "true",
         },
@@ -93,7 +137,7 @@ class ToolStep(BaseModel):
 
 def _force_repo(arguments: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
     """Pins owner/repo to the configured repository, whatever the model wrote."""
-    owner, _, repo = settings.GITHUB_DEFAULT_REPO.strip().partition("/")
+    owner, _, repo = github_repo().partition("/")
     props = (schema or {}).get("properties") or {}
     args = dict(arguments)
     if "owner" in props and owner:
@@ -119,7 +163,7 @@ def _step_prompt(task: PlanTask, tools_text: str, steps: List[Dict[str, Any]], r
     ) or "(none yet)"
     return (
         "You are fetching information from one GitHub repository to answer the request below.\n"
-        f"Repository: {settings.GITHUB_DEFAULT_REPO}\n"
+        f"Repository: {github_repo()}\n"
         f"Request: {escape_external_untrusted_content(task.query)}\n"
         f"Known identifiers: {json.dumps(hints) if hints else 'none'}\n\n"
         f"Tools (only these exist; * = required):\n{tools_text}\n\n"
@@ -138,7 +182,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
     if not allowed:
         ctx.trace.warn("github", "GitHub access denied for this user", reason=FailureReason.ACCESS_DENIED)
         return {"status": "ACCESS_DENIED", "message": reason}, []
-    if not settings.GITHUB_API_TOKEN.strip() or not settings.GITHUB_DEFAULT_REPO.strip():
+    if not github_token() or not github_repo():
         ctx.trace.error("github", "GitHub MCP is not configured (GITHUB_API_TOKEN / GITHUB_DEFAULT_REPO)",
                         reason=FailureReason.TOOL_ERROR)
         return {"status": "TOOL_ERROR", "message": "The GitHub connector is not configured."}, []
@@ -193,7 +237,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
 
     for e in errors:
         ctx.trace.warn("github.loop", e)
-    repo = settings.GITHUB_DEFAULT_REPO.strip()
+    repo = github_repo()
     urls: List[str] = []
     for s in steps:
         for url in re.findall(rf"https://github\.com/{re.escape(repo)}/[^\s\"')\]]+", s["result"]):

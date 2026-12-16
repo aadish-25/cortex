@@ -210,6 +210,7 @@ _ROUTE_ACTION_PREFIXES: Dict[PlanTaskType, tuple[str, ...]] = {
     PlanTaskType.GITHUB_SEARCH: ("github_",),
     PlanTaskType.STRUCTURED_LOOKUP: ("sql_", "jira_"),
     PlanTaskType.ADMIN_OPERATION: ("admin_",),
+    PlanTaskType.ACTION_WORKFLOW: ("jira_",),
 }
 
 
@@ -362,7 +363,7 @@ def router_system_prompt() -> str:
     """The router prompt with one line per registered connector (from the executor registry)."""
     from backend.services.executors import CONNECTORS
 
-    lines = [f"- @{c.name} ({c.label}), route {c.route.value}: {c.description}" for c in CONNECTORS.values()]
+    lines = [f"- @{c.name} ({c.label}): {c.description}" for c in CONNECTORS.values()]
     return ROUTER_SYSTEM_PROMPT_TEMPLATE.replace("{connectors}", "\n".join(lines) or "- (none connected)")
 
 

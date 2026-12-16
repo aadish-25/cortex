@@ -34,8 +34,10 @@ from backend.models.memory import (
 )
 from backend.models.query_quality import QueryQualityLog
 from backend.models.email_request import EmailChangeRequest
+from backend.models.connector_setting import ConnectorSetting
 
 __all__ = [
+    "ConnectorSetting",
     "Role",
     "ClearanceLevel",
     "is_clearance_sufficient",

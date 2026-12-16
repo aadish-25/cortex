@@ -44,10 +44,16 @@ def named_in_message(message: str) -> Set[str]:
     }
 
 
+def is_enabled(c: Connector) -> bool:
+    """An admin can switch a connector off on the Connectors page; it is on until then."""
+    from backend.services.integrations.connector_store import connector_store
+    return connector_store.is_enabled(c.name)
+
+
 def mentioned_connectors(message: str) -> Set[str]:
-    """Connectors the turn may use: the ones the current message names (word or @mention).
-    Only the current message counts, never the history."""
-    return named_in_message(message)
+    """Connectors the turn may use: the ones the current message names (word or @mention), unless
+    an admin switched them off. Only the current message counts, never the history."""
+    return {name for name in named_in_message(message) if is_enabled(CONNECTORS[name])}
 
 
 def available_connectors(user: Any) -> List[Dict[str, Any]]:
@@ -58,8 +64,10 @@ def available_connectors(user: Any) -> List[Dict[str, Any]]:
             configured = bool(c.is_configured())
         except Exception:
             configured = False
-        allowed = bool(c.access(user)[0]) if configured else False
-        out.append({"name": c.name, "label": c.label, "configured": configured, "available": configured and allowed})
+        enabled = is_enabled(c)
+        allowed = bool(c.access(user)[0]) if configured and enabled else False
+        out.append({"name": c.name, "label": c.label, "configured": configured, "enabled": enabled,
+                    "available": configured and enabled and allowed})
     return out
 
 
@@ -70,7 +78,7 @@ def connector_facts(user: Any) -> List[str]:
         if c.facts is None:
             continue
         try:
-            if not (c.is_configured() and c.access(user)[0]):
+            if not (is_enabled(c) and c.is_configured() and c.access(user)[0]):
                 continue
             text = (c.facts(user) or "").strip()
         except Exception:

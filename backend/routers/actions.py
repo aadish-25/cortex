@@ -27,7 +27,7 @@ router = APIRouter(prefix="/api/v1/actions", tags=["actions"])
 
 
 class ActionConfirmResponse(BaseModel):
-    ticket_id: uuid.UUID
+    ticket_id: Optional[uuid.UUID] = None
     jira_key: Optional[str] = None
     jira_url: Optional[str] = None
     status: str
@@ -144,6 +144,15 @@ async def confirm_action_draft(
             user=current_user,
             draft_id=draft_id,
         )
+        if ticket is None:
+            # A write on an existing Jira issue (comment, status change): done, no ticket record.
+            return ActionConfirmResponse(
+                jira_key=draft_resp.jira_key,
+                jira_url=draft_resp.jira_url,
+                status="DONE",
+                message=f"Done: {draft_resp.title}.",
+                draft=draft_resp,
+            )
         confirm_msg = (
             f"Your ticket has been successfully raised. Please note that your ticket ID is {ticket.jira_key}."
             if ticket.jira_key

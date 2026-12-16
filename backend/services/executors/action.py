@@ -7,7 +7,42 @@ from backend.services.executors.base import EvidenceBook, ExecutorContext
 from backend.services.orchestration.turn_trace import FailureReason
 
 
+async def _draft_issue_write(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
+    """A comment or status change on an existing Jira issue: a draft card; nothing runs until the
+    user confirms it."""
+    from backend.services.executors.jira import fill_args
+    from backend.services.integrations.jira_tools import JiraToolError
+    from backend.services.orchestration.action_engine import ActionError, action_engine
+
+    name = task.tool_action.value
+    try:
+        args = await fill_args(name, task)
+        if name == "jira_add_comment":
+            title, description = f"Comment on {args.issue_key}", args.body
+        else:
+            title, description = f"Move {args.issue_key} to {args.to_status}", f"Change the status of {args.issue_key} to '{args.to_status}'."
+        draft = await action_engine.create_tool_draft(ctx.session, ctx.user, name, args.model_dump(), title, description)
+    except (JiraToolError, ActionError, ValueError) as exc:
+        ctx.trace.warn("action.draft", "Jira change could not be drafted", reason=FailureReason.TOOL_ERROR, error=type(exc).__name__)
+        return {"status": "ACTION_REFUSED", "action": task.query, "message": str(exc)}, []
+    ctx.trace.ok("action.draft", f"Draft ready: {draft.title}")
+    return {
+        "status": "ACTION_DRAFT_PENDING",
+        "action": task.query,
+        "draft": draft.model_dump(mode="json"),
+        "draft_id": str(draft.draft_id),
+        "ttl_seconds_remaining": draft.ttl_seconds_remaining,
+        "project_key": draft.project_key,
+        "department": draft.department,
+        "message": f"Prepared a Jira change for review: {draft.title}. It runs only when the user confirms the card.",
+    }, []
+
+
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
+    from backend.services.executors.jira import JIRA_ISSUE_WRITE_ACTIONS
+
+    if task.tool_action in JIRA_ISSUE_WRITE_ACTIONS:
+        return await _draft_issue_write(task, ctx)
     upstream = ctx.upstream
     derived_ctx = " | ".join(upstream.summaries) if upstream.summaries else ""
     upstream_entities = upstream.model_dump(exclude={"raw_tasks"})

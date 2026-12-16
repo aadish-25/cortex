@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from backend.core.config import settings
+from backend.services.integrations.connector_store import connector_store
 from backend.core.logging_config import is_test_environment
 from backend.core.rate_limiter import rate_limiter
 from backend.models.enums import Role, TicketPriority, TicketTaxonomy
@@ -37,6 +38,33 @@ DEPARTMENT_PROJECT_MAP: Dict[str, str] = {
     "billing": "FNA",
     "finops": "FNA",
 }
+
+class JiraHTTPError(RuntimeError):
+    """Jira answered with an error status. `kind` is what the user/admin is told."""
+
+    def __init__(self, status: int, path: str, body: str = ""):
+        self.status = status
+        self.kind = jira_failure_kind(status)
+        # The body stays in the text because create_issue retries on field names in it; show users
+        # JIRA_FAILURE_MESSAGES[kind], never str(exc).
+        super().__init__(f"Jira API call to {path} failed (HTTP {status}): {body}")
+
+
+JIRA_FAILURE_MESSAGES: Dict[str, str] = {
+    "AUTH_FAILED": "Jira rejected the credentials (check the email and API token).",
+    "FORBIDDEN": "The Jira account has no permission for this.",
+    "NOT_FOUND": "Jira could not find that project, issue or transition.",
+    "RATE_LIMITED": "Jira is rate limiting requests; try again in a minute.",
+    "BAD_REQUEST": "Jira rejected the request (a field or value is not valid there).",
+    "NOT_CONFIGURED": "Jira is not set up (base URL, email and API token are needed).",
+    "UNREACHABLE": "Jira could not be reached.",
+    "ERROR": "Jira returned an error.",
+}
+
+
+def jira_failure_kind(status: int) -> str:
+    return {400: "BAD_REQUEST", 401: "AUTH_FAILED", 403: "FORBIDDEN", 404: "NOT_FOUND", 429: "RATE_LIMITED"}.get(status, "ERROR")
+
 
 # Jira Cloud Standard Priority Names
 JIRA_PRIORITY_MAP: Dict[TicketPriority, str] = {
@@ -159,14 +187,44 @@ class JiraService:
         email: Optional[str] = None,
         token: Optional[str] = None,
     ) -> None:
-        self.base_url = (base_url or settings.JIRA_BASE_URL).rstrip("/")
-        self.email = (email or settings.JIRA_API_EMAIL).strip()
-        self.token = (token or settings.JIRA_API_TOKEN).strip()
-        self._auth_header: Optional[str] = None
+        # Explicit arguments (tests) win; otherwise settings saved on the admin Connectors page,
+        # then .env (see connector_store).
+        self._base_url_override = base_url
+        self._email_override = email
+        self._token_override = token
 
-        if self.email and self.token:
-            auth_bytes = f"{self.email}:{self.token}".encode("utf-8")
-            self._auth_header = f"Basic {base64.b64encode(auth_bytes).decode('utf-8')}"
+    @property
+    def base_url(self) -> str:
+        if self._base_url_override is not None:
+            return self._base_url_override.rstrip("/")
+        return str(connector_store.value("jira", "base_url", settings.JIRA_BASE_URL)).strip().rstrip("/")
+
+    @property
+    def email(self) -> str:
+        if self._email_override is not None:
+            return self._email_override.strip()
+        return str(connector_store.value("jira", "email", settings.JIRA_API_EMAIL)).strip()
+
+    @property
+    def token(self) -> str:
+        if self._token_override is not None:
+            return self._token_override.strip()
+        return str(connector_store.value("jira", "api_token", settings.JIRA_API_TOKEN)).strip()
+
+    @property
+    def _auth_header(self) -> Optional[str]:
+        email, token = self.email, self.token
+        if not (email and token):
+            return None
+        return f"Basic {base64.b64encode(f'{email}:{token}'.encode('utf-8')).decode('utf-8')}"
+
+    @property
+    def project_map(self) -> Dict[str, str]:
+        """Department -> Jira space. A map saved on the Connectors page replaces the built-in one."""
+        saved = connector_store.value("jira", "project_map", None)
+        if isinstance(saved, dict) and saved:
+            return {str(k).strip().lower(): str(v).strip().upper() for k, v in saved.items() if k and v}
+        return DEPARTMENT_PROJECT_MAP
 
     @property
     def is_configured(self) -> bool:
@@ -184,9 +242,9 @@ class JiraService:
     def resolve_project_key(self, department: Optional[str]) -> str:
         """Resolves target Jira project key from department name."""
         if not department:
-            return settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
+            return self.default_project_key
         dept_norm = department.strip().lower()
-        return DEPARTMENT_PROJECT_MAP.get(dept_norm, settings.JIRA_DEFAULT_PROJECT_KEY or "ENG")
+        return self.project_map.get(dept_norm, self.default_project_key)
 
     def project_for_department(self, department: Optional[str]) -> Optional[str]:
         """The Jira space mapped to a department, or None when none is ("Finance department" -> FNA).
@@ -197,20 +255,22 @@ class JiraService:
         dept_norm = (department or "").strip().lower()
         if not dept_norm:
             return None
-        if dept_norm in DEPARTMENT_PROJECT_MAP:
-            return DEPARTMENT_PROJECT_MAP[dept_norm]
+        mapping = self.project_map
+        if dept_norm in mapping:
+            return mapping[dept_norm]
         # A department written with extra words ("finance team"): one word naming a mapped department.
-        keys = {DEPARTMENT_PROJECT_MAP[w] for w in re.split(r"[^a-z]+", dept_norm) if w in DEPARTMENT_PROJECT_MAP}
+        keys = {mapping[w] for w in re.split(r"[^a-z]+", dept_norm) if w in mapping}
         return keys.pop() if len(keys) == 1 else None
 
     @property
     def default_project_key(self) -> str:
-        return settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
+        saved = str(connector_store.value("jira", "default_project", "") or "").strip().upper()
+        return saved or settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
 
     def configured_spaces(self) -> List[Dict[str, Any]]:
         """The spaces Cortex files tickets into, from the department map: key -> departments."""
         spaces: Dict[str, List[str]] = {}
-        for dept, key in DEPARTMENT_PROJECT_MAP.items():
+        for dept, key in self.project_map.items():
             spaces.setdefault(key, []).append(dept)
         default = self.default_project_key
         spaces.setdefault(default, [])
@@ -313,11 +373,12 @@ class JiraService:
 
                     if resp.status_code in (200, 201):
                         return resp.json()
+                    if resp.status_code == 204:
+                        return {}
 
                     # Handle 400 or other errors
-                    error_text = resp.text
-                    logger.error("Jira API error (HTTP %d): %s", resp.status_code, error_text)
-                    raise RuntimeError(f"Jira API call to {path} failed (HTTP {resp.status_code}): {error_text}")
+                    logger.error("Jira API error (HTTP %d) on %s: %s", resp.status_code, path, resp.text[:500])
+                    raise JiraHTTPError(resp.status_code, path, resp.text)
 
             except httpx.RequestError as exc:
                 logger.warning("HTTP connection error communicating with Jira: %s. Attempt %d/%d", exc, attempt + 1, max_retries)
@@ -557,15 +618,14 @@ class JiraService:
             }
         return await self._make_request("GET", f"/rest/api/3/issue/{issue_key_or_id}")
 
-    @staticmethod
-    def can_read_project(user: Any, project_key: str) -> bool:
+    def can_read_project(self, user: Any, project_key: str) -> bool:
         """
         Fail-closed read check: admins read everything; anyone else only reads the Jira project
         mapped to their own department. A project with no department mapping is denied.
         """
         if getattr(user, "role", None) == Role.ADMIN:
             return True
-        user_project = DEPARTMENT_PROJECT_MAP.get((getattr(user, "department", "") or "").strip().lower())
+        user_project = self.project_map.get((getattr(user, "department", "") or "").strip().lower())
         return bool(user_project) and user_project == (project_key or "").strip().upper()
 
     async def get_issue_details(self, issue_key_or_id: str, user: Any) -> Dict[str, Any]:

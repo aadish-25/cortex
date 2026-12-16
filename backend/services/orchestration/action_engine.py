@@ -215,6 +215,92 @@ class ActionEngine:
 
         return self._to_response(draft)
 
+    async def create_tool_draft(
+        self,
+        session: AsyncSession,
+        user: User,
+        tool_name: str,
+        args: Dict[str, Any],
+        title: str,
+        description: str,
+    ) -> ActionDraftResponse:
+        """A draft for a write tool on an existing Jira issue (comment, status change). Nothing runs
+        until the user confirms it; confirm_draft then calls the tool with exactly these arguments."""
+        from backend.services.integrations.jira_tools import JIRA_TOOLS
+
+        tool = JIRA_TOOLS.get(tool_name)
+        if tool is None or tool.kind != "write" or tool.run is None:
+            raise ActionError(f"'{tool_name}' is not a write tool that can be drafted.")
+        tool.args(**args)  # validate now, not at confirm time
+        project_key = str(args.get("issue_key") or "").split("-", 1)[0].upper()
+        if not jira_service.can_read_project(user, project_key):
+            raise DraftAccessDeniedError(f"You do not have permission to use Jira space {project_key}.")
+        department = next((d.title() for d, k in jira_service.project_map.items() if k == project_key), project_key)
+        now = datetime.now(timezone.utc)
+        payload = ActionDraftPayload(
+            department=department,
+            project_key=project_key,
+            title=title,
+            description=description,
+            domain_fields=dict(args),
+            status=ActionDraftStatus.PENDING,
+        )
+        draft = ActionDraft(
+            user_id=user.id,
+            action_type=tool_name.upper(),
+            payload=payload.model_dump_json(),
+            expires_at=now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES),
+            is_committed=False,
+            created_at=now,
+        )
+        session.add(draft)
+        session.add(AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CREATED",
+            category=AuditCategory.WORKFLOW,
+            status_code=201,
+            details=json.dumps({"draft_id": str(draft.id), "action": tool_name, "project_key": project_key,
+                                "issue_key": args.get("issue_key")}),
+            created_at=now,
+        ))
+        await session.commit()
+        await session.refresh(draft)
+        return self._to_response(draft)
+
+    async def _confirm_tool_draft(self, session: AsyncSession, user: User, draft: ActionDraft) -> ActionDraftResponse:
+        """Runs a confirmed write tool once. A failure leaves the draft pending so the user can retry."""
+        from backend.services.integrations.jira_tools import JIRA_TOOLS, JiraToolError
+
+        payload = draft.parsed_payload
+        tool = JIRA_TOOLS.get(draft.action_type.lower())
+        if tool is None or tool.run is None:
+            raise ActionError(f"Unknown action '{draft.action_type}'.")
+        args = dict(payload.domain_fields)
+        if "body" in tool.args.model_fields and payload.description.strip():
+            args["body"] = payload.description  # the user may have edited the comment on the card
+        try:
+            result = await tool.run(tool.args(**{k: v for k, v in args.items() if k in tool.args.model_fields}), user)
+        except JiraToolError as exc:
+            raise ActionError(str(exc)) from exc
+        now = datetime.now(timezone.utc)
+        draft.is_committed = True
+        payload.status = ActionDraftStatus.CONFIRMED
+        payload.jira_key = result.get("issue_key")
+        payload.jira_url = result.get("url")
+        draft.set_payload(payload)
+        session.add(draft)
+        session.add(AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CONFIRMED",
+            category=AuditCategory.WORKFLOW,
+            status_code=200,
+            details=json.dumps({"draft_id": str(draft.id), "action": tool.name, "issue_key": result.get("issue_key")}),
+            created_at=now,
+        ))
+        await session.commit()
+        await session.refresh(draft)
+        return self._to_response(draft)
+
     async def get_draft(
         self,
         session: AsyncSession,
@@ -276,8 +362,9 @@ class ActionEngine:
             payload.priority = priority
         if department is not None and department.strip():
             payload.department = department.strip()
-            # The space follows the department; before, the draft kept its old space.
-            payload.project_key, payload.routing_note = _space_for(payload.department)
+            if draft.action_type == "RAISE_TICKET":
+                # The space follows the department; before, the draft kept its old space.
+                payload.project_key, payload.routing_note = _space_for(payload.department)
         if domain_fields is not None:
             payload.domain_fields.update(domain_fields)
 
@@ -293,9 +380,10 @@ class ActionEngine:
         session: AsyncSession,
         user: User,
         draft_id: uuid.UUID,
-    ) -> Tuple[Ticket, ActionDraftResponse]:
+    ) -> Tuple[Optional[Ticket], ActionDraftResponse]:
         """
-        Confirms an ActionDraft with row-level locking and two-phase commit:
+        Confirms an ActionDraft. A write-tool draft (comment, status change) runs its tool and
+        returns no Ticket; a ticket draft follows the steps below. with row-level locking and two-phase commit:
           - Locks draft row via SELECT ... FOR UPDATE to serialize concurrent confirms
           - Rejects double-confirm while status == CONFIRMING; returns existing Ticket if committed
           - Enforces strict 15-minute TTL (throws DraftExpiredError if expired)
@@ -316,6 +404,14 @@ class ActionEngine:
         payload_check = draft.parsed_payload
         if payload_check.status == ActionDraftStatus.CONFIRMING:
             raise ActionError("Action draft is already being confirmed by a concurrent request. Please wait.")
+
+        if draft.action_type != "RAISE_TICKET":
+            if draft.is_committed:
+                return None, self._to_response(draft)
+            expires_at = draft.expires_at if draft.expires_at.tzinfo else draft.expires_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > expires_at:
+                raise DraftExpiredError(f"Action draft {draft_id} has expired. Please ask again.")
+            return None, await self._confirm_tool_draft(session, user, draft)
 
         # 1. Idempotency Check: if already committed, return the existing ticket
         if draft.is_committed:

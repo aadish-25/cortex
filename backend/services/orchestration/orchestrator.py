@@ -207,6 +207,10 @@ async def orchestrate_turn(
         if on_step is not None:
             await on_step({"stage": stage, "message": message})
 
+    # Connector settings saved on the admin page (cheap; reloads at most every few seconds).
+    from backend.services.integrations.connector_store import connector_store
+    await connector_store.refresh()
+
     # 1. Route
     await emit("routing", "Understanding your message")
     t0 = time.perf_counter()

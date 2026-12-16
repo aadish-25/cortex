@@ -17,7 +17,7 @@ The orchestrator only knows the registry in executors/__init__.py, never the exe
 """
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,18 @@ class ExecutorContext:
 
 
 @dataclass(frozen=True)
+class ConnectorField:
+    """One setting an admin can enter for a connector on the Connectors page."""
+    key: str                    # stored under this name: connector_store.value(connector, key)
+    label: str
+    secret: bool = False        # encrypted at rest, write-only (never sent back to the browser)
+    required: bool = False
+    kind: str = "text"          # text | url | json (json: a mapping such as department -> space)
+    env: Optional[str] = None   # the .env setting used when nothing is saved
+    help: str = ""
+
+
+@dataclass(frozen=True)
 class Connector:
     """An outside tool the user turns on by naming it in the message ("drive", "@drive")."""
     name: str                # the mention, lowercase: "drive" -> "@drive"
@@ -59,6 +71,10 @@ class Connector:
     # Facts about this connector for one user ("Jira spaces: ENG for engineering ..."), shown to the
     # model when the user asks what Cortex can do or reach. No network call; None = nothing to add.
     facts: Optional[Callable[[Any], str]] = None
+    # What the Connectors page shows and saves. Adding a connector = one descriptor like this.
+    fields: Tuple[ConnectorField, ...] = ()
+    # One harmless read call: (ok, message for the admin). Never returns or logs a secret.
+    test: Optional[Callable[[], Awaitable[Tuple[bool, str]]]] = None
 
 
 @dataclass

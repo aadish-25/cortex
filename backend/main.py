@@ -94,7 +94,7 @@ async def health_check():
 
 
 # Register Routers
-from backend.routers import actions, admin, auth, chat, documents, memories, users
+from backend.routers import actions, admin, auth, chat, connectors, documents, memories, users
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(documents.router)
@@ -102,3 +102,4 @@ app.include_router(actions.router)
 app.include_router(chat.router)
 app.include_router(memories.router)
 app.include_router(admin.router)
+app.include_router(connectors.router)

@@ -549,6 +549,7 @@ class ConnectorInfo(BaseModel):
     name: str
     label: str
     configured: bool
+    enabled: bool = True
     available: bool
 
 
@@ -559,7 +560,9 @@ async def list_connectors(
     """Connectors the chat box may offer as @mentions. `available` = set up and allowed for this user;
     the UI offers and highlights only those. No credential or setting value is returned."""
     from backend.services.executors import available_connectors
+    from backend.services.integrations.connector_store import connector_store
 
+    await connector_store.refresh()
     return [ConnectorInfo(**item) for item in available_connectors(current_user)]
 
 

@@ -7,7 +7,7 @@ import re
 from typing import Any, List
 
 from backend.models.chat import PlanTask, PlanTaskType, ToolAction
-from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, relevant_excerpt, render_status
+from backend.services.executors.base import Connector, ConnectorField, EvidenceBook, ExecutorContext, relevant_excerpt, render_status
 from backend.services.orchestration.turn_trace import FailureReason
 from backend.services.orchestration.web_search_service import escape_external_untrusted_content
 
@@ -22,13 +22,23 @@ def _drive_service():
     return google_drive_service
 
 
+async def _test_connection() -> tuple[bool, str]:
+    svc = _drive_service()
+    if not svc.is_configured:
+        return False, "Google Drive is not set up (an API key or OAuth token is needed)."
+    result = await svc.search_files(query="", page_size=1)
+    if result.get("status") not in (None, "SUCCESS"):
+        return False, "Google Drive returned an error; check the key and the folder id."
+    return True, "Connected. The Drive folder can be listed."
+
+
 CONNECTORS = (
     Connector(
         name="drive",
         label="Google Drive",
         route=PlanTaskType.DRIVE_SEARCH,
         description=(
-            "files in the connected Google Drive folder. tool_action drive_list (list files), "
+            "route DRIVE_SEARCH: files in the connected Google Drive folder. tool_action drive_list (list files), "
             "drive_search (find files by name), or drive_read_file (open a file and read its text; put "
             "the file name in file_name when known). Use drive_read_file whenever the user asks what a "
             "file says, not only where it is."
@@ -36,6 +46,15 @@ CONNECTORS = (
         claims=lambda task: task.type == PlanTaskType.DRIVE_SEARCH,
         is_configured=lambda: _drive_service().is_configured,
         access=lambda user: _drive_service().authorize_access(user),
+        fields=(
+            ConnectorField("api_key", "API key", secret=True, env="GOOGLE_DRIVE_API_KEY",
+                           help="Google API key with the Drive API enabled (or an OAuth token below)"),
+            ConnectorField("oauth_token", "OAuth access token", secret=True,
+                           help="Optional; used instead of the API key when set"),
+            ConnectorField("root_folder_id", "Folder id", env="GOOGLE_DRIVE_ROOT_FOLDER_ID",
+                           help="The shared folder Cortex searches"),
+        ),
+        test=_test_connection,
     ),
 )
 
