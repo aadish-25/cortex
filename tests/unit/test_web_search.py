@@ -124,7 +124,7 @@ async def test_web_follow_up_gets_seeds_web_replan_and_saves_sources():
                     evidence={"web": [{"title": "Mouse list", "url": "https://example.com/mice", "snippet": "G203"}]}),
     ]
     plan = ExecutionPlan(original_query="gimme details",
-                         tasks=[PlanTask(id=1, type=PlanTaskType.DIRECT_CHAT, query="mouse details")])
+                         tasks=[PlanTask(id=1, type=PlanTaskType.GENERAL_KNOWLEDGE, query="mouse details")])
     seen = {}
 
     async def fake_run(task, ctx):

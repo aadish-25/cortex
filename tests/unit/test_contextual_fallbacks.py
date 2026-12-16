@@ -15,7 +15,7 @@ def test_fallback_disambiguation():
         tasks=[
             PlanTask(
                 id=1,
-                type=PlanTaskType.DIRECT_CHAT,
+                type=PlanTaskType.GENERAL_KNOWLEDGE,
                 query="I couldn't get your message, do you mean GitHub issues or do you mean something else?",
             )
         ],

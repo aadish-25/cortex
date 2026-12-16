@@ -92,7 +92,7 @@ class PlanTaskType(str, Enum):
     GITHUB_SEARCH = "GITHUB_SEARCH"        # Read-only code, PRs, issues (Phase 6)
     DRIVE_SEARCH = "DRIVE_SEARCH"          # Read-only Shared Drive & Docs (Phase 6)
     ADMIN_OPERATION = "ADMIN_OPERATION"    # Privileged operational inspection/reindex tools
-    DIRECT_CHAT = "DIRECT_CHAT"            # Chit-chat, greetings, clarifications
+    GENERAL_KNOWLEDGE = "GENERAL_KNOWLEDGE"  # No lookup: general knowledge, small talk, clarifications
 
 
 class ToolAction(str, Enum):

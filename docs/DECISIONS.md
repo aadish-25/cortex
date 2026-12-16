@@ -269,7 +269,7 @@ User creation, role assignment, department allocation, and clearance modificatio
 
 Enterprise users regularly submit compound requests combining disparate tasks (e.g. *"Show my open tickets, summarize the maternity leave policy, and check the latest PF amendments online"*).
 - **No Hardcoded Delimiters**: Explicitly rejected brittle delimiter matching (splitting on comma, semicolon, or vertical bar).
-- **Pure Semantic Decomposition**: The Query Planner LLM semantically evaluates the prompt into discrete, typed sub-tasks (`INTERNAL_SEARCH`, `WEB_SEARCH`, `STRUCTURED_LOOKUP`, `ACTION_WORKFLOW`, `DIRECT_CHAT`) with explicit `depends_on` topological dependencies.
+- **Pure Semantic Decomposition**: The Query Planner LLM semantically evaluates the prompt into discrete, typed sub-tasks (`INTERNAL_SEARCH`, `WEB_SEARCH`, `STRUCTURED_LOOKUP`, `ACTION_WORKFLOW`, `GENERAL_KNOWLEDGE`, formerly `DIRECT_CHAT`) with explicit `depends_on` topological dependencies.
 - **Topological DAG Execution**: Independent tasks execute concurrently via `asyncio.gather`; dependent tasks consume preceding outputs in a strict, isolated context.
 
 ---
@@ -448,7 +448,7 @@ External Jira issue creation uses database locking (`with_for_update`), tagged i
 ## D44 — Bounded Iterative Plan–Execute–Reflect DAG
 
 - **Bounded Multi-Round Execution**: `dag_orchestrator.py` upgrades single-shot DAG execution to a bounded iterative loop (`MAX_DAG_ROUNDS = 3`, `MAX_TOTAL_TASKS = 8`). After running a round's topological layers, completed observations are formatted into `<tool_observation>` envelopes and evaluated before moving to synthesis.
-- **Zero-Cost Fast Path**: `_should_reflect_after_round` short-circuits with zero extra LLM calls on `DIRECT_CHAT`, `ADMIN_OPERATION`, `ACTION_DRAFT_PENDING`, or `HIGH`-confidence `INTERNAL_RAG` responses with `>= 2` grounded chunks.
+- **Zero-Cost Fast Path**: `_should_reflect_after_round` short-circuits with zero extra LLM calls on `GENERAL_KNOWLEDGE` (formerly `DIRECT_CHAT`), `ADMIN_OPERATION`, `ACTION_DRAFT_PENDING`, or `HIGH`-confidence `INTERNAL_RAG` responses with `>= 2` grounded chunks.
 - **Planner Reflection & Safety Guards**: `plan_followup_round` in `query_planner.py` proposes follow-up tasks (`LLMFollowupPlan`), remaps `depends_on` references, deduplicates calls via `task_signature`, filters out unpermitted tools via RBAC, and blocks late `ACTION_WORKFLOW` injection.
 - **Live Streaming & Trace Visibility**: `chat_service.py` streams step updates live over an `asyncio.Queue` via `on_step`, while `build_dag_trace` and `DagVisualizerModal.tsx` surface `rounds_executed` and `reflection_notes`.
 - **Single-Issue GitHub & Jira Readers**: `ToolAction.GITHUB_GET_ISSUE` (`github_service.get_issue`) and `ToolAction.JIRA_GET_ISSUE` (`jira_service.get_issue_details` with ADF-to-text extraction and department/Admin RBAC in `dag_orchestrator.py`) enable multi-hop cross-reference resolution across repositories and Jira Cloud tickets.

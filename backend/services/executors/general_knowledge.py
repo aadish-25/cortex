@@ -1,4 +1,5 @@
-"""DIRECT_CHAT: general knowledge, questions about Cortex or the conversation, and clarifications.
+"""GENERAL_KNOWLEDGE: the no-lookup route. General knowledge, small talk (hi, thanks, bye),
+questions about Cortex or the conversation, and clarification questions.
 No lookup: it hands synthesis a short note on what Cortex can do for this user."""
 from typing import Any, List
 
@@ -9,7 +10,7 @@ from backend.services.executors.base import EvidenceBook, ExecutorContext
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
     if task.needs_clarification and task.clarification_question:
         return (
-            "DIRECT_CHAT_CONTEXT:\n"
+            "GENERAL_KNOWLEDGE_CONTEXT:\n"
             f"Clarification Request: {task.clarification_question}\n"
             "Ask the user this clarification question directly and concisely."
         ), []
@@ -31,11 +32,11 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
     facts_block = ("\nConnected tool facts (true for this user; answer questions about tools and access from these):\n"
                    + "\n".join(facts)) if facts else ""
     return (
-        "DIRECT_CHAT_CONTEXT:\n"
+        "GENERAL_KNOWLEDGE_CONTEXT:\n"
         "Cortex can do the following for this user:\n"
         + "\n".join(capabilities)
         + facts_block
-        + "\nAnswer the user's message naturally and briefly. Never claim a tool, space or access that is not listed here."
+        + "\nAnswer the user's message naturally and briefly (a greeting or thanks gets one short, friendly sentence). Never claim a tool, space or access that is not listed here."
     ), []
 
 

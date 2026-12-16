@@ -1,12 +1,14 @@
 """Orchestrator: runs one chat turn's work, from routing to the evidence synthesis will read.
 
     message ─► router (1 LLM call: understand + plan parts)
-                 ├─ small talk ─► the router's own reply, done
+                 ├─ refusal ─► the router's stated reason, done
                  └─ parts ─► executors (parallel; a part with depends_on waits for its inputs)
                                └─► results point at something not fetched yet?
                                       yes ─► router.replan with the results ─► run new parts
-                                      (at most 2 extra rounds, 8 parts in total)
-                               └─► evidence + confidence for synthesis
+                                      (at most 2 extra rounds, MAX_PARTS_PER_TURN parts in total)
+                               └─► evidence + confidence (+ leftover queries) for synthesis
+
+Small talk is a normal GENERAL_KNOWLEDGE part: it runs and is answered by synthesis like any other.
 
 The router decides what to do; the orchestrator does it and owns everything that needs results or
 rules: running and waiting, RBAC and step limits, the replan loop, confidence from evidence,
@@ -27,6 +29,7 @@ from backend.models.user import User
 from backend.services.executors import ExecutorContext, render_evidence, run_part
 from backend.services.executors.upstream import extract_upstream_context, format_observations
 from backend.services.orchestration.router import (
+    MAX_PARTS_PER_TURN,
     RouterUnavailableError,
     part_signature,
     replan,
@@ -40,7 +43,9 @@ from backend.services.retrieval.retrieval_service import SearchResult
 logger = logging.getLogger(__name__)
 
 MAX_EXTRA_ROUNDS = 2
-MAX_TOTAL_PARTS = 8
+# One ceiling for the whole turn, shared with the router: first-round parts plus replan parts.
+# When the router already planned the full ceiling, replan adds nothing.
+MAX_TOTAL_PARTS = MAX_PARTS_PER_TURN
 MAX_NEW_PARTS_PER_ROUND = 3
 
 # Rounds that used one of these routes get a replan check; chat, tickets and plain SQL do not.
@@ -66,7 +71,7 @@ class OrchestratorResponse:
     reranker_scores: List[float] = field(default_factory=list)
     top_reranker_score: Optional[float] = None
     reranker_model: Optional[str] = None
-    # Small talk: the router's own reply. When set, there is nothing to synthesize.
+    # Only a refusal sets this: the router's stated reason, shown word for word with no synthesis.
     direct_reply: Optional[str] = None
     # Routes that produced this answer, e.g. "INTERNAL_RAG" or "INTERNAL_RAG+STRUCTURED_LOOKUP".
     route: str = ""
@@ -78,6 +83,9 @@ class OrchestratorResponse:
     unavailable_routes: List[str] = field(default_factory=list)
     # Every part failed and there is no draft: nothing for synthesis to work from.
     sources_unavailable: bool = False
+    # Questions past MAX_PARTS_PER_TURN (router-written queries). Not run: the answer lists them and
+    # asks the user to send them again.
+    leftover_queries: List[str] = field(default_factory=list)
 
 
 def _step_message(task: PlanTask) -> tuple[str, str]:
@@ -98,7 +106,7 @@ def _step_message(task: PlanTask) -> tuple[str, str]:
         return "action_workflow", "Preparing a ticket draft"
     if task.type == PlanTaskType.ADMIN_OPERATION:
         return "admin_operation", "Running an admin check"
-    return "direct_chat", "Thinking it over"
+    return "general_knowledge", "Thinking it over"
 
 
 def _referenced_answer(history: List[ChatMessage], refers_to_turn: int) -> Optional[ChatMessage]:
@@ -124,7 +132,7 @@ def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], ela
     if elaborate and not has_rag:
         # "explain in detail" after a document answer must not drift into general chat.
         for i, t in enumerate(plan.tasks):
-            if t.type == PlanTaskType.DIRECT_CHAT and not t.needs_clarification:
+            if t.type == PlanTaskType.GENERAL_KNOWLEDGE and not t.needs_clarification:
                 plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.INTERNAL_RAG})
                 has_rag = True
                 trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
@@ -143,7 +151,7 @@ def _web_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elabo
     has_web = any(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks)
     if elaborate and not has_web:
         for i, t in enumerate(plan.tasks):
-            if t.type == PlanTaskType.DIRECT_CHAT and not t.needs_clarification:
+            if t.type == PlanTaskType.GENERAL_KNOWLEDGE and not t.needs_clarification:
                 plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.EXTERNAL_WEB})
                 has_web = True
                 trace.ok("orchestrator.follow_up", "Kept the follow-up on web search (earlier answer used web sources)")
@@ -226,10 +234,11 @@ async def orchestrate_turn(
     plan = routed.plan
     trace.ok(
         "router",
-        "Small talk: router replied directly" if routed.reply else f"{len(plan.tasks)} part(s)",
+        f"{len(plan.tasks)} part(s)",
         ms=round((time.perf_counter() - t0) * 1000.0, 1),
         parts=[{"id": t.id, "route": t.type.value, "query": t.query, "depends_on": t.depends_on or None}
-               for t in plan.tasks] if not routed.reply else None,
+               for t in plan.tasks],
+        leftover_queries=routed.leftover_queries or None,
         refers_to_turn=routed.refers_to_turn or None,
         elaborate=routed.elaborate or None,
         clarification=next((t.clarification_question for t in plan.tasks if t.needs_clarification), None),
@@ -253,14 +262,6 @@ async def orchestrate_turn(
             final_response="",
             direct_reply=routed.plan.tasks[0].clarification_question,
             route="REFUSED",
-        )
-
-    if routed.reply:
-        return OrchestratorResponse(
-            plan=plan,
-            final_response="",
-            direct_reply=routed.reply,
-            route="SMALL_TALK",
         )
 
     referenced = _referenced_answer(history, routed.refers_to_turn)
@@ -426,4 +427,5 @@ async def orchestrate_turn(
         elaborated=bool(seed_chunk_ids),
         unavailable_routes=unavailable,
         sources_unavailable=sources_unavailable,
+        leftover_queries=list(routed.leftover_queries),
     )

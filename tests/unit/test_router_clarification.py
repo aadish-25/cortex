@@ -8,7 +8,7 @@ from backend.services.orchestration import router
 from backend.services.orchestration.router import RouterDecision, RouterPart, route_message
 
 
-def _part(route=PlanTaskType.DIRECT_CHAT, query="suggest mouses under 2000"):
+def _part(route=PlanTaskType.GENERAL_KNOWLEDGE, query="suggest mouses under 2000"):
     return RouterPart(id=1, route=route, query=query)
 
 
@@ -24,7 +24,7 @@ async def test_echoed_refusal_with_a_part_is_planned_not_refused():
     decision = RouterDecision(parts=[_part()], clarification_question=router.ROUTER_REFUSAL_MESSAGE)
     result, gen = await _route([decision])
     assert result.refused is False
-    assert result.plan.tasks[0].type == PlanTaskType.DIRECT_CHAT
+    assert result.plan.tasks[0].type == PlanTaskType.GENERAL_KNOWLEDGE
     assert result.plan.tasks[0].needs_clarification is False
     assert gen.await_count == 1
 

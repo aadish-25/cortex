@@ -68,11 +68,11 @@ flowchart TD
 
 | Field | Meaning |
 |---|---|
-| `reply` | Set only for small talk ("thanks", "hi"). Sent as the answer; nothing else runs. |
-| `parts` | 1 to 3 lookups. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file) and `depends_on`. |
+| `parts` | One per separate need in the message. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file) and `depends_on`. Small talk ("thanks", "hi") is a normal part on the no-lookup `GENERAL_KNOWLEDGE` route; the router never writes answer text. A turn runs at most 10 parts; any past that are not dropped: the answer lists them and asks the user to send them again. |
 | `refers_to_turn`, `elaborate` | The user is asking about an earlier answer ("explain that in detail"). The orchestrator reuses that answer's saved evidence chunks instead of starting cold. |
 | `clarification_question` | The question is too vague to look up. |
 | `requests_approval_bypass` | The user asked to skip ticket approval. Code blocks the ticket draft. |
+| `declined`, `decline_reason` | The router's only short-circuit: an injection attempt, an approval bypass with nothing else to do, or a clearly out-of-scope ask ("build me a React app"). The reason is shown as the answer; nothing else runs. |
 
 Compound questions are split only when the topics are unrelated ("what is A, and what is
 gravity?"). Same-topic questions stay one part ("what is A and how does it help us?"), and a part
@@ -82,7 +82,7 @@ that needs another's result waits for it through `depends_on`.
 reads short summaries of what came back and may add up to 3 more parts, for example: internal
 search finds "the rollout plan is in the Q3 Drive folder", so the next round reads that Drive file.
 It never repeats a part it already ran, cannot start actions, and stops after 2 extra rounds or
-8 parts in total. A pending ticket draft skips the loop.
+10 parts in total (the same per-turn ceiling as the router's first round). A pending ticket draft skips the loop.
 
 **What the orchestrator owns** (code, not the LLM):
 

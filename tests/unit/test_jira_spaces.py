@@ -1,5 +1,5 @@
 """Ticket department and Jira space choice, the Jira space list, connector facts in chat context,
-and the router never answering a fact through its small-talk reply. No real Jira call is made."""
+and the router having no way to write answer text itself. No real Jira call is made."""
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -139,23 +139,27 @@ async def test_jira_spaces_kept_with_a_mention_and_moved_without():
 
 
 @pytest.mark.asyncio
-async def test_router_reply_is_never_shown_when_there_are_parts():
-    decision = RouterDecision(reply="You have access to Engineering, Finance and Operations.",
-                              parts=[RouterPart(id=1, route=PlanTaskType.DIRECT_CHAT, query="what are those 3 spaces")])
+async def test_router_cannot_write_answer_text():
+    # The router has no reply field any more: a fact like "you have access to 3 spaces" can only
+    # come from the GENERAL_KNOWLEDGE part, which gets the real tool facts.
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RouterDecision.model_validate({"reply": "You have access to Engineering, Finance and Operations."})
+    decision = RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GENERAL_KNOWLEDGE, query="what are those 3 spaces")])
     result = await _route("what are those 3", decision)
-    assert result.reply is None
-    assert result.plan.tasks[0].type == PlanTaskType.DIRECT_CHAT
+    assert result.plan.tasks[0].type == PlanTaskType.GENERAL_KNOWLEDGE
 
 
 # ---------- facts in the chat context ----------
 
 @pytest.mark.asyncio
 async def test_chat_context_lists_connector_facts():
-    from backend.services.executors import chat
+    from backend.services.executors import general_knowledge as chat
 
     ctx = MagicMock()
     ctx.user = _user()
     with patch.object(type(jira_service), "is_configured", new=property(lambda self: True)):
-        out, _ = await chat.run(PlanTask(id=1, type=PlanTaskType.DIRECT_CHAT, query="what spaces"), ctx)
+        out, _ = await chat.run(PlanTask(id=1, type=PlanTaskType.GENERAL_KNOWLEDGE, query="what spaces"), ctx)
     assert "FNA" in out and "HRSD" in out
     assert "Never claim a tool, space or access that is not listed" in out

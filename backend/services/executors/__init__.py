@@ -8,13 +8,13 @@ from types import ModuleType
 from typing import Any, Dict, List, Optional, Set
 
 from backend.models.chat import PlanTask, PlanTaskType
-from backend.services.executors import action, admin, chat, drive, github, rag, sql, web
+from backend.services.executors import action, admin, drive, general_knowledge, github, rag, sql, web
 from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, render_status
 
 EXECUTORS: Dict[PlanTaskType, ModuleType] = {
     PlanTaskType.INTERNAL_RAG: rag,
     PlanTaskType.EXTERNAL_WEB: web,
-    PlanTaskType.DIRECT_CHAT: chat,
+    PlanTaskType.GENERAL_KNOWLEDGE: general_knowledge,
     PlanTaskType.STRUCTURED_LOOKUP: sql,
     PlanTaskType.ACTION_WORKFLOW: action,
     PlanTaskType.ADMIN_OPERATION: admin,

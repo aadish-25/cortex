@@ -55,7 +55,8 @@ async def test_router_is_told_which_connectors_the_message_names():
         RouterPart(id=1, route=PlanTaskType.STRUCTURED_LOOKUP, query="list Jira spaces", tool_action=ToolAction.JIRA_LIST_PROJECTS)]))
     assert "<named_connectors>jira</named_connectors>" in gen.await_args.kwargs["prompt"]
     assert result.plan.tasks[0].tool_action == ToolAction.JIRA_LIST_PROJECTS
-    _, gen = await _route("what is the answer engine", RouterDecision(reply="hi"))
+    _, gen = await _route("what is the answer engine", RouterDecision(parts=[
+        RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="answer engine")]))
     assert "<named_connectors>none</named_connectors>" in gen.await_args.kwargs["prompt"]
 
 
@@ -182,9 +183,9 @@ async def test_file_links_alone_are_not_sufficient():
 
 @pytest.mark.asyncio
 async def test_confidence_not_recorded_when_no_retrieval_ran():
-    plan = ExecutionPlan(original_query="q", tasks=[PlanTask(id=1, type=PlanTaskType.DIRECT_CHAT, query="what is idempotent")])
+    plan = ExecutionPlan(original_query="q", tasks=[PlanTask(id=1, type=PlanTaskType.GENERAL_KNOWLEDGE, query="what is idempotent")])
     with patch.object(orch, "route_message", new=AsyncMock(return_value=RouteResult(plan=plan))), \
-         patch.object(orch, "run_part", new=AsyncMock(return_value=("DIRECT_CHAT_CONTEXT:\nok", []))):
+         patch.object(orch, "run_part", new=AsyncMock(return_value=("GENERAL_KNOWLEDGE_CONTEXT:\nok", []))):
         res = await orch.orchestrate_turn(MagicMock(), MagicMock(), _user(), "what is idempotent")
     assert res.evidence_record["confidence"] is None
 

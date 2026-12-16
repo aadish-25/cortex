@@ -1,4 +1,4 @@
-"""Router: one structured call -> parts, small-talk reply, clarification, refusal, guards."""
+"""Router: one structured call -> parts (small talk included), clarification, refusal, guards."""
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,12 +25,13 @@ def _patch(*decisions):
 
 
 @pytest.mark.asyncio
-async def test_small_talk_gets_router_reply_and_no_parts():
-    a, b = _patch(RouterDecision(reply="You're welcome!"))
+async def test_small_talk_is_a_general_knowledge_part():
+    a, b = _patch(RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GENERAL_KNOWLEDGE, query="thanks")]))
     with a, b:
         result = await route_message("thanks!", user_role="Employee")
-    assert result.reply == "You're welcome!"
-    assert [t.type for t in result.plan.tasks] == [PlanTaskType.DIRECT_CHAT]
+    assert result.refused is False
+    assert [t.type for t in result.plan.tasks] == [PlanTaskType.GENERAL_KNOWLEDGE]
+    assert result.plan.tasks[0].needs_clarification is False
 
 
 @pytest.mark.asyncio
@@ -45,7 +46,7 @@ async def test_parts_keep_dependencies_and_typed_ids():
     tasks = result.plan.tasks
     assert tasks[0].issue_number == 6
     assert tasks[1].depends_on == [1]
-    assert result.reply is None
+    assert result.leftover_queries == []
 
 
 @pytest.mark.asyncio
