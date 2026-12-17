@@ -31,6 +31,6 @@ export function normalizeCitationMarkers(text: string): string {
       .split(/[,，、;；]/)
       .map((part) => part.trim().replace(/^\^\s*/, ''))
       .filter((part) => /^\d+$/.test(part))
-    return nums.length ? `[${nums.map(Number).join(', ')}]` : whole
+    return nums.length ? nums.map((n) => `[${Number(n)}]`).join('') : whole
   })
 }

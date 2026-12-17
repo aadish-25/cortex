@@ -2,7 +2,7 @@
 Canonical citation markers.
 
 The rest of the pipeline (citation verifier, out-of-range sanitizer, Sources panel, UI chips)
-reads one form only: ASCII `[n]` or `[n, m]`. Models do not always write that form: some emit
+reads one form only: ASCII `[n]`, one number per bracket (`[1][3]`). Models do not always write that form: some emit
 CJK lenticular brackets (`【1】`), fullwidth brackets or digits (`［１］`), OpenAI-style tails
 (`【2†source】`) or footnote carets (`[^3]`). Anything in those forms used to slip past every
 check: never verified, never removed when out of range, shown as plain text, and missing from
@@ -56,11 +56,11 @@ def _replace(match: re.Match) -> str:
     nums = [n for n in nums if n.isdigit()]
     if not nums:
         return match.group(0)
-    return "[" + ", ".join(str(int(n)) for n in nums) + "]"
+    return "".join(f"[{int(n)}]" for n in nums)
 
 
 def normalize_citation_markers(text: str) -> str:
-    """Rewrites every citation marker variant in `text` to `[n]` / `[n, m]`. Idempotent."""
+    """Rewrites every citation marker variant in `text` to `[n]`, lists to `[n][m]`. Idempotent."""
     if not text:
         return text
     return _MARKER_RE.sub(_replace, text)
