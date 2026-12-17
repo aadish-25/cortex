@@ -4,7 +4,7 @@ No lookup: it hands synthesis a short note on what Cortex can do for this user."
 from typing import Any, List
 
 from backend.models.chat import PlanTask
-from backend.services.executors.base import EvidenceBook, ExecutorContext
+from backend.services.executors.base import CortexNote, EvidenceBook, ExecutorContext
 
 
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
@@ -41,4 +41,5 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
 
 
 def render(output: Any, book: EvidenceBook) -> str:
-    return output if isinstance(output, str) else ""
+    # All of it is Cortex's own note (the clarification request, what Cortex can do, tool facts).
+    return CortexNote(output) if isinstance(output, str) and output.strip() else ""

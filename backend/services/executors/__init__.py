@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from backend.models.chat import PlanTask, PlanTaskType
 from backend.services.executors import action, admin, drive, general_knowledge, github, rag, sql, web
-from backend.services.executors.base import Connector, EvidenceBook, ExecutorContext, render_status
+from backend.services.executors.base import Connector, CortexNote, EvidenceBook, ExecutorContext, render_status
 
 EXECUTORS: Dict[PlanTaskType, ModuleType] = {
     PlanTaskType.INTERNAL_RAG: rag,
@@ -93,7 +93,11 @@ async def run_part(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]
 
 
 def render_evidence(tasks: List[PlanTask], outputs: Dict[int, Any]) -> tuple[str, EvidenceBook]:
-    """All parts' evidence in plan order, numbered for citations."""
+    """All parts' evidence in plan order, numbered for citations.
+
+    Returns the found content (for <retrieved_context>). Cortex's own notes (a render() that returns
+    a CortexNote, or calls book.note) are collected in book.notes, for <cortex_notes>.
+    """
     book = EvidenceBook()
     sections: List[str] = []
     for task in tasks:
@@ -101,12 +105,14 @@ def render_evidence(tasks: List[PlanTask], outputs: Dict[int, Any]) -> tuple[str
         if output is None:
             continue
         text = EXECUTORS[task.type].render(output, book)
-        if text:
+        if isinstance(text, CortexNote):
+            book.note(text)
+        elif text:
             sections.append(text)
     return "\n\n".join(sections), book
 
 
 __all__ = [
-    "CONNECTORS", "EXECUTORS", "Connector", "EvidenceBook", "ExecutorContext", "available_connectors",
+    "CONNECTORS", "EXECUTORS", "Connector", "CortexNote", "EvidenceBook", "ExecutorContext", "available_connectors",
     "connector_facts", "connector_for", "mentioned_connectors", "named_in_message", "render_evidence", "render_status", "run_part",
 ]

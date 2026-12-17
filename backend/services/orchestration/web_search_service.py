@@ -30,7 +30,8 @@ ADDRESS_PATTERN = re.compile(r"\b\d{1,5}\s+[A-Za-z0-9 .'-]{3,45}\s+(?:Street|St|
 # approval check). Untrusted text must never be able to open or close one of them.
 PROMPT_DELIMITER_TAG_PATTERN = re.compile(
     r"</?(?:system|retrieved_context|user_preferences_and_context|conversation_history|conversation_summary"
-    r"|conversation|user_query|unanswered_questions|latest_message|tool_observation|turns|message)\b[^>]*>",
+    r"|conversation|user_query|unanswered_questions|cortex_notes|latest_message|tool_observation|observation"
+    r"|turns|message)\b[^>]*>",
     re.IGNORECASE,
 )
 

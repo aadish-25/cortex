@@ -39,8 +39,11 @@ async def test_updating_notice_is_shown_next_to_chunks_not_instead():
     with patch.object(rag, "internal_knowledge_search", new=AsyncMock(return_value=fuzzy)), \
          patch.object(rag, "execute_crag_recovery", new=AsyncMock(return_value=probe)):
         out, _ = await rag.run(PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query="q"), _ctx())
-    text = rag.render(out, EvidenceBook())
-    assert "Contractors get 10 days." in text and "being updated" in text
+    book = EvidenceBook()
+    text = rag.render(out, book)
+    # The chunk stays evidence; the probe's notice is Cortex's own note, kept apart from it.
+    assert "Contractors get 10 days." in text and "being updated" not in text
+    assert any("being updated" in n for n in book.notes)
 
 
 @pytest.mark.asyncio

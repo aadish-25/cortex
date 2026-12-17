@@ -10,7 +10,7 @@ import time
 from typing import Any, List
 
 from backend.models.chat import PlanTask
-from backend.services.executors.base import EvidenceBook, ExecutorContext, render_status
+from backend.services.executors.base import CortexNote, EvidenceBook, ExecutorContext, render_status
 from backend.core.config import settings
 from backend.core.logging_config import is_test_environment
 from backend.services.orchestration.turn_trace import FailureReason
@@ -182,7 +182,7 @@ def render(output: Any, book: EvidenceBook) -> str:
     if not isinstance(output, SearchResult):
         return render_status(output) or ""
     if not output.chunks:
-        return output.fallback_message or ""
+        return CortexNote(output.fallback_message) if output.fallback_message else ""
     blocks: List[str] = []
     first_anchor = len(book.citation_map) + 1
     for chunk in output.chunks:
@@ -202,5 +202,5 @@ def render(output: Any, book: EvidenceBook) -> str:
     index = "\n".join(f"[{n}] {c}" for n, c in book.citation_map.items() if n >= first_anchor)
     text = "\n\n".join(blocks) + f"\n\nCitation Map:\n{index}"
     if output.notice:
-        text += f"\n\nNote: {output.notice}"
+        book.note(f"Document Search Note: {output.notice}")
     return text

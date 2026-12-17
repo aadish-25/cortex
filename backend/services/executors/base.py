@@ -78,11 +78,28 @@ class Connector:
     test: Optional[Callable[[], Awaitable[Tuple[bool, str]]]] = None
 
 
+class CortexNote(str):
+    """Text Cortex's own code wrote about the turn (an access notice, a clarification request, a
+    ticket draft, a tool error), as opposed to content that was found.
+
+    A render() that returns one of these sends it to <cortex_notes>, not <retrieved_context>.
+    Synthesis acts on these notes only inside <cortex_notes>, a tag no document can open or
+    close, so a document that copies a note's wording is still just document text. Any outside
+    text quoted in a note (a file name, an upstream error) must already be escaped.
+    """
+
+
 @dataclass
 class EvidenceBook:
     """Numbers sources across all parts of a turn: [1], [2] ... in the order synthesis sees them."""
     citation_map: Dict[int, str] = field(default_factory=dict)
     evidence_chunks: List[Dict[str, Any]] = field(default_factory=list)
+    # Cortex's own notes for this turn (see CortexNote), shown to synthesis in <cortex_notes>.
+    notes: List[str] = field(default_factory=list)
+
+    def note(self, text: str) -> None:
+        if text and text.strip():
+            self.notes.append(text.strip())
 
     def add(
         self,
@@ -112,17 +129,18 @@ class EvidenceBook:
 
 
 def render_status(output: Any) -> Optional[str]:
-    """Common status dicts every executor can return. None when `output` is not one of them."""
+    """Common status dicts every executor can return, as Cortex notes. None when `output` is not one
+    of them."""
     if not isinstance(output, dict):
         return None
     status = output.get("status")
     message = output.get("message") or ""
     if status == "ACCESS_DENIED":
-        return f"**Access Notice:** {message or 'Access denied.'}"
+        return CortexNote(f"**Access Notice:** {escape_external_untrusted_content(str(message or 'Access denied.'))}")
     if status in ("ERROR", "RATE_LIMITED", "TOOL_ERROR"):
-        return f"### Tool Execution Notice\n{escape_external_untrusted_content(str(message or 'The tool reported an error.'))}"
+        return CortexNote(f"### Tool Execution Notice\n{escape_external_untrusted_content(str(message or 'The tool reported an error.'))}")
     if status == "INVALID_QUERY":
-        return f"> {message}"
+        return CortexNote(f"Query Notice: {escape_external_untrusted_content(str(message))}")
     return None
 
 

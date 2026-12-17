@@ -6,7 +6,7 @@ and merged with the fresh results, so an empty or thin new search still has what
 from typing import Any, Dict, List
 
 from backend.models.chat import PlanTask
-from backend.services.executors.base import EvidenceBook, ExecutorContext
+from backend.services.executors.base import CortexNote, EvidenceBook, ExecutorContext
 from backend.services.orchestration.turn_trace import FailureReason
 from backend.services.orchestration.web_search_service import (
     WebSearchOutcome,
@@ -74,7 +74,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
 
 def render(output: Any, book: EvidenceBook) -> str:
     if isinstance(output, dict):
-        return f"> {output.get('message', '')}"
+        return CortexNote(f"Web Search Notice: {output.get('message', '')}")
     if not isinstance(output, list) or not output:
         return ""
     index: List[str] = []

@@ -142,7 +142,7 @@ def render(output: Any, book: EvidenceBook) -> str:
                 name = escape_external_untrusted_content(str(opened.get("name") or opened.get("id") or ""))
                 section += f"\n\n### Extracted Document Content: {name}\n{escape_external_untrusted_content(relevant_excerpt(str(opened['content']), str(output.get('query') or ''), OPENED_FILE_EXCERPT_CHARS))}"
             elif opened.get("message"):
-                section += f"\n\n### File Access Notice\n{escape_external_untrusted_content(str(opened['message']))}"
+                book.note(f"File Read Notice: {escape_external_untrusted_content(str(opened['message']))}")
         return section
     avail = output.get("available_files") or []
     note = ("\nAvailable files in Drive:\n" + "\n".join(f"- {escape_external_untrusted_content(str(n))}" for n in avail)) if avail else ""

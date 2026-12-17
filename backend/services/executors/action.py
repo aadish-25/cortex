@@ -3,7 +3,7 @@ when the user presses Confirm on its card (human in the loop)."""
 from typing import Any, List
 
 from backend.models.chat import PlanTask
-from backend.services.executors.base import EvidenceBook, ExecutorContext
+from backend.services.executors.base import CortexNote, EvidenceBook, ExecutorContext
 from backend.services.orchestration.turn_trace import FailureReason
 
 
@@ -87,6 +87,8 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
 def render(output: Any, book: EvidenceBook) -> str:
     if not isinstance(output, dict):
         return ""
+    # A ticket draft or refusal is Cortex's own note. The title inside it came from the user's words,
+    # so the note is escaped like any other text when the synthesis prompt is built.
     if output.get("status") == "ACTION_DRAFT_PENDING":
-        return output.get("message") or f"**Action Ready for Review:** {output.get('action')}"
-    return f"**Action Notice:** {output.get('message')}"
+        return CortexNote(f"**Action Ready for Review:** {output.get('message') or output.get('action')}")
+    return CortexNote(f"**Action Notice:** {output.get('message')}")

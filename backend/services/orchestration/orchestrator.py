@@ -62,7 +62,11 @@ StepCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 @dataclass
 class OrchestratorResponse:
     plan: ExecutionPlan
+    # Found content for synthesis (<retrieved_context>): documents, web results, tool output.
     final_response: str
+    # Cortex's own notes for synthesis (<cortex_notes>): access notices, clarification requests,
+    # ticket drafts, tool errors, the not-found sentence. Kept apart so a document can't fake one.
+    notes: str = ""
     citations: List[str] = field(default_factory=list)
     citation_map: Dict[int, str] = field(default_factory=dict)
     evidence_chunks: List[Dict[str, Any]] = field(default_factory=list)
@@ -414,6 +418,7 @@ async def orchestrate_turn(
     return OrchestratorResponse(
         plan=plan,
         final_response=evidence_text,
+        notes="\n\n".join(book.notes),
         citations=list(book.citation_map.values()) or list(dict.fromkeys(all_citations)),
         citation_map=book.citation_map,
         evidence_chunks=book.evidence_chunks,
