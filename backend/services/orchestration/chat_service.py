@@ -8,12 +8,13 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import uuid
 
 from qdrant_client import QdrantClient
-from sqlalchemy import func
+from sqlalchemy import func, null as sa_null, select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from backend.core.config import settings
 from backend.db.database import async_session
+from backend.db.query_counter import current_count as current_query_count
 from backend.core.evidence_tokens import create_evidence_token
 from backend.db.redis import redis_manager
 from backend.models.chat import ChatMessage, ChatRole, Conversation, Message, PlanTaskType
@@ -51,6 +52,15 @@ def _spawn_background(coro: Any) -> "asyncio.Task[Any]":
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     return task
+
+def _saved_message_fields(msg: Message) -> Dict[str, Any]:
+    """What the client needs to show a saved reply without fetching the conversation again."""
+    return {
+        "created_at": msg.created_at.isoformat() if msg.created_at else None,
+        "parent_message_id": str(msg.parent_message_id) if msg.parent_message_id else None,
+        "variant_index": msg.variant_index,
+    }
+
 
 # Strict Architectural Invariant (PRD Phase 5.2)
 UNIFORM_FALLBACK_STRING = FALLBACK_STRING  # one sentence, defined in retrieval_service
@@ -368,10 +378,13 @@ class ChatService:
         edit_message_id: Optional[uuid.UUID] = None,
         client_user_message_id: Optional[uuid.UUID] = None,
         branch_leaf_id: Optional[uuid.UUID] = None,
+        conversation: Optional[Conversation] = None,
     ) -> AsyncIterator[str]:
         """
         Executes a complete streaming chat turn, yielding SSE-formatted frames.
         Supports reconnection replay when `last_event_id` is supplied.
+        `conversation` is the row the router already loaded and checked belongs to `user`; passing
+        it saves reading the same row again (it must have been loaded with the owner check).
         """
         assistant_msg_id = message_id or uuid.uuid4()
         stream_key = f"chat_stream:{assistant_msg_id}"
@@ -383,6 +396,11 @@ class ChatService:
             """The per-turn debug trace, only when DEBUG_TRACE is on."""
             if not settings.DEBUG_TRACE:
                 return
+            db_count = current_query_count()
+            if db_count is not None:
+                # Whole request so far: auth, ownership check, history, memory and telemetry sessions
+                trace.ok("db", f"{db_count.statements} SQL statements, {db_count.commits} commits this request",
+                         statements=db_count.statements, commits=db_count.commits)
             payload = trace.to_payload()
             eid_ = await redis_manager.append_stream_event(stream_key, "turn_debug", json.dumps(payload, default=str))
             yield format_sse_frame("turn_debug", payload, event_id=eid_)
@@ -439,12 +457,17 @@ class ChatService:
                 return
         await redis_manager.set_stream_owner(stream_key, str(user.id))
 
-        # 2. Get or create conversation session
-        conversation = await memory_service.get_or_create_conversation(
-            session=session,
-            user_id=user.id,
-            conversation_id=conversation_id,
-        )
+        # 2. Get or create conversation session (the router passes the row its owner check loaded)
+        if (
+            conversation is None
+            or conversation.user_id != user.id
+            or (conversation_id is not None and conversation.id != conversation_id)
+        ):
+            conversation = await memory_service.get_or_create_conversation(
+                session=session,
+                user_id=user.id,
+                conversation_id=conversation_id,
+            )
 
         # 3. Append the user turn only for a new or edited request. Regeneration reuses
         # the original user message and stores a linked assistant variant.
@@ -456,25 +479,28 @@ class ChatService:
             user_variant_index = 1
 
             if edit_message_id is not None:
-                orig_res = await session.execute(
-                    select(Message).where(
-                        Message.id == edit_message_id,
+                # One query: the edited message's parent, and whether the parent the client sent
+                # is in this conversation (used only when the edited message has no parent link).
+                orig_parent_q = select(Message.parent_message_id).where(
+                    Message.id == edit_message_id,
+                    Message.conversation_id == conversation.id,
+                    Message.sender == "user",
+                ).scalar_subquery()
+                client_parent_q = (
+                    select(Message.id).where(
+                        Message.id == branch_parent_id,
                         Message.conversation_id == conversation.id,
-                        Message.sender == "user",
-                    )
+                    ).scalar_subquery()
+                    if branch_parent_id is not None
+                    else sa_null()
                 )
-                orig_msg = orig_res.scalar_one_or_none()
-                if orig_msg is not None and orig_msg.parent_message_id is not None:
-                    branch_parent_id = orig_msg.parent_message_id
-                elif branch_parent_id is not None:
-                    parent_check = await session.execute(
-                        select(Message.id).where(
-                            Message.id == branch_parent_id,
-                            Message.conversation_id == conversation.id,
-                        )
-                    )
-                    if parent_check.scalar_one_or_none() is None:
-                        branch_parent_id = None
+                orig_parent_id, client_parent_ok = (
+                    await session.execute(sa_select(orig_parent_q, client_parent_q))
+                ).one()
+                if orig_parent_id is not None:
+                    branch_parent_id = orig_parent_id
+                elif branch_parent_id is not None and client_parent_ok is None:
+                    branch_parent_id = None
                 sib_cond = [
                     Message.conversation_id == conversation.id,
                     Message.sender == "user",
@@ -519,6 +545,7 @@ class ChatService:
                 "conversation_id": str(conversation.id),
                 "parent_message_id": str(branch_parent_id) if branch_parent_id else None,
                 "variant_index": user_variant_index,
+                "created_at": user_message_record.created_at.isoformat(),
             }
             eid = await redis_manager.append_stream_event(
                 stream_key,
@@ -550,6 +577,7 @@ class ChatService:
             conversation_id=conversation.id,
             leaf_message_id=history_leaf_id,
             empty_branch=empty_history,
+            conversation=conversation,
         )
         if await memory_service.needs_compaction(
             session=session,
@@ -666,6 +694,7 @@ class ChatService:
                 "is_near_ceiling": is_near_ceiling,
                 "model": selected_model or settings.GROQ_DEFAULT_MODEL,
                 "latency_ms": turn_latency_ms,
+                **_saved_message_fields(saved_msg),
             }
             eid = await redis_manager.append_stream_event(
                 stream_key,
@@ -696,6 +725,7 @@ class ChatService:
                 "is_near_ceiling": is_near_ceiling,
                 "model": selected_model or settings.GROQ_DEFAULT_MODEL,
                 "latency_ms": latency,
+                **_saved_message_fields(saved),
             }
             eid_ = await redis_manager.append_stream_event(stream_key, "done", json.dumps(payload))
             yield format_sse_frame("done", payload, event_id=eid_)
@@ -882,8 +912,8 @@ class ChatService:
                 is_fallback=is_fallback_turn,
             )
             async with async_session() as quality_session:
+                # The quality row and the audit row go in one commit (log_audit_event commits)
                 quality_session.add(quality_log)
-                await quality_session.commit()
                 await log_audit_event(
                     session=quality_session,
                     event_tag="CHAT_QUERY_EXECUTED",
@@ -1036,7 +1066,13 @@ class ChatService:
                 cortex_notes=orch_res.notes,
                 archival_memories=archival_memories,
                 conversation_history=chat_history,
-                response_style=await load_response_style(session, user.id),
+                # The memory turn already read it (after any style change this turn); a regenerate
+                # or a failed memory turn reads it here.
+                response_style=(
+                    memory_cmd_result.response_style
+                    if memory_cmd_result.response_style is not None
+                    else await load_response_style(session, user.id)
+                ),
                 leftover_queries=orch_res.leftover_queries,
             )
             full_system_prompt = f"{user_profile_context}\n\n{system_prompt}"
@@ -1229,6 +1265,7 @@ class ChatService:
                 "is_near_ceiling": is_near_ceiling,
                 "model": selected_model or settings.GROQ_DEFAULT_MODEL,
                 "latency_ms": turn_latency_ms,
+                **_saved_message_fields(saved_msg),
             }
             if full_assistant_text != streamed_text:
                 # Filters/citation cleanup changed the text: the client replaces what it streamed.
@@ -1247,6 +1284,7 @@ class ChatService:
                 "partial": True,
                 "model": selected_model or settings.GROQ_DEFAULT_MODEL,
                 "latency_ms": turn_latency_ms,
+                **_saved_message_fields(saved_msg),
             }
             eid = await redis_manager.append_stream_event(
                 stream_key,

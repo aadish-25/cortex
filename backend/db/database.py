@@ -55,6 +55,11 @@ elif "postgresql" in db_url:
 
 engine = create_async_engine(db_url, **engine_kwargs)
 
+# Count statements and commits per request (see query_counter); a no-op outside a request.
+from backend.db import query_counter  # noqa: E402
+
+query_counter.install(engine.sync_engine)
+
 # async_sessionmaker properly typed for AsyncSession (Item 3 in PROBLEMS_ENCOUNTERED.md)
 async_session = async_sessionmaker(
     bind=engine,

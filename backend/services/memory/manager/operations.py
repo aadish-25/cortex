@@ -65,6 +65,7 @@ async def execute_operation(
             status=MemoryStatus.ACTIVE.value,
             limit=50,
             offset=0,
+            with_total=False,
         )
         if not rows and op.search_query:
             sem_hits = await store.semantic_search(

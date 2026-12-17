@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func
-from sqlmodel import select
+from sqlmodel import col, select
 
 from backend.core.security import get_current_user, require_document_manager
 from backend.db.database import get_db
@@ -182,7 +182,10 @@ async def upload_document(
         )
 
         # 6. Finalize in SQL database: Mark active and commit
-        activated_doc = await finalize_document_activation(session, new_doc.id, qdrant_client=qdrant_client)
+        activated_doc = await finalize_document_activation(
+            session, new_doc.id, qdrant_client=qdrant_client,
+            superseded_already_purged=superseded_ids is not None,
+        )
 
         return DocumentUploadResponse(
             document=DocumentRead.model_validate(activated_doc).model_copy(update={"is_latest": True, "has_source_file": has_stored_source_file(activated_doc.storage_path)}),
@@ -224,10 +227,18 @@ async def list_documents(
         page=page,
         page_size=page_size,
     )
-    latest_result = await session.execute(
-        select(Document.filename, Document.department, func.max(Document.version)).group_by(Document.filename, Document.department)
-    )
-    latest_versions = {(filename, department): version for filename, department, version in latest_result.all()}
+    # Latest version per (file, department), only for the files on this page (not the whole table)
+    latest_versions: dict = {}
+    if docs:
+        latest_result = await session.execute(
+            select(Document.filename, Document.department, func.max(Document.version))
+            .where(
+                col(Document.filename).in_({d.filename for d in docs}),
+                col(Document.department).in_({d.department for d in docs}),
+            )
+            .group_by(Document.filename, Document.department)
+        )
+        latest_versions = {(filename, department): version for filename, department, version in latest_result.all()}
     return PaginatedResponse[DocumentRead](
         items=[DocumentRead.model_validate(d).model_copy(update={
             "is_latest": latest_versions.get((d.filename, d.department)) == d.version,

@@ -7,6 +7,12 @@ import { useAuth } from '../auth/AuthContext'
 import CortexLogo from '../components/CortexLogo'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { UserMenu } from './UserMenu'
+import {
+  CONVERSATION_UPDATED_EVENT,
+  dropCachedConversation,
+  noteConversationUpdatedAt,
+  type ConversationUpdatedDetail,
+} from '../chat/conversationCache'
 
 export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNavigate: () => void }) {
   const { user } = useAuth()
@@ -28,6 +34,7 @@ export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNav
     if (term.trim()) params.set('search', term.trim())
     try {
       const result = await api<Page<Conversation>>(`/api/v1/chat/conversations?${params}`)
+      for (const item of result.items) noteConversationUpdatedAt(item.id, item.updated_at)
       setConversations((current) => nextPage === 1 ? result.items : [...current, ...result.items])
       setPage(result.page); setTotalPages(result.total_pages)
     } catch { /* The chat view remains usable if history is temporarily unavailable. */ }
@@ -56,6 +63,7 @@ export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNav
     setDeleteError(null)
     setIsDeleting(false)
     setConversations((prev) => prev.filter((c) => c.id !== targetId))
+    dropCachedConversation(targetId)
     if (location.pathname === `/chat/${targetId}` || location.pathname === `/chat/${targetId}/`) {
       navigate('/chat')
     }
@@ -71,10 +79,44 @@ export function Sidebar({ mobileOpen, onNavigate }: { mobileOpen: boolean; onNav
     }
   }
 
+  // Loaded once. After a reply the chat page announces the conversation, and the list is updated
+  // here instead of being fetched again on every navigation.
   useEffect(() => { void loadConversations(1, '') }, [])
   useEffect(() => {
-    if (location.pathname.startsWith('/chat')) void loadConversations(1, '')
-  }, [location.pathname])
+    let titleRetry: ReturnType<typeof setTimeout> | null = null
+
+    async function fetchNewTitle(id: string, attempt: number) {
+      // The title is generated in the background on the first turn; fetch it once it is likely done.
+      try {
+        const result = await api<Page<Conversation>>('/api/v1/chat/conversations?page=1&page_size=5')
+        const fresh = result.items.find((c) => c.id === id)
+        if (!fresh) return
+        noteConversationUpdatedAt(fresh.id, fresh.updated_at)
+        setConversations((prev) => prev.map((c) => c.id === id ? { ...c, title: fresh.title, updated_at: fresh.updated_at } : c))
+        if (fresh.title === 'New Conversation' && attempt === 0) {
+          titleRetry = setTimeout(() => { void fetchNewTitle(id, 1) }, 4000)
+        }
+      } catch { /* the title shows on the next full load */ }
+    }
+
+    function onConversationUpdated(e: Event) {
+      const { id, updatedAt, isNew } = (e as CustomEvent<ConversationUpdatedDetail>).detail
+      setConversations((prev) => {
+        const existing = prev.find((c) => c.id === id)
+        const moved: Conversation = existing
+          ? { ...existing, updated_at: updatedAt }
+          : { id, user_id: '', title: 'New Conversation', created_at: updatedAt, updated_at: updatedAt }
+        return [moved, ...prev.filter((c) => c.id !== id)]
+      })
+      if (isNew) void fetchNewTitle(id, 0)
+    }
+
+    window.addEventListener(CONVERSATION_UPDATED_EVENT, onConversationUpdated)
+    return () => {
+      window.removeEventListener(CONVERSATION_UPDATED_EVENT, onConversationUpdated)
+      if (titleRetry) clearTimeout(titleRetry)
+    }
+  }, [])
   useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current) }, [])
 
   useEffect(() => {

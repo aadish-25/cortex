@@ -158,6 +158,7 @@ async def send_chat_message(
     if not is_replay:
         await enforce_chat_limit(str(current_user.id))
     client = get_qdrant_client()
+    owned_conversation: Optional[Conversation] = None
     if payload.conversation_id:
         owner_result = await db_session.execute(
             select(Conversation).where(
@@ -165,7 +166,8 @@ async def send_chat_message(
                 Conversation.user_id == current_user.id,
             )
         )
-        if owner_result.scalar_one_or_none() is None:
+        owned_conversation = owner_result.scalar_one_or_none()
+        if owned_conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
     stream_generator = chat_service.stream_chat_turn(
@@ -180,6 +182,7 @@ async def send_chat_message(
         parent_message_id=payload.parent_message_id,
         edit_message_id=payload.edit_message_id,
         client_user_message_id=payload.user_message_id,
+        conversation=owned_conversation,
     )
 
     return StreamingResponse(
@@ -241,7 +244,6 @@ async def update_conversation(
     conv.updated_at = datetime.now(timezone.utc)
     db_session.add(conv)
     await db_session.commit()
-    await db_session.refresh(conv)
     return ConversationRead.model_validate(conv)
 
 
@@ -267,18 +269,20 @@ async def delete_conversation(
     )
 
     # 2-3. Memory owns its table: it clears its own links to this conversation and its messages.
-    msg_ids = (await db_session.execute(select(Message.id).where(Message.conversation_id == conversation_id))).scalars().all()
-    await memory_store.detach_conversation(db_session, conversation_id, msg_ids)
-    if msg_ids:
-        # Break self-referencing message chains before deleting messages
-        await db_session.execute(
-            update(Message)
-            .where(Message.conversation_id == conversation_id)
-            .values(parent_message_id=None)
-        )
-        # Delete message feedback and messages
-        await db_session.execute(delete(MessageFeedback).where(MessageFeedback.message_id.in_(msg_ids)))
-        await db_session.execute(delete(Message).where(Message.conversation_id == conversation_id))
+    # The message ids stay in SQL (subqueries) instead of being loaded into Python.
+    conversation_message_ids = select(Message.id).where(Message.conversation_id == conversation_id)
+    await memory_store.detach_conversation(db_session, conversation_id)
+    # Break self-referencing message chains before deleting messages
+    await db_session.execute(
+        update(Message)
+        .where(Message.conversation_id == conversation_id)
+        .values(parent_message_id=None)
+    )
+    # Delete message feedback and messages
+    await db_session.execute(
+        delete(MessageFeedback).where(col(MessageFeedback.message_id).in_(conversation_message_ids))
+    )
+    await db_session.execute(delete(Message).where(Message.conversation_id == conversation_id))
 
     # 4. Safely delete the conversation row
     await db_session.delete(conv)
@@ -294,38 +298,51 @@ async def get_conversation_messages(
     db_session: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Returns a chronological page of messages; page 1 is the newest slice."""
-    conv_stmt = select(Conversation).where(
-        (Conversation.id == conversation_id) & (Conversation.user_id == current_user.id)
-    )
-    conv_res = await db_session.execute(conv_stmt)
-    if not conv_res.scalar_one_or_none():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found or access denied")
+    """Returns a chronological page of messages; page 1 is the newest slice.
 
-    total = int((await db_session.execute(
-        select(func.count(Message.id)).where(Message.conversation_id == conversation_id)
-    )).scalar_one() or 0)
+    Two queries: the owner check and the message count in one, then the page with the user's
+    feedback joined in. The server-only `evidence` column is never read here.
+    """
+    owner_and_total = (await db_session.execute(
+        select(Conversation.id, func.count(Message.id))
+        .select_from(Conversation)
+        .outerjoin(Message, Message.conversation_id == Conversation.id)
+        .where(Conversation.id == conversation_id, Conversation.user_id == current_user.id)
+        .group_by(Conversation.id)
+    )).one_or_none()
+    if owner_and_total is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found or access denied")
+    total = int(owner_and_total[1] or 0)
+
+    # (message_id, user_id) is unique on message_feedback, so the join never duplicates a message
     stmt = (
-        select(Message)
+        select(
+            Message.id,
+            Message.conversation_id,
+            Message.sender,
+            Message.content,
+            Message.citations,
+            Message.variant_index,
+            Message.parent_message_id,
+            Message.is_complete,
+            Message.latency_ms,
+            Message.created_at,
+            MessageFeedback.is_thumbs_up,
+            MessageFeedback.category,
+            MessageFeedback.comment,
+            MessageFeedback.id.label("feedback_id"),
+        )
+        .select_from(Message)
+        .outerjoin(
+            MessageFeedback,
+            (MessageFeedback.message_id == Message.id) & (MessageFeedback.user_id == current_user.id),
+        )
         .where(Message.conversation_id == conversation_id)
         .order_by(col(Message.created_at).desc(), col(Message.id).desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
-    res = await db_session.execute(stmt)
-    messages = list(reversed(res.scalars().all()))
-
-    feedback_by_msg: Dict[uuid.UUID, MessageFeedback] = {}
-    msg_ids = [m.id for m in messages]
-    if msg_ids:
-        fb_res = await db_session.execute(
-            select(MessageFeedback).where(
-                col(MessageFeedback.message_id).in_(msg_ids),
-                MessageFeedback.user_id == current_user.id,
-            )
-        )
-        for fb in fb_res.scalars().all():
-            feedback_by_msg[fb.message_id] = fb
+    messages = list(reversed((await db_session.execute(stmt)).all()))
 
     results: List[MessageRead] = []
     for m in messages:
@@ -335,7 +352,6 @@ async def get_conversation_messages(
                 cites = json.loads(m.citations)
             except Exception:
                 cites = [m.citations]
-        fb_row = feedback_by_msg.get(m.id)
         results.append(MessageRead(
             id=m.id,
             conversation_id=m.conversation_id,
@@ -347,10 +363,10 @@ async def get_conversation_messages(
             is_complete=m.is_complete,
             latency_ms=m.latency_ms,
             user_feedback=UserMessageFeedback(
-                is_thumbs_up=fb_row.is_thumbs_up,
-                category=fb_row.category,
-                comment=fb_row.comment,
-            ) if fb_row else None,
+                is_thumbs_up=m.is_thumbs_up,
+                category=m.category,
+                comment=m.comment,
+            ) if m.feedback_id is not None else None,
             created_at=m.created_at,
         ))
     return PaginatedResponse[MessageRead](
@@ -376,22 +392,19 @@ async def regenerate_assistant_message(
     is_replay = bool(last_event_id and payload.message_id)
     if not is_replay:
         await enforce_chat_limit(str(current_user.id))
-    target_result = await db_session.execute(
-        select(Message).where(Message.id == assistant_message_id, Message.sender == "assistant")
-    )
-    target = target_result.scalar_one_or_none()
-    if target is None:
-        raise HTTPException(status_code=404, detail="Assistant message not found")
-
-    conversation_result = await db_session.execute(
-        select(Conversation).where(
-            Conversation.id == target.conversation_id,
+    # The message and its conversation in one query; the owner check is part of the join.
+    target_row = (await db_session.execute(
+        select(Message, Conversation)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.id == assistant_message_id,
+            Message.sender == "assistant",
             Conversation.user_id == current_user.id,
         )
-    )
-    conversation = conversation_result.scalar_one_or_none()
-    if conversation is None:
+    )).one_or_none()
+    if target_row is None:
         raise HTTPException(status_code=404, detail="Assistant message not found")
+    target, conversation = target_row
 
     parent = None
     if target.parent_message_id:
@@ -419,10 +432,12 @@ async def regenerate_assistant_message(
         raise HTTPException(status_code=409, detail="Original user turn could not be resolved")
 
     # Backfill parent linkage for assistant messages created before variants were enabled.
-    target.parent_message_id = parent.id
-    target.variant_index = max(1, target.variant_index)
-    db_session.add(target)
-    await db_session.commit()
+    # Only legacy rows need it, so a normal regenerate writes nothing here.
+    if target.parent_message_id != parent.id or target.variant_index < 1:
+        target.parent_message_id = parent.id
+        target.variant_index = max(1, target.variant_index)
+        db_session.add(target)
+        await db_session.commit()
 
     variants_result = await db_session.execute(
         select(func.max(Message.variant_index)).where(
@@ -450,6 +465,7 @@ async def regenerate_assistant_message(
         parent_message_id=parent.id,
         variant_index=next_variant,
         branch_leaf_id=parent.id,
+        conversation=conversation,
     )
     return StreamingResponse(
         stream_generator,
@@ -467,52 +483,56 @@ async def submit_message_feedback(
     """
     Persists user thumbs up / down evaluation and optional comments for quality audits.
     """
-    # Verify target message exists
-    msg_stmt = select(Message).where(Message.id == payload.message_id)
-    msg_res = await db_session.execute(msg_stmt)
-    msg = msg_res.scalar_one_or_none()
-    if not msg:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Target message not found",
+    # One query: the message must be an assistant reply in one of the user's conversations, and
+    # the user's existing feedback on it (if any) comes along. A missing message and someone
+    # else's message get the same 404, so existence is not disclosed.
+    row = (await db_session.execute(
+        select(Message.id, MessageFeedback.id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .outerjoin(
+            MessageFeedback,
+            (MessageFeedback.message_id == Message.id) & (MessageFeedback.user_id == current_user.id),
         )
-    owner_stmt = select(Conversation).where(
-        Conversation.id == msg.conversation_id,
-        Conversation.user_id == current_user.id,
-    )
-    owner_res = await db_session.execute(owner_stmt)
-    if msg.sender != "assistant" or owner_res.scalar_one_or_none() is None:
-        # Do not disclose whether another user's message exists.
+        .where(
+            Message.id == payload.message_id,
+            Message.sender == "assistant",
+            Conversation.user_id == current_user.id,
+        )
+    )).one_or_none()
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target message not found")
 
-    existing_result = await db_session.execute(
-        select(MessageFeedback).where(
-            MessageFeedback.message_id == payload.message_id,
-            MessageFeedback.user_id == current_user.id,
-        )
-    )
-    feedback = existing_result.scalar_one_or_none()
-    updated = feedback is not None
-    if feedback is None:
-        feedback = MessageFeedback(
-            id=uuid.uuid4(),
-            message_id=payload.message_id,
-            user_id=current_user.id,
-            is_thumbs_up=payload.is_thumbs_up,
-            category=payload.category,
-            comment=payload.comment,
-            created_at=datetime.now(timezone.utc),
-        )
+    updated = row[1] is not None
+    # Insert, or update the user's existing row, in one statement. Two quick clicks cannot both
+    # insert: (message_id, user_id) is unique and the second one becomes the update.
+    values = {
+        "id": uuid.uuid4(),
+        "message_id": payload.message_id,
+        "user_id": current_user.id,
+        "is_thumbs_up": payload.is_thumbs_up,
+        "category": payload.category,
+        "comment": payload.comment,
+        "created_at": datetime.now(timezone.utc),
+    }
+    dialect = db_session.bind.dialect.name if db_session.bind is not None else "postgresql"
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
     else:
-        feedback.is_thumbs_up = payload.is_thumbs_up
-        feedback.category = payload.category
-        feedback.comment = payload.comment
-    db_session.add(feedback)
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    upsert = dialect_insert(MessageFeedback).values(**values)
+    upsert = upsert.on_conflict_do_update(
+        index_elements=[MessageFeedback.message_id, MessageFeedback.user_id],
+        set_={
+            "is_thumbs_up": upsert.excluded.is_thumbs_up,
+            "category": upsert.excluded.category,
+            "comment": upsert.excluded.comment,
+        },
+    ).returning(MessageFeedback.id)
+    feedback_id = (await db_session.execute(upsert)).scalar_one()
     await db_session.commit()
-    await db_session.refresh(feedback)
     return {
         "status": "success",
-        "feedback_id": str(feedback.id),
+        "feedback_id": str(feedback_id),
         "updated": updated,
         "message": "Feedback recorded successfully",
     }
@@ -525,15 +545,14 @@ async def delete_message_feedback(
     current_user: User = Depends(get_current_user),
 ):
     """Allows removing previously submitted thumbs up or down evaluation."""
-    stmt = select(MessageFeedback).where(
-        MessageFeedback.message_id == message_id,
-        MessageFeedback.user_id == current_user.id,
+    # One DELETE scoped to this user; nothing to read first.
+    await db_session.execute(
+        delete(MessageFeedback).where(
+            MessageFeedback.message_id == message_id,
+            MessageFeedback.user_id == current_user.id,
+        )
     )
-    res = await db_session.execute(stmt)
-    feedback = res.scalar_one_or_none()
-    if feedback:
-        await db_session.delete(feedback)
-        await db_session.commit()
+    await db_session.commit()
     return {"status": "success", "message": "Feedback removed"}
 
 
@@ -682,35 +701,33 @@ async def get_evidence_context(
     chunk_index = payload.get("chunk_index")
 
     if document_id is not None and isinstance(chunk_index, int):
-        for offset, direction in ((-1, "preceding"), (1, "succeeding")):
-            try:
-                scroll_res = await asyncio.to_thread(
-                    client.scroll,
-                    collection_name=cfg.QDRANT_COLLECTION,
-                    scroll_filter=qdrant_models.Filter(
-                        must=[
-                            qdrant_models.FieldCondition(
-                                key="document_id",
-                                match=qdrant_models.MatchValue(value=str(document_id)),
-                            ),
-                            qdrant_models.FieldCondition(
-                                key="chunk_index",
-                                match=qdrant_models.MatchValue(value=chunk_index + offset),
-                            ),
-                            qdrant_models.FieldCondition(
-                                key="is_live",
-                                match=qdrant_models.MatchValue(value=True),
-                            ),
-                        ]
-                    ),
-                    limit=1,
-                    with_payload=True,
-                    with_vectors=False,
-                )
-                neighbours = scroll_res[0] if scroll_res else []
-                if not neighbours:
-                    continue
-                neighbour_payload = neighbours[0].payload or {}
+        # Both neighbours in one scroll (chunk_index - 1 and + 1)
+        try:
+            scroll_res = await asyncio.to_thread(
+                client.scroll,
+                collection_name=cfg.QDRANT_COLLECTION,
+                scroll_filter=qdrant_models.Filter(
+                    must=[
+                        qdrant_models.FieldCondition(
+                            key="document_id",
+                            match=qdrant_models.MatchValue(value=str(document_id)),
+                        ),
+                        qdrant_models.FieldCondition(
+                            key="chunk_index",
+                            match=qdrant_models.MatchAny(any=[chunk_index - 1, chunk_index + 1]),
+                        ),
+                        qdrant_models.FieldCondition(
+                            key="is_live",
+                            match=qdrant_models.MatchValue(value=True),
+                        ),
+                    ]
+                ),
+                limit=4,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for neighbour in (scroll_res[0] if scroll_res else []):
+                neighbour_payload = neighbour.payload or {}
                 if not _user_can_read_evidence(neighbour_payload, current_user):
                     continue
                 chunk = EvidenceChunk(
@@ -718,11 +735,12 @@ async def get_evidence_context(
                     citation=neighbour_payload.get("citation", ""),
                     section=neighbour_payload.get("section", ""),
                 )
-                if direction == "preceding":
+                index = neighbour_payload.get("chunk_index")
+                if index == chunk_index - 1 and preceding is None:
                     preceding = chunk
-                else:
+                elif index == chunk_index + 1 and succeeding is None:
                     succeeding = chunk
-            except Exception:
-                logger.warning("Adjacent evidence lookup failed", exc_info=True)
+        except Exception:
+            logger.warning("Adjacent evidence lookup failed", exc_info=True)
 
     return EvidenceContext(target=target, preceding=preceding, succeeding=succeeding)

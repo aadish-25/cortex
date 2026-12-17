@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,6 +123,64 @@ class CostTracker:
             "gemini": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0, "is_free_tier": True, "models": {}},
         }
         self._user_stats: Dict[str, Dict[str, Any]] = {}
+        # Batched usage writes (API process only, see start_batch_writer). Without a running
+        # writer each row is written on its own session, as before.
+        self._pending_rows: List[TokenUsageLog] = []
+        self._flush_event: Optional[asyncio.Event] = None
+        self._writer_task: Optional["asyncio.Task[None]"] = None
+
+    # --- Batched usage writes ------------------------------------------------------------------
+    # A chat turn makes 3-5 LLM calls; each used to open a session and commit one row. The API
+    # process instead queues rows and a writer commits whatever is queued, at most every
+    # USAGE_FLUSH_INTERVAL_S seconds, in one session. Rows are flushed on shutdown, so only a
+    # hard crash can lose them, and then at most one interval's worth.
+    USAGE_FLUSH_INTERVAL_S = 1.0
+    USAGE_FLUSH_MAX_ROWS = 50
+
+    def start_batch_writer(self) -> None:
+        if self._writer_task is not None and not self._writer_task.done():
+            return
+        self._flush_event = asyncio.Event()
+        self._writer_task = asyncio.get_running_loop().create_task(self._batch_writer_loop())
+
+    async def stop_batch_writer(self) -> None:
+        """Stops the writer and commits every queued row (app shutdown)."""
+        task, self._writer_task = self._writer_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        await self.flush_pending_usage()
+        self._flush_event = None
+
+    async def _batch_writer_loop(self) -> None:
+        while True:
+            event = self._flush_event
+            if event is not None:
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=self.USAGE_FLUSH_INTERVAL_S)
+                except asyncio.TimeoutError:
+                    pass
+                event.clear()
+            await self.flush_pending_usage()
+
+    async def flush_pending_usage(self) -> int:
+        """Commits every queued usage row in one session. Returns how many were written."""
+        rows, self._pending_rows = self._pending_rows, []
+        if not rows:
+            return 0
+        try:
+            from backend.db.database import async_session
+
+            async with async_session() as telemetry_session:
+                telemetry_session.add_all(rows)
+                await telemetry_session.commit()
+            return len(rows)
+        except Exception as e:
+            logger.error("Failed to commit %d TokenUsageLog rows: %s", len(rows), e)
+            return 0
 
     def calculate_cost(
         self,
@@ -235,6 +293,11 @@ class CostTracker:
 
         # Every call is billed, whether or not the caller passed a session: the row is written on
         # its own short session so it never joins (or breaks) the caller's transaction.
+        if self._writer_task is not None and not self._writer_task.done():
+            self._pending_rows.append(log_entry)
+            if len(self._pending_rows) >= self.USAGE_FLUSH_MAX_ROWS and self._flush_event is not None:
+                self._flush_event.set()
+            return log_entry
         try:
             from backend.db.database import async_session
 

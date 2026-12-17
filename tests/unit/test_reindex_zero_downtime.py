@@ -249,7 +249,12 @@ async def test_sweeper_does_not_purge_live_vectors_while_doc_is_updating(async_s
         count_res = MagicMock()
         count_res.count = 1
         mock_qdrant.count.return_value = count_res
-        mock_qdrant.scroll.return_value = ([MagicMock(id="live-pt-1", payload={"doc_id": str(doc_id)})], None)
+        # Vectors for every live document (the forward pass reads this same scroll)
+        live_ids = (await session.execute(select(Document.id).where(Document.is_live == True))).scalars().all()  # noqa: E712
+        mock_qdrant.scroll.return_value = (
+            [MagicMock(id=f"live-pt-{i}", payload={"doc_id": str(i)}) for i in live_ids],
+            None,
+        )
 
         try:
             with patch("backend.worker.sweeper.get_redis_client", return_value=mock_redis):

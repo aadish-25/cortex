@@ -57,7 +57,7 @@ export function AdminNotificationBell() {
   useEffect(() => {
     if (user?.role !== 'Admin') return
     void loadNotifications()
-    const interval = setInterval(loadNotifications, 20_000)
+    const interval = setInterval(() => { if (!document.hidden) void loadNotifications() }, 20_000)
     return () => clearInterval(interval)
   }, [user?.role])
 

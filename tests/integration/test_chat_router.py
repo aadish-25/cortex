@@ -244,6 +244,66 @@ async def test_submit_message_feedback(auth_headers, test_user):
         data = res.json()
         assert data["status"] == "success"
         assert "feedback_id" in data
+        assert data["updated"] is False
+
+        # A second rating updates the same row
+        res = await client.post(
+            "/api/v1/chat/feedback",
+            json={"message_id": str(msg_id), "is_thumbs_up": False, "comment": "Changed my mind."},
+            headers=auth_headers,
+        )
+        assert res.status_code == 201
+        assert res.json()["updated"] is True
+        assert res.json()["feedback_id"] == data["feedback_id"]
+
+        # The messages page carries it, joined in by the same query that reads the messages
+        res = await client.get(f"/api/v1/chat/conversations/{conv_id}/messages", headers=auth_headers)
+        assert res.status_code == 200
+        page = res.json()
+        assert page["total"] == 1
+        assert page["items"][0]["user_feedback"]["is_thumbs_up"] is False
+        assert page["items"][0]["user_feedback"]["comment"] == "Changed my mind."
+
+        # Removing it is one scoped DELETE; the page then shows no feedback
+        res = await client.delete(f"/api/v1/chat/feedback/{msg_id}", headers=auth_headers)
+        assert res.status_code == 200
+        res = await client.get(f"/api/v1/chat/conversations/{conv_id}/messages", headers=auth_headers)
+        assert res.json()["items"][0]["user_feedback"] is None
+
+
+@pytest.mark.asyncio
+async def test_feedback_on_another_users_message_is_not_found(auth_headers, test_user):
+    """The single owner-checked query returns the same 404 for someone else's message."""
+    other_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    msg_id = uuid.uuid4()
+    async with async_session() as session:
+        session.add(User(
+            id=other_id,
+            name="Other Person",
+            username=f"other_{other_id.hex[:6]}",
+            email=f"other_{other_id.hex[:6]}@cortex.local",
+            job_title="Analyst",
+            hashed_password="hash",
+            role=test_user.role,
+            department=test_user.department,
+            clearance_level=test_user.clearance_level,
+            token_version=1,
+            is_active=True,
+        ))
+        await session.commit()
+        session.add(Conversation(id=conv_id, user_id=other_id, title="Not yours"))
+        session.add(Message(id=msg_id, conversation_id=conv_id, sender="assistant", content="Theirs"))
+        await session.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/chat/feedback",
+            json={"message_id": str(msg_id), "is_thumbs_up": True},
+            headers=auth_headers,
+        )
+        assert res.status_code == 404
 
 
 
@@ -429,7 +489,8 @@ async def test_get_evidence_context_success(auth_headers, test_user):
         "is_live": True,
     }
 
-    mock_client.scroll.side_effect = [([preceding_point], None), ([succeeding_point], None)]
+    # One scroll returns both neighbours (chunk_index - 1 and + 1)
+    mock_client.scroll.return_value = ([succeeding_point, preceding_point], None)
 
     from backend.core.evidence_tokens import create_evidence_token
     evidence_id = create_evidence_token("target-uuid", test_user.id)

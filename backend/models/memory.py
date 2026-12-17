@@ -3,6 +3,7 @@ from enum import Enum
 from typing import ClassVar, Optional
 import uuid
 
+from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
 
 
@@ -78,6 +79,8 @@ class UserMemory(SQLModel, table=True):
     """
 
     __tablename__: ClassVar[str] = "user_memories"
+    # A user's memories by status, most recently updated first (migration 0005)
+    __table_args__ = (Index("ix_user_memories_user_status_updated", "user_id", "status", "updated_at"),)
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     user_id: uuid.UUID = Field(foreign_key="users.id", index=True)

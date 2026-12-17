@@ -120,6 +120,7 @@ export function AdminDocuments() {
     const hasUpdating = result?.items.some((d) => d.status === 'UPDATING')
     if (!hasUpdating) return
     const timer = setInterval(() => {
+      if (document.hidden) return
       void load(pageRef.current, undefined, true)
     }, 2500)
     return () => clearInterval(timer)

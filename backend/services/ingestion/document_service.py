@@ -10,7 +10,7 @@ import uuid
 from fastapi import HTTPException, status
 from qdrant_client import QdrantClient, models
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func
+from sqlalchemy import delete as sa_delete, func
 from sqlmodel import and_, col, or_, select
 
 from backend.core.config import settings, BASE_DIR
@@ -162,8 +162,12 @@ async def finalize_document_activation(
     session: AsyncSession,
     doc_id: uuid.UUID,
     qdrant_client: Optional[QdrantClient] = None,
+    superseded_already_purged: bool = False,
 ) -> Document:
     """
+    `superseded_already_purged`: the caller's activate_document_version already deleted the older
+    versions' vectors, so they are not purged from Qdrant a second time here.
+
     Decision D4 Atomic Activation in SQL:
     1. Sets new document status=ACTIVE, is_live=True.
     2. Marks older versions of the same filename within the same department with is_live=False.
@@ -187,7 +191,7 @@ async def finalize_document_activation(
         qdrant_client = get_qdrant_client()
     # Collect superseded revision UUIDs (each upload creates a distinct Document.id UUID)
     superseded_ids = [older_doc.id for older_doc in old_versions]
-    if superseded_ids:
+    if superseded_ids and not superseded_already_purged:
         try:
             await asyncio.to_thread(purge_superseded_versions, qdrant_client, superseded_ids)
         except Exception:
@@ -290,8 +294,9 @@ async def delete_document(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
-    # 1. Purge points from Qdrant
-    qdrant_client.delete(
+    # 1. Purge points from Qdrant (in a worker thread: the client call blocks)
+    await asyncio.to_thread(
+        qdrant_client.delete,
         collection_name=settings.QDRANT_COLLECTION,
         points_selector=models.FilterSelector(
             filter=models.Filter(
@@ -304,17 +309,16 @@ async def delete_document(
             )
         ),
     )
-    invalidate_query_cache(qdrant_client)
+    await asyncio.to_thread(invalidate_query_cache, qdrant_client)
 
     # 2. Delete row from SQL database
     doc_id_value = doc.id
     doc_version = doc.version
     storage_path = doc.storage_path
-    log_result = await session.execute(
-        select(DocumentProcessingLog).where(DocumentProcessingLog.document_id == doc.id)
+    # One DELETE for the processing logs instead of loading and deleting them one by one
+    await session.execute(
+        sa_delete(DocumentProcessingLog).where(DocumentProcessingLog.document_id == doc.id)
     )
-    for processing_log in log_result.scalars().all():
-        await session.delete(processing_log)
     await session.delete(doc)
     await session.commit()
     if storage_path:

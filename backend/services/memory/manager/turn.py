@@ -27,6 +27,7 @@ from backend.services.memory.prompts import (
 )
 from backend.services.memory.store.repository import MemoryStore
 from backend.services.memory.style import (
+    ResponseStyle,
     apply_style_update,
     describe_change,
     describe_style,
@@ -48,11 +49,13 @@ async def decide_turn(
     user_message: str,
     active_memories: List[UserMemory],
     recent_user_message: Optional[str],
+    style: Optional[ResponseStyle] = None,
 ) -> Optional[TurnMemoryDecision]:
     """The single structured LLM call. Returns None when no model is available or it fails."""
     if not llm_gateway.is_configured() or not (user_message or "").strip():
         return None
-    style = await load_response_style(session, user_id)
+    if style is None:
+        style = await load_response_style(session, user_id)
     prompt = (
         f"Previous User Message: {recent_user_message or '(none)'}\n\n"
         f"Current Answer Style: {describe_style(style)}\n\n"
@@ -94,28 +97,32 @@ async def process_turn(
         status=MemoryStatus.ACTIVE.value,
         limit=CONTEXT_MEMORY_LIMIT,
         offset=0,
+        with_total=False,
     )
+    # Read once here: the turn call shows it to the model, and the result hands it to synthesis.
+    style = await load_response_style(session, user.id)
     decision = await decide_turn(
-        llm_gateway, session, user.id, user_message, active_memories, recent_user_message
+        llm_gateway, session, user.id, user_message, active_memories, recent_user_message, style=style
     )
     if decision is None:
-        return MemoryCommandResult(handled=False)
+        return MemoryCommandResult(handled=False, response_style=style)
 
     owned_by_id: Dict[str, UserMemory] = {str(m.id): m for m in active_memories}
     result = MemoryCommandResult(
         handled=False,
         remaining_user_query=(decision.remaining_user_query or "").strip() or None,
+        response_style=style,
     )
 
     # 1. Answer style.
     if not decision.style_update.is_empty():
         try:
-            style = await load_response_style(session, user.id)
             new_style = apply_style_update(style, decision.style_update)
             # Only a real change counts. The model often repeats the current style; that is
             # not an update and must not produce a "memory updated" card or confirmation.
             if new_style != style:
                 await save_response_style(session, user.id, new_style)
+                result.response_style = new_style
                 result.handled = True
                 result.actions_performed.append("STYLE")
                 result.updated.append({

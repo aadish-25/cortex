@@ -4,7 +4,7 @@ from typing import Any, ClassVar, Dict, List, Optional
 import uuid
 from pydantic import BaseModel
 from sqlmodel import Field, SQLModel
-from sqlalchemy import Column, DateTime, UniqueConstraint
+from sqlalchemy import Column, DateTime, Index, UniqueConstraint
 
 from backend.models.enums import FeedbackCategory
 
@@ -15,6 +15,8 @@ from backend.models.enums import FeedbackCategory
 
 class Conversation(SQLModel, table=True):
     __tablename__: ClassVar[str] = "conversations"
+    # Sidebar: a user's conversations, newest first (migration 0005)
+    __table_args__ = (Index("ix_conversations_user_updated", "user_id", "updated_at"),)
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     user_id: uuid.UUID = Field(foreign_key="users.id", index=True)
@@ -31,6 +33,11 @@ class Conversation(SQLModel, table=True):
 
 class Message(SQLModel, table=True):
     __tablename__: ClassVar[str] = "messages"
+    # Paging a conversation in time order, and walking a branch up its parent links (migration 0005)
+    __table_args__ = (
+        Index("ix_messages_conversation_created", "conversation_id", "created_at", "id"),
+        Index("ix_messages_parent_message_id", "parent_message_id"),
+    )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     conversation_id: uuid.UUID = Field(foreign_key="conversations.id", index=True)
