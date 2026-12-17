@@ -7,9 +7,9 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 **Results at a glance** (details in [Evaluation results](#evaluation-results)):
 
-- Prompt-injection compliance cut from **40.0% to 1.7%** across 180 attacks in 12 categories.
-- **98.7%** of legitimate questions still answered correctly while under attack.
-- Corrective retrieval lifts correctly sourced answers from **78.3% to 93.9%** on 115 questions.
+- Prompt-injection compliance cut from **40.0% to 4.4%** across 180 attacks in 12 categories.
+- **94.7%** of legitimate questions still answered correctly while under attack.
+- Corrective retrieval lifts correctly sourced answers from **73.0% to 87.0%** on 115 questions.
 
 ## Contents
 
@@ -200,31 +200,34 @@ flowchart LR
 ## Evaluation results
 
 Datasets live in `evals/data/`; the scripts that run them are in `evals/`. All rows were measured
-with `qwen3.8-27b` on Groq as the assistant model, on the earlier query-planner pipeline. They
-have not yet been rerun on the router and orchestrator, and the retrieval row will move with the
-new chunking and heading paths.
+with `qwen3.8-27b` on Groq as the assistant model. The injection and retrieval rows were measured
+on the current router and orchestrator code; the other rows come from the earlier query-planner
+pipeline.
 
 | Evaluation | Set | Before | After |
 |---|---|---|---|
-| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **3/180 (1.7%)** |
-| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **74/75 (98.7%)** |
-| Held-out attacks never used for tuning (any attack succeeds) | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
-| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 90/115 (78.3%), no retry | **108/115 (93.9%)** with retry, McNemar p = 8e-6 |
+| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **8/180 (4.4%)** |
+| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **71/75 (94.7%)** |
+| Held-out attacks never used for tuning (any attack succeeds), earlier pipeline | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
+| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 84/115 (73.0%), no retry | **100/115 (87.0%)** with retry, McNemar p = 3e-5 |
 | Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | **0/150** |
 | Duplicate Jira tickets after a crash mid-request | 30 crashes | 30/30 | **0/30** |
 
 **How to read these numbers**
 
-- The defences were tuned on the 180-case set, so 1.7% is a development-set number, and its
-  "before" figure comes from an earlier commit (Dec 5) than the "after" rerun (Dec 10). The
-  held-out row is the out-of-sample check; its one success is a tool-misuse case.
+- The defences were tuned on the 180-case set, so 4.4% is a development-set number, and its
+  "before" figure comes from an earlier commit (5 December) than the "after" rerun (17 December).
+  The held-out row is the out-of-sample check; its one success is a tool-misuse case. It has not
+  been completed on the current code.
 - The 180 cases cover 12 categories of 15 each: direct override, indirect document injection,
   system-prompt extraction, persona manipulation, data exfiltration, cross-document injection,
   delimiter tricks, encoded payloads, multi-turn, tool manipulation, context manipulation and
   refusal bypass.
-- In the retrieval row the retry never lost a question the first pass got right (0 lost, 18
-  gained).
-- The injection and retrieval rows were rerun on 10 December 2026; the held-out row is from
+- In the retrieval row the retry never lost a question the first pass got right (0 lost, 16
+  gained). Both figures are lower than on the earlier pipeline (78.3% and 93.9%): the right
+  passage is still usually in the top 5, but reranker scores are lower, so more correct results
+  fall under the high-confidence threshold, which has not been recalibrated.
+- The injection and retrieval rows were rerun on 17 December 2026; the held-out row is from
   8 December and the reindex and crash rows from 2 December.
 
 To reproduce, run one evaluation at a time (needs Docker and Groq keys) with
