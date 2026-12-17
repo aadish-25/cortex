@@ -32,6 +32,10 @@ from backend.services.orchestration.web_search_service import (
     PROMPT_DELIMITER_TAG_PATTERN,
     escape_external_untrusted_content,
 )
+from backend.services.retrieval.citation_markers import (
+    CitationMarkerStream,
+    normalize_citation_markers,
+)
 from backend.services.retrieval.citation_verifier import (
     remove_unsupported_citations,
     sanitize_out_of_range_citations,
@@ -1074,6 +1078,9 @@ class ChatService:
                     yield format_sse_frame("session_terminated", {"reason": "session_revoked"}, event_id=eid)
                     return
                 last_session_check = asyncio.get_running_loop().time()
+                # Every marker variant the model writes (【1】, ［１］, [^1]) becomes [1] before it is
+                # shown, verified or saved, so the client, the verifier and Sources all see one form.
+                marker_stream = CitationMarkerStream()
                 async for token in llm_service.generate_stream(
                     prompt=sandboxed_user_prompt,
                     system_prompt=full_system_prompt,
@@ -1092,6 +1099,7 @@ class ChatService:
                             yield format_sse_frame("session_terminated", terminated_payload, event_id=eid)
                             return
                         last_session_check = now
+                    token = marker_stream.feed(token)
                     if not token:
                         continue
                     full_assistant_text += token
@@ -1102,6 +1110,16 @@ class ChatService:
                         json.dumps({"delta": token}),
                     )
                     yield format_sse_frame("token", {"delta": token}, event_id=eid)
+                tail = marker_stream.flush()
+                if tail:
+                    full_assistant_text += tail
+                    streamed_text += tail
+                    eid = await redis_manager.append_stream_event(
+                        stream_key,
+                        "token",
+                        json.dumps({"delta": tail}),
+                    )
+                    yield format_sse_frame("token", {"delta": tail}, event_id=eid)
                 generation_complete = True  # F6: mark clean completion
 
             except Exception as stream_err:
@@ -1142,6 +1160,8 @@ class ChatService:
 
         # 10. Post-synthesis Citation Lexical & Factual Grounding Verification
         verification_summary = None
+        # Same canonical form for text that did not come through the stream above.
+        full_assistant_text = normalize_citation_markers(full_assistant_text)
         if full_assistant_text and (orch_res.evidence_chunks or orch_res.citation_map):
             valid_anchors = {
                 int(item["anchor"])

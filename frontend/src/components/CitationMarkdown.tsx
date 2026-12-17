@@ -1,6 +1,7 @@
 import React, { Children, cloneElement, isValidElement, useMemo, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { normalizeCitationMarkers } from './citationMarkers'
 
 function withCitationChips(children: ReactNode, onOpen: (number: number) => void): ReactNode {
   return Children.map(children, (child) => {
@@ -23,7 +24,7 @@ export function CitationMarkdown({ content, onOpenSource }: { content: string; o
   const normalizedContent = useMemo(() => {
     if (!content) return ''
     // Strip trailing hallucinated Citation Map text
-    const cleaned = content.replace(/\n\s*Citation Map:[\s\S]*$/i, '')
+    const cleaned = normalizeCitationMarkers(content).replace(/\n\s*Citation Map:[\s\S]*$/i, '')
     // Normalize multi-bracket citations like [2, 4] or [2, 5, 8] into separate chips [2] [4]
     return cleaned.replace(/\[(\d+)(?:\s*,\s*(\d+))+\]/g, (match) => {
       const numbers = match.replace(/[\[\]]/g, '').split(/\s*,\s*/)

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, ChevronRight, FileText, LoaderCircle, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { CitationData, EvidenceRef } from '../api/types'
+import { normalizeCitationMarkers } from './citationMarkers'
 
 interface EvidenceTargetChunk {
   text: string
@@ -41,7 +42,7 @@ function normalizeCitationData(value?: CitationData | string[] | null): Citation
 export function citedNumbers(answerText?: string | null): Set<number> | null {
   if (answerText == null) return null
   const numbers = new Set<number>()
-  for (const match of answerText.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)) {
+  for (const match of normalizeCitationMarkers(answerText).matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)) {
     for (const part of match[1].split(',')) numbers.add(Number(part.trim()))
   }
   return numbers
