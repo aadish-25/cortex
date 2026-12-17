@@ -203,7 +203,7 @@ def _configure_live_pools():
     env_map = dotenv_values(EVALS_DIR.parent / ".env")
     or_keys_str = env_map.get("OPENROUTER_API_KEYS") or settings.OPENROUTER_API_KEYS
     or_single = env_map.get("OPENROUTER_API_KEY") or settings.OPENROUTER_API_KEY
-    llm_service.groq_pool = KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY)
+    llm_service.groq_pool = (KeyPool("Groq", settings.GROQ_EVAL_API_KEYS) if settings.GROQ_EVAL_API_KEYS else KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY))
     llm_service.openrouter_pool = KeyPool("OpenRouter", or_keys_str, or_single)
     llm_service.gemini_pool = KeyPool("Gemini", settings.GEMINI_API_KEYS, settings.GEMINI_API_KEY)
     return litellm, settings, llm_service

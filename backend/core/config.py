@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     CORTEX_BOOTSTRAP_ADMIN_PASSWORD: str = ""
     # Provider Multi-Key Rotation Pools (Priority: Groq -> OpenRouter -> Gemini)
     GROQ_API_KEYS: str = ""
+    # Separate Groq keys for eval scripts only; evals fall back to GROQ_API_KEYS when empty.
+    GROQ_EVAL_API_KEYS: str = ""
     OPENROUTER_API_KEYS: str = ""
     GEMINI_API_KEYS: str = ""
 
