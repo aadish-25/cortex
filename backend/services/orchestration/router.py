@@ -139,13 +139,14 @@ def format_conversation_history(
     router can say which one a follow-up refers to.
     """
     if not history:
-        return f"[Prior Conversation Summary]: {summary}" if summary else ""
+        return escape_external_untrusted_content(f"[Prior Conversation Summary]: {summary}") if summary else ""
 
     system_msgs = [m for m in history if m.role == ChatRole.SYSTEM]
     dialogue = [m for m in history if m.role in (ChatRole.USER, ChatRole.ASSISTANT)]
-    summary_block = system_msgs[-1].content if system_msgs else (
+    # The summary is model-written from earlier turns (documents, web pages), so it is escaped like them.
+    summary_block = escape_external_untrusted_content(system_msgs[-1].content if system_msgs else (
         f"[Prior Conversation Summary]: {summary}" if summary else ""
-    )
+    ))
 
     lines: List[str] = []
     assistant_no = 0

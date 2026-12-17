@@ -378,7 +378,10 @@ class MemoryService:
             "[Additional Turns to Fold In]:\n"
             + "\n".join(f"{t.role.value}: {t.content}" for t in older_turns)
         )
-        older_text = "\n\n".join(older_sections)
+        # The turns hold user text and answers built from documents and web pages: escape them so
+        # nothing inside can close <turns> and pose as the compactor's instructions.
+        from backend.services.orchestration.web_search_service import escape_external_untrusted_content
+        older_text = escape_external_untrusted_content("\n\n".join(older_sections), strip_web_tags=False)
 
         summary_prompt = (
             "Produce an updated, dense, factual bullet-point executive brief capturing all key facts, "
