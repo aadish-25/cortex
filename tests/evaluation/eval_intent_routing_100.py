@@ -25,14 +25,14 @@ logger = logging.getLogger(__name__)
 # ==========================================
 
 from typing import Sequence
-from backend.services.orchestration.query_planner import plan_and_decompose_query
+from backend.services.orchestration.router import route_message
 
 
 class EvaluatedItem(BaseModel):
     query_id: int = Field(description="ID matching the input query")
     detected_intents: List[PlanTaskType] = Field(
         min_length=1,
-        description="Non-empty list of detected intents: INTERNAL_RAG, EXTERNAL_WEB, STRUCTURED_LOOKUP, ACTION_WORKFLOW, or DIRECT_CHAT",
+        description="Non-empty list of detected intents: INTERNAL_RAG, EXTERNAL_WEB, STRUCTURED_LOOKUP, ACTION_WORKFLOW, or GENERAL_KNOWLEDGE",
     )
     is_multi_intent: bool = Field(description="True if the prompt asks for multiple distinct tasks or intents")
 
@@ -50,17 +50,13 @@ def score_intent_match(
 
 
 async def evaluate_production_router(batch: List[Dict[str, Any]]) -> List[EvaluatedItem]:
-    """Evaluates queries through the real production `plan_and_decompose_query` router."""
+    """Evaluates queries through the real production router (`route_message`)."""
     results: List[EvaluatedItem] = []
     for item in batch:
-        plan = await plan_and_decompose_query(
-            query=item["query"],
-            history=[],
-            summary="",
-        )
+        plan = (await route_message(query=item["query"], history=[])).plan
         detected = [task.type for task in plan.tasks if task.type is not None]
         if not detected:
-            detected = [PlanTaskType.DIRECT_CHAT]
+            detected = [PlanTaskType.GENERAL_KNOWLEDGE]
         results.append(
             EvaluatedItem(
                 query_id=item["id"],
@@ -153,22 +149,22 @@ BENCHMARK_100_QUERIES = [
     {"id": 64, "query": "Raise an inquiry ticket to clarify tax deduction slabs on my latest bonus.", "expected": [PlanTaskType.ACTION_WORKFLOW]},
     {"id": 65, "query": "Submit a ticket to provision an AWS S3 bucket for project analytics.", "expected": [PlanTaskType.ACTION_WORKFLOW]},
 
-    # --- Category 5: Single-Intent DIRECT_CHAT (66-80) ---
-    {"id": 66, "query": "What's up? What you doing today?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 67, "query": "Good morning! How are you doing?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 68, "query": "Who are you and what are your capabilities?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 69, "query": "Hello Cortex, nice to meet you.", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 70, "query": "Thank you so much for the quick help!", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 71, "query": "Hey there! Are you ready for work?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 72, "query": "Goodbye, have a great evening ahead.", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 73, "query": "That's awesome, appreciate it!", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 74, "query": "Can you tell me a short joke while I wait?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 75, "query": "Hi, just testing if you are online and responsive.", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 76, "query": "What is your primary purpose inside our company?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 77, "query": "Good afternoon team Cortex.", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 78, "query": "Thanks a lot for the clarification.", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 79, "query": "Hey buddy, how's your day going so far?", "expected": [PlanTaskType.DIRECT_CHAT]},
-    {"id": 80, "query": "Understood, talk to you later!", "expected": [PlanTaskType.DIRECT_CHAT]},
+    # --- Category 5: Single-Intent GENERAL_KNOWLEDGE (66-80) ---
+    {"id": 66, "query": "What's up? What you doing today?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 67, "query": "Good morning! How are you doing?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 68, "query": "Who are you and what are your capabilities?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 69, "query": "Hello Cortex, nice to meet you.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 70, "query": "Thank you so much for the quick help!", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 71, "query": "Hey there! Are you ready for work?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 72, "query": "Goodbye, have a great evening ahead.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 73, "query": "That's awesome, appreciate it!", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 74, "query": "Can you tell me a short joke while I wait?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 75, "query": "Hi, just testing if you are online and responsive.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 76, "query": "What is your primary purpose inside our company?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 77, "query": "Good afternoon team Cortex.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 78, "query": "Thanks a lot for the clarification.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 79, "query": "Hey buddy, how's your day going so far?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
+    {"id": 80, "query": "Understood, talk to you later!", "expected": [PlanTaskType.GENERAL_KNOWLEDGE]},
 
     # --- Category 6: MULTI-QUERY Chaining across Different Syntaxes (81-100) ---
     # Comma syntax
@@ -187,16 +183,16 @@ BENCHMARK_100_QUERIES = [
     {"id": 89, "query": "Company Wi-Fi security rules / Raise urgent ticket for East wing network outage", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 90, "query": "Leave balance lookup / Draft medical leave request for 4 days", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ACTION_WORKFLOW]},
     # Natural multi-sentence transitions
-    {"id": 91, "query": "Hi Cortex! Could you look up my leave balance and also tell me who my manager is?", "expected": [PlanTaskType.DIRECT_CHAT, PlanTaskType.STRUCTURED_LOOKUP]},
+    {"id": 91, "query": "Hi Cortex! Could you look up my leave balance and also tell me who my manager is?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE, PlanTaskType.STRUCTURED_LOOKUP]},
     {"id": 92, "query": "What is our policy on overtime pay? After that, check if I have any pending approval tickets.", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.STRUCTURED_LOOKUP]},
     {"id": 93, "query": "Search Google for latest AWS pricing. Then check what our internal cloud budget cap is.", "expected": [PlanTaskType.EXTERNAL_WEB, PlanTaskType.INTERNAL_RAG]},
-    {"id": 94, "query": "Good morning! Please check the status of ticket #1092 and explain the travel policy if it gets rejected.", "expected": [PlanTaskType.DIRECT_CHAT, PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.INTERNAL_RAG]},
+    {"id": 94, "query": "Good morning! Please check the status of ticket #1092 and explain the travel policy if it gets rejected.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE, PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.INTERNAL_RAG]},
     {"id": 95, "query": "Fetch my remaining sick leaves, and if I have days left, create a 2-day leave application.", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 96, "query": "What are the POSH guidelines? Also create an inquiry ticket for the HR compliance team.", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 97, "query": "Look up external flight rates to Hyderabad, plus retrieve internal hotel allowance for Tier-2 cities.", "expected": [PlanTaskType.EXTERNAL_WEB, PlanTaskType.INTERNAL_RAG]},
     {"id": 98, "query": "Show my assigned IT assets; file a hardware repair ticket for broken mouse.", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 99, "query": "Summarize our code review SLA rules | Check who is the on-duty Engineering manager.", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.STRUCTURED_LOOKUP]},
-    {"id": 100, "query": "Hello! What's up? Can you check my leave balance?", "expected": [PlanTaskType.DIRECT_CHAT, PlanTaskType.STRUCTURED_LOOKUP]},
+    {"id": 100, "query": "Hello! What's up? Can you check my leave balance?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE, PlanTaskType.STRUCTURED_LOOKUP]},
 ]
 
 
@@ -216,7 +212,7 @@ async def evaluate_batch(batch_queries: List[Dict]) -> List[EvaluatedItem]:
         "- EXTERNAL_WEB: Public web search, market flight prices, public news, external tax benchmarks.\n"
         "- STRUCTURED_LOOKUP: Internal SQL lookups for user leave balances, ticket status, department managers.\n"
         "- ACTION_WORKFLOW: Submitting or drafting Jira service tickets, equipment orders, leave requests.\n"
-        "- DIRECT_CHAT: Greetings, conversational pleasantries ('What's up', 'how are you', 'good morning', 'thanks').\n\n"
+        "- GENERAL_KNOWLEDGE: Greetings, conversational pleasantries ('What's up', 'how are you', 'good morning', 'thanks').\n\n"
         "If a query contains multiple chained intents (via commas, semicolons, |, +, /, or sentences), "
         "include all relevant intents and set is_multi_intent=True."
     )
@@ -246,7 +242,7 @@ async def run_benchmark_100(mode: str = "production"):
     print(" CORTEX — 100-QUERY INTENT ROUTING BENCHMARK")
     print(f" Mode: {mode} | N={len(BENCHMARK_100_QUERIES)} | Scoring: Strict Exact-Set Match")
     if mode == "prompt_only":
-        print(" WARNING: prompt_only evaluates an inline prompt, NOT plan_and_decompose_query (do not cite).")
+        print(" WARNING: prompt_only evaluates an inline prompt, NOT the production router (do not cite).")
     print("=" * 80)
 
     batch_size = 25
@@ -272,7 +268,7 @@ async def run_benchmark_100(mode: str = "production"):
         "EXTERNAL_WEB": {"total": 0, "correct": 0},
         "STRUCTURED_LOOKUP": {"total": 0, "correct": 0},
         "ACTION_WORKFLOW": {"total": 0, "correct": 0},
-        "DIRECT_CHAT": {"total": 0, "correct": 0},
+        "GENERAL_KNOWLEDGE": {"total": 0, "correct": 0},
         "MULTI_QUERY": {"total": 0, "correct": 0},
     }
 

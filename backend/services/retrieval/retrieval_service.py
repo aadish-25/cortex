@@ -92,8 +92,17 @@ class SearchResult:
     rerank_latency_ms: float = 0.0
     crag_latency_ms: float = 0.0
     reranker_model: Optional[str] = None
-    # Set by the orchestrator once the single corrective (CRAG) pass has run for this task.
+    # Set by the RAG executor once the single corrective (CRAG) pass has run for this task.
     crag_attempted: bool = False
+    # A note shown next to the chunks (e.g. "this policy is being updated"), never instead of them.
+    notice: Optional[str] = None
+    # Debug counts for the turn trace.
+    dense_hits: int = 0
+    sparse_hits: int = 0
+    candidates: int = 0
+    seeded: int = 0
+    # Served from the semantic cache (chunks re-fetched with RBAC and re-ranked).
+    cache_hit: bool = False
 
 
 def build_3d_rbac_filter(user: User) -> models.Filter:
@@ -208,6 +217,7 @@ async def internal_knowledge_search(
     top_k: int = 5,
     alpha: Optional[float] = None,
     rrf_top_k: int = settings.RRF_TOP_K,
+    extra_candidates: Optional[List[Dict[str, Any]]] = None,
 ) -> SearchResult:
     """
     End-to-End Enterprise Retrieval Pipeline (Phase 2.5):
@@ -230,12 +240,28 @@ async def internal_knowledge_search(
         top_k=rrf_top_k,
         alpha=alpha,
     )
+    # Chunks an earlier answer was built from ("explain in detail") compete in the same rerank.
+    seeded = 0
+    if extra_candidates:
+        known = {str(c.get("id")) for c in candidates}
+        for extra in extra_candidates:
+            if str(extra.get("id")) not in known:
+                candidates.append(extra)
+                known.add(str(extra.get("id")))
+                seeded += 1
+    counts = {
+        "dense_hits": len(dense_hits),
+        "sparse_hits": len(sparse_hits),
+        "candidates": len(candidates),
+        "seeded": seeded,
+    }
     if not candidates:
         return SearchResult(
             query=query,
             confidence=ConfidenceLevel.LOW,
             chunks=[],
             fallback_message=FALLBACK_STRING,
+            **counts,
         )
 
     # 4. Neural Cross-Encoder Re-ranking off the event loop
@@ -258,6 +284,7 @@ async def internal_knowledge_search(
             reranker_scores=scores,
             rerank_latency_ms=rerank_latency_ms,
             reranker_model=active_reranker,
+            **counts,
         )
 
     return SearchResult(
@@ -269,4 +296,29 @@ async def internal_knowledge_search(
         reranker_scores=scores,
         rerank_latency_ms=rerank_latency_ms,
         reranker_model=active_reranker,
+        **counts,
     )
+
+
+async def fetch_chunks_by_ids(client: QdrantClient, user: User, chunk_ids: List[str]) -> List[Dict[str, Any]]:
+    """Loads earlier chunks by id, as rerank candidates. The user's RBAC filter is applied again,
+    so a chunk the user can no longer see (or a superseded version) simply does not come back."""
+    ids = [str(i) for i in chunk_ids if i][:20]
+    if not ids:
+        return []
+    id_and_access = models.Filter(must=[models.HasIdCondition(has_id=ids), build_3d_rbac_filter(user)])
+    points, _ = await asyncio.to_thread(
+        lambda: client.scroll(
+            collection_name=settings.QDRANT_COLLECTION,
+            scroll_filter=id_and_access,
+            limit=len(ids),
+            with_payload=True,
+            with_vectors=False,
+        )
+    )
+    out: List[Dict[str, Any]] = []
+    for p in points:
+        payload = dict(p.payload or {})
+        payload["id"] = str(p.id)
+        out.append(payload)
+    return out

@@ -35,6 +35,25 @@ POST_COMPACTION_RAW_RATIO = 0.45
 WindowState = Tuple[Optional[Conversation], Optional[str], List[ChatMessage], int, bool]
 
 
+def _to_chat_message(m: Message) -> ChatMessage:
+    """One stored message as a history turn, carrying the route and evidence of assistant turns."""
+    evidence: Optional[Dict[str, Any]] = None
+    if m.sender != "user" and getattr(m, "evidence", None):
+        try:
+            loaded = json.loads(m.evidence)
+            evidence = loaded if isinstance(loaded, dict) else None
+        except (TypeError, ValueError):
+            evidence = None
+    return ChatMessage(
+        role=ChatRole.USER if m.sender == "user" else ChatRole.ASSISTANT,
+        content=m.content,
+        timestamp=m.created_at,
+        message_id=m.id,
+        route=getattr(m, "route", None) if m.sender != "user" else None,
+        evidence=evidence,
+    )
+
+
 def _normalize_utc(dt: datetime) -> datetime:
     """Normalizes naive (SQLite) and aware (PostgreSQL) datetimes to UTC for safe comparison."""
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
@@ -94,8 +113,14 @@ class MemoryService:
         variant_index: int = 1,
         is_complete: bool = True,
         latency_ms: Optional[float] = None,
+        route: Optional[str] = None,
+        evidence: Optional[Dict[str, Any]] = None,
     ) -> Message:
-        """Persists a new user or assistant message to the database."""
+        """Persists a new user or assistant message to the database.
+
+        `route` and `evidence` (assistant turns) record what the answer was built from, so a later
+        "explain in detail" can reuse the same chunks. `evidence` is server-side only.
+        """
         cites_json = json.dumps(citations) if citations else None
         msg = Message(
             id=message_id or uuid.uuid4(),
@@ -107,6 +132,8 @@ class MemoryService:
             variant_index=variant_index,
             is_complete=is_complete,
             latency_ms=latency_ms,
+            route=route,
+            evidence=json.dumps(evidence) if evidence else None,
             created_at=datetime.now(timezone.utc),
         )
         session.add(msg)
@@ -171,14 +198,7 @@ class MemoryService:
             chain.reverse()
             if len(chain) > limit:
                 chain = chain[-limit:]
-            return [
-                ChatMessage(
-                    role=ChatRole.USER if m.sender == "user" else ChatRole.ASSISTANT,
-                    content=m.content,
-                    timestamp=m.created_at,
-                )
-                for m in chain
-            ]
+            return [_to_chat_message(m) for m in chain]
 
         stmt = (
             select(Message)
@@ -189,17 +209,7 @@ class MemoryService:
         res = await session.execute(stmt)
         messages = list(reversed(res.scalars().all()))
 
-        history: List[ChatMessage] = []
-        for m in messages:
-            role = ChatRole.USER if m.sender == "user" else ChatRole.ASSISTANT
-            history.append(
-                ChatMessage(
-                    role=role,
-                    content=m.content,
-                    timestamp=m.created_at,
-                )
-            )
-        return history
+        return [_to_chat_message(m) for m in messages]
 
     def build_user_context_block(self, user: User) -> str:
         """
@@ -368,7 +378,10 @@ class MemoryService:
             "[Additional Turns to Fold In]:\n"
             + "\n".join(f"{t.role.value}: {t.content}" for t in older_turns)
         )
-        older_text = "\n\n".join(older_sections)
+        # The turns hold user text and answers built from documents and web pages: escape them so
+        # nothing inside can close <turns> and pose as the compactor's instructions.
+        from backend.services.orchestration.web_search_service import escape_external_untrusted_content
+        older_text = escape_external_untrusted_content("\n\n".join(older_sections), strip_web_tags=False)
 
         summary_prompt = (
             "Produce an updated, dense, factual bullet-point executive brief capturing all key facts, "

@@ -36,6 +36,17 @@ function normalizeCitationData(value?: CitationData | string[] | null): Citation
   }
 }
 
+// Source numbers the answer actually cites ("[2]", "[1, 3]"). null when there is no answer text,
+// so callers without one keep showing every source.
+export function citedNumbers(answerText?: string | null): Set<number> | null {
+  if (answerText == null) return null
+  const numbers = new Set<number>()
+  for (const match of answerText.matchAll(/\[(\d+(?:\s*,\s*\d+)*)\]/g)) {
+    for (const part of match[1].split(',')) numbers.add(Number(part.trim()))
+  }
+  return numbers
+}
+
 const MAX_EVIDENCE_CACHE_ENTRIES = 300
 const evidenceCache = new Map<string, EvidenceContext>()
 const inFlightEvidence = new Map<string, Promise<EvidenceContext>>()
@@ -123,8 +134,11 @@ export async function prefetchEvidenceChunks(chunks?: EvidenceRef[] | null): Pro
   }
 }
 
-export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { open: boolean; onClose: () => void; citationValue?: CitationData | string[] | null; focusNumber?: number | null }) {
+export function SourcesDrawer({ open, onClose, citationValue, focusNumber, answerText }: { open: boolean; onClose: () => void; citationValue?: CitationData | string[] | null; focusNumber?: number | null; answerText?: string | null }) {
   const data = useMemo(() => normalizeCitationData(citationValue), [citationValue])
+  // Only sources the final answer cites are listed; the full evidence list stays saved with the message.
+  const cited = useMemo(() => citedNumbers(answerText), [answerText])
+  const isCited = (number?: number | null) => number != null && (cited === null || cited.has(number))
   const [selected, setSelected] = useState<EvidenceRef | null>(null)
   const [context, setContext] = useState<EvidenceContext | null>(null)
   const [loading, setLoading] = useState(false)
@@ -140,13 +154,13 @@ export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { o
     void prefetchEvidenceChunks(data.evidence_chunks)
     const match = focusNumber
       ? data.evidence_chunks.find((item) => item.anchor === focusNumber)
-      : data.evidence_chunks[0]
+      : data.evidence_chunks.find((item) => isCited(item.anchor))
     if (match) void selectEvidence(match)
     return () => {
       requestSeqRef.current += 1
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, focusNumber, data])
+  }, [open, focusNumber, data, cited])
 
   async function selectEvidence(item: EvidenceRef) {
     const seq = ++requestSeqRef.current
@@ -187,7 +201,7 @@ export function SourcesDrawer({ open, onClose, citationValue, focusNumber }: { o
     const label = data.citation_map[String(index + 1)] || citation
     const urlMatch = label.match(/https?:\/\/[^\s]+/)
     return { number: index + 1, citation: label, evidence: data.evidence_chunks.find((item) => item.anchor === index + 1), url: urlMatch?.[0].replace(/[),.;]+$/, '') }
-  })
+  }).filter((entry) => isCited(entry.number))
 
   return <>
     <button className="drawer-scrim" onClick={onClose} aria-label="Close sources panel" />

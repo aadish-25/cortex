@@ -4,7 +4,7 @@ from backend.services.orchestration.chat_service import (
     UNIFORM_FALLBACK_STRING,
     resolve_contextual_fallback,
 )
-from backend.services.orchestration.dag_orchestrator import OrchestratorResponse
+from backend.services.orchestration.orchestrator import OrchestratorResponse
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 
@@ -15,7 +15,7 @@ def test_fallback_disambiguation():
         tasks=[
             PlanTask(
                 id=1,
-                type=PlanTaskType.DIRECT_CHAT,
+                type=PlanTaskType.GENERAL_KNOWLEDGE,
                 query="I couldn't get your message, do you mean GitHub issues or do you mean something else?",
             )
         ],

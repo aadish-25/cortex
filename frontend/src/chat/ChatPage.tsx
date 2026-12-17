@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowUp, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, ExternalLink, FileSearch, FileText, GitBranch, LoaderCircle, Mic, MoreHorizontal, Pencil, Plus, RefreshCw, Search, ShieldAlert, Square, ThumbsDown, ThumbsUp, X } from 'lucide-react'
+import { ArrowUp, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, ExternalLink, FileSearch, FileText, LoaderCircle, Mic, MoreHorizontal, Pencil, Plus, RefreshCw, Search, ShieldAlert, Square, ThumbsDown, ThumbsUp, X } from 'lucide-react'
 import { joinTranscriptSegments, useSpeechRecognition } from '../hooks/useSpeechRecognition'
 import { api, streamChat, type StreamEvent } from '../api/client'
 import type { ChatMessage, CitationData, Conversation, Page } from '../api/types'
@@ -9,10 +9,11 @@ import { CitationMarkdown } from '../components/CitationMarkdown'
 import CortexLogo from '../components/CortexLogo'
 import { Modal } from '../components/Modal'
 import { SourcesDrawer, prefetchEvidenceChunks } from '../components/SourcesDrawer'
-import { DagVisualizerModal, type DagTraceData } from '../components/DagVisualizerModal'
+import { DebugTracePanel, type TurnDebugData } from '../components/DebugTracePanel'
 import { ThemeButton, useTheme } from '../components/ThemeToggle'
 import { AdminNotificationBell } from '../admin/AdminNotificationBell'
 import { safeRandomUUID } from '../lib/uuid'
+import MentionTextarea, { type MentionTool } from '../components/MentionTextarea'
 
 interface MemoryEventData {
   actions: string[]
@@ -31,7 +32,7 @@ interface UIMessage extends ChatMessage {
   actionDraft?: any
   corpusGap?: any
   memoryEvent?: MemoryEventData
-  dagTrace?: DagTraceData
+  debugTrace?: TurnDebugData
 }
 
 function greeting() {
@@ -46,27 +47,9 @@ function formatResponseDuration(ms?: number | null): string | null {
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-function formatTimingBreakdown(dagTrace?: DagTraceData | null, totalMs?: number | null): string {
-  const parts: string[] = []
+function formatTimingBreakdown(totalMs?: number | null): string {
   const totalLabel = formatResponseDuration(totalMs)
-  if (totalLabel) parts.push(`Total: ${totalLabel}`)
-  if (dagTrace?.node_details) {
-    const labels: Array<[string, string]> = [
-      ['planner', 'Planner'],
-      ['internal_rag', 'Search'],
-      ['crag_recovery', 'CRAG'],
-      ['reranker', 'Rerank'],
-      ['synthesis', 'Synthesis'],
-    ]
-    for (const [id, name] of labels) {
-      const node = dagTrace.node_details[id]
-      if (node && node.status === 'completed') {
-        const formatted = formatResponseDuration(node.latency_ms)
-        if (formatted) parts.push(`${name}: ${formatted}`)
-      }
-    }
-  }
-  return parts.join(' · ') || 'Response generation time'
+  return totalLabel ? `Total: ${totalLabel}` : 'Response generation time'
 }
 
 function citationData(value?: CitationData | string[] | null): CitationData | null {
@@ -264,14 +247,13 @@ function formatMessageTime(createdAt?: string | Date): string {
   return isToday ? `Today, ${timeStr}` : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
 }
 
-const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onInspectDag: _onInspectDag, onSelectVariant, feedbackState, busy }: {
+const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSelectVariant, feedbackState, busy }: {
   message: UIMessage
   variants: UIMessage[]
   allMessages: UIMessage[]
   onOpenSources: (message: UIMessage, number?: number, customData?: CitationData | null) => void
   onRegenerate: (message: UIMessage, customInstruction?: string) => void
   onFeedback: (message: UIMessage, positive: boolean) => void
-  onInspectDag?: (dagTrace: DagTraceData) => void
   onSelectVariant?: (variantId: string) => void
   feedbackState?: Record<string, { positive: boolean; category?: string; comment?: string }>
   busy: boolean
@@ -288,8 +270,8 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
   const hasSources = Boolean(sources?.citations?.length || sources?.evidence_chunks?.length || Object.keys(sources?.citation_map || {}).length)
   const latestStep = active.steps && active.steps.length > 0 ? active.steps[active.steps.length - 1] : null
   const isCompacting = Boolean(active.streaming && latestStep?.stage === 'compacting')
-  const durationLabel = formatResponseDuration(active.latency_ms ?? active.dagTrace?.total_latency_ms)
-  const durationTooltip = formatTimingBreakdown(active.dagTrace, active.latency_ms ?? active.dagTrace?.total_latency_ms)
+  const durationLabel = formatResponseDuration(active.latency_ms)
+  const durationTooltip = formatTimingBreakdown(active.latency_ms)
 
   return <article className="assistant-message">
     <div className="assistant-avatar"><CortexLogo size={27} /></div>
@@ -306,25 +288,12 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
       {active.actionDraft && <ActionDraftCard draft={active.actionDraft} />}
       {active.error && <div className="inline-error">{active.error}</div>}
       {active.interrupted && <div className="partial-note">This response was interrupted. The partial answer has been saved.</div>}
+      {active.debugTrace && <DebugTracePanel trace={active.debugTrace} />}
       {!active.streaming && <div className="message-toolbar">
         <div className="message-toolbar-left">
           <button className={`message-action like-btn ${currentFeedback?.positive === true ? 'active' : ''}`} onClick={() => onFeedback(active, true)} title={currentFeedback?.positive === true ? 'Undo helpful' : 'Helpful'} aria-label="Helpful"><ThumbsUp size={14} /></button>
           <button className={`message-action dislike-btn ${currentFeedback?.positive === false ? 'active' : ''}`} onClick={() => onFeedback(active, false)} title={currentFeedback?.positive === false ? 'Edit feedback' : 'Not helpful'} aria-label="Not helpful"><ThumbsDown size={14} /></button>
           <button className="message-action" onClick={() => void navigator.clipboard?.writeText(active.content)} title="Copy answer"><Copy size={14} /></button>
-          {user?.role === 'Admin' && active.dagTrace && (
-            <button
-              type="button"
-              className="message-action"
-              disabled
-              aria-disabled="true"
-              title="Execution DAG (Temporarily disabled)"
-              aria-label="Inspect Execution DAG (Temporarily disabled)"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--muted)', opacity: 0.45, cursor: 'not-allowed' }}
-            >
-              <GitBranch size={13} />
-              <span style={{ fontSize: 11 }}>DAG</span>
-            </button>
-          )}
           <div className="message-menu-wrap">
             <button className="message-action" onClick={() => { setMenuOpen((value) => !value); setSubmenuOpen(false) }} aria-label="More answer actions"><MoreHorizontal size={17} /></button>
             {menuOpen && <><button className="menu-dismiss" onClick={() => { setMenuOpen(false); setSubmenuOpen(false) }} aria-label="Close actions" /><div className="message-menu chatgpt-popover">
@@ -521,6 +490,9 @@ function ActionDraftCard({ draft }: { draft: any }) {
   const [editDescription, setEditDescription] = useState(currentDraft.description || '')
   const [editPriority, setEditPriority] = useState(currentDraft.priority || 'MEDIUM')
   const [editNotes, setEditNotes] = useState(currentDraft.domain_fields?.notes || '')
+  // Set when Cortex couldn't tell the department's Jira space: the user picks one of Jira's real spaces.
+  const spaceChoices: Array<{ key: string; name: string }> = currentDraft.space_choices || []
+  const [editSpace, setEditSpace] = useState(currentDraft.project_key || '')
   const [submitting, setSubmitting] = useState(false)
   const [reviewError, setReviewError] = useState('')
 
@@ -529,6 +501,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
     setEditDescription(currentDraft.description || '')
     setEditPriority(currentDraft.priority || 'MEDIUM')
     setEditNotes(currentDraft.domain_fields?.notes || '')
+    setEditSpace(currentDraft.project_key || '')
     setReviewError('')
     setIsReviewOpen(true)
   }
@@ -548,7 +521,12 @@ function ActionDraftCard({ draft }: { draft: any }) {
     const nextDescription = editDescription.trim()
     const nextPriority = editPriority
     const nextNotes = editNotes.trim()
+    const nextSpace = editSpace.trim()
     if (!nextTitle || !nextDescription) return
+    if (spaceChoices.length > 0 && !nextSpace) {
+      setReviewError('Pick the Jira space for this ticket.')
+      return
+    }
 
     setIsReviewOpen(false)
     setStatus('SUBMITTING')
@@ -560,7 +538,8 @@ function ActionDraftCard({ draft }: { draft: any }) {
         nextTitle !== (currentDraft.title || '') ||
         nextDescription !== (currentDraft.description || '') ||
         nextPriority !== (currentDraft.priority || 'MEDIUM') ||
-        nextNotes !== (currentDraft.domain_fields?.notes || '')
+        nextNotes !== (currentDraft.domain_fields?.notes || '') ||
+        nextSpace !== (currentDraft.project_key || '')
       ) {
         const updated = await api<any>(`/api/v1/actions/${currentDraft.draft_id}`, {
           method: 'PATCH',
@@ -569,6 +548,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
             description: nextDescription,
             priority: nextPriority,
             domain_fields: nextNotes ? { notes: nextNotes } : {},
+            ...(nextSpace && nextSpace !== (currentDraft.project_key || '') ? { project_key: nextSpace } : {}),
           }),
         })
         setCurrentDraft((prev: any) => ({ ...prev, ...updated }))
@@ -617,7 +597,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
           </span>
           <div className="action-draft-meta-tags">
             <span className="workflow-tag">PROPOSED JIRA WORKFLOW</span>
-            <span className="project-key-tag">[{currentDraft.project_key || 'ENG'}]</span>
+            <span className="project-key-tag">[{currentDraft.project_key || 'space to pick'}]</span>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -638,6 +618,7 @@ function ActionDraftCard({ draft }: { draft: any }) {
           <span><strong>Requester:</strong> {user?.name || 'Employee'}</span>
         </div>
         <p className="ticket-description">{currentDraft.description || 'No description provided.'}</p>
+        {Boolean(currentDraft.routing_note) && <p className="ticket-routing-note">{currentDraft.routing_note}</p>}
         {Boolean(currentDraft.domain_fields?.notes) && (
           <div className="ticket-notes-box">
             <small>ATTACHED NOTES / DETAILS:</small>
@@ -726,11 +707,23 @@ function ActionDraftCard({ draft }: { draft: any }) {
         <Modal title="Review & Submit Jira Ticket" onClose={closeReviewModal} wide>
           <form className="stack-form" onSubmit={handleConfirmSubmit}>
             <div style={{ padding: '10px 14px', background: 'var(--surface-soft)', border: '1px solid var(--border)', borderRadius: 8, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, fontSize: 11 }}>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TARGET KEY</small><strong>Jira-[{currentDraft.project_key || 'ENG'}]-PENDING</strong></div>
-              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PROJECT SPACE</small><strong>[{currentDraft.project_key || 'ENG'}]</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>TARGET KEY</small><strong>Jira-[{editSpace || '?'}]-PENDING</strong></div>
+              <div><small style={{ color: 'var(--muted)', display: 'block' }}>PROJECT SPACE</small><strong>[{editSpace || '?'}]</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>DEPARTMENT</small><strong>{currentDraft.department || 'Engineering'}</strong></div>
               <div><small style={{ color: 'var(--muted)', display: 'block' }}>REQUESTER</small><strong>{user?.name}</strong></div>
             </div>
+
+            {spaceChoices.length > 0 && (
+              <label style={{ marginTop: 10 }}>
+                Jira space *
+                <select value={editSpace} onChange={(e) => setEditSpace(e.target.value)} required>
+                  <option value="">Pick the space this ticket belongs in</option>
+                  {spaceChoices.map((space) => (
+                    <option key={space.key} value={space.key}>{space.name ? `${space.name} (${space.key})` : space.key}</option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <label style={{ marginTop: 10 }}>
               Summary / Title *
@@ -869,12 +862,12 @@ export function ChatPage() {
   const [editingUserId, setEditingUserId] = useState<string | null>(null)
   const [editDraftText, setEditDraftText] = useState('')
   const [input, setInput] = useState('')
-  const [inspectingDag, setInspectingDag] = useState<DagTraceData | null>(null)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [historyPage, setHistoryPage] = useState(1)
   const [historyPages, setHistoryPages] = useState(1)
   const [isStreaming, setIsStreaming] = useState(false)
   const [selectedModel, setSelectedModel] = useState('')
+  const [mentionTools, setMentionTools] = useState<MentionTool[]>([])
   const [models, setModels] = useState<Array<{ id: string; name: string; provider: string; badge: string }>>([])
   const [sourceMessage, setSourceMessage] = useState<UIMessage | null>(null)
   const [sourceNumber, setSourceNumber] = useState<number | null>(null)
@@ -985,7 +978,7 @@ export function ChatPage() {
             corpusGap: prev?.corpusGap,
             memoryEvent: prev?.memoryEvent,
             steps: prev?.steps,
-            dagTrace: prev?.dagTrace,
+            debugTrace: prev?.debugTrace,
           }
         }) as UIMessage[]
         if (!prepend || page === 1) return mapped
@@ -1049,6 +1042,13 @@ export function ChatPage() {
   }, [conversationId, loadMessages])
 
   useEffect(() => {
+    // Only connectors that are set up and allowed for this user are offered after "@".
+    api<Array<{ name: string; label: string; configured: boolean; available: boolean }>>('/api/v1/chat/connectors')
+      .then((items) => setMentionTools(items.filter((item) => item.available).map(({ name, label }) => ({ name, label }))))
+      .catch(() => setMentionTools([]))
+  }, [])
+
+  useEffect(() => {
     api<Array<{ id: string; name: string; provider: string; badge: string }>>('/api/v1/chat/available-models').then((items) => {
       setModels(items)
       if (items[0]) setSelectedModel((current) => current || items[0].id)
@@ -1102,12 +1102,18 @@ export function ChatPage() {
       const citationData = event.data as CitationData
       patchMessage(assistantId, { citations: citationData })
       void prefetchEvidenceChunks(citationData?.evidence_chunks)
+    } else if (event.type === 'answer_corrected') {
+      // The citation check dropped [n] markers its source does not support; show the cleaned text.
+      if (typeof event.data?.content === 'string') {
+        flushBufferedTokens()
+        patchMessage(assistantId, { content: event.data.content })
+      }
     } else if (event.type === 'action_card') {
       patchMessage(assistantId, { actionDraft: event.data })
     } else if (event.type === 'memory_event') {
       patchMessage(assistantId, { memoryEvent: event.data as MemoryEventData })
-    } else if (event.type === 'dag_trace') {
-      patchMessage(assistantId, { dagTrace: event.data as DagTraceData })
+    } else if (event.type === 'turn_debug') {
+      patchMessage(assistantId, { debugTrace: event.data as TurnDebugData })
     } else if (event.type === 'corpus_gap') {
       patchMessage(assistantId, { corpusGap: event.data })
     } else if (event.type === 'interrupted') {
@@ -1307,7 +1313,7 @@ export function ChatPage() {
       actionDraft: undefined,
       corpusGap: undefined,
       memoryEvent: undefined,
-      dagTrace: undefined,
+      debugTrace: undefined,
       latency_ms: undefined,
     }
     setMessages((current) => [...current, placeholder])
@@ -1527,7 +1533,6 @@ export function ChatPage() {
                 }}
                 onRegenerate={regenerate}
                 onFeedback={feedback}
-                onInspectDag={setInspectingDag}
                 onSelectVariant={(variantId) => selectBranchVariant(node.user.id, variantId)}
                 feedbackState={feedbackState}
                 busy={isStreaming}
@@ -1548,7 +1553,6 @@ export function ChatPage() {
               }}
               onRegenerate={regenerate}
               onFeedback={feedback}
-              onInspectDag={setInspectingDag}
               feedbackState={feedbackState}
               busy={isStreaming}
             />
@@ -1557,10 +1561,9 @@ export function ChatPage() {
       </div>}
     </div>
 
-    <div className="composer-area"><form className="composer" onSubmit={submit}><textarea value={composerValue} onChange={(event) => { if (speech.isListening) { speech.cancelListening() } setInput(event.target.value) }} onKeyDown={handleKeyDown} placeholder={speech.isListening ? 'Listening… speak your question' : 'Ask about a policy, process, or anything in your workspace…'} rows={2} /><div className="composer-footer"><div className="composer-footer-left"><div className="model-picker-wrap"><button type="button" className="model-picker" onClick={() => setShowModelPicker((value) => !value)}><span className="model-indicator" />{models.find((item) => item.id === selectedModel)?.name || 'Default model'}<ChevronDown size={14} /></button>{showModelPicker && <><button type="button" className="menu-dismiss" onClick={() => setShowModelPicker(false)} aria-label="Close model picker" /><div className="model-menu composer-model-menu">{models.map((model) => <button type="button" key={model.id} className={selectedModel === model.id ? 'selected' : ''} onClick={() => { setSelectedModel(model.id); setShowModelPicker(false) }}><span><strong>{model.name}</strong><small>{model.provider} · {model.badge}</small></span>{selectedModel === model.id && <Check size={15} />}</button>)}</div></>}</div><span className="composer-hint">Answers are grounded in sources you can access.</span></div><div className="composer-actions"><span className="keyboard-hint">Shift + Enter for a new line</span><button type="button" className={`mic-button${speech.isListening ? ' listening' : ''}`} disabled={!speech.isSupported} onClick={speech.toggleListening} aria-pressed={speech.isListening} title={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'} aria-label={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'}><Mic size={16} /></button>{isStreaming ? <button type="button" className="stop-button" onClick={stopGeneration} title="Stop response" aria-label="Stop AI response"><Square size={12} fill="currentColor" /></button> : <button className="send-button" type="submit" disabled={!composerValue.trim()} aria-label="Send message"><ArrowUp size={18} /></button>}</div></div></form><p className="composer-disclaimer">Cortex can make mistakes. Check the cited source before acting on important information.</p></div>
+    <div className="composer-area"><form className="composer" onSubmit={submit}><MentionTextarea value={composerValue} tools={mentionTools} onChange={(value) => { if (speech.isListening) { speech.cancelListening() } setInput(value) }} onKeyDown={handleKeyDown} placeholder={speech.isListening ? 'Listening… speak your question' : 'Ask about your documents, search the web, or type @ for a connected tool…'} rows={2} /><div className="composer-footer"><div className="composer-footer-left"><div className="model-picker-wrap"><button type="button" className="model-picker" onClick={() => setShowModelPicker((value) => !value)}><span className="model-indicator" />{models.find((item) => item.id === selectedModel)?.name || 'Default model'}<ChevronDown size={14} /></button>{showModelPicker && <><button type="button" className="menu-dismiss" onClick={() => setShowModelPicker(false)} aria-label="Close model picker" /><div className="model-menu composer-model-menu">{models.map((model) => <button type="button" key={model.id} className={selectedModel === model.id ? 'selected' : ''} onClick={() => { setSelectedModel(model.id); setShowModelPicker(false) }}><span><strong>{model.name}</strong><small>{model.provider} · {model.badge}</small></span>{selectedModel === model.id && <Check size={15} />}</button>)}</div></>}</div><span className="composer-hint">Answers are grounded in sources you can access.</span></div><div className="composer-actions"><span className="keyboard-hint">Shift + Enter for a new line</span><button type="button" className={`mic-button${speech.isListening ? ' listening' : ''}`} disabled={!speech.isSupported} onClick={speech.toggleListening} aria-pressed={speech.isListening} title={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'} aria-label={speech.isSupported ? (speech.isListening ? 'Stop voice input' : 'Voice input') : 'Voice input not supported in this browser'}><Mic size={16} /></button>{isStreaming ? <button type="button" className="stop-button" onClick={stopGeneration} title="Stop response" aria-label="Stop AI response"><Square size={12} fill="currentColor" /></button> : <button className="send-button" type="submit" disabled={!composerValue.trim()} aria-label="Send message"><ArrowUp size={18} /></button>}</div></div></form><p className="composer-disclaimer">Cortex can make mistakes. Check the cited source before acting on important information.</p></div>
 
-    {sourceMessage && <SourcesDrawer open={Boolean(sourceMessage)} onClose={() => { setSourceMessage(null); setSourceNumber(null); setSourceData(null) }} citationValue={sourceData || resolveMessageCitations(sourceMessage, messages)} focusNumber={sourceNumber} />}
-    {inspectingDag && <DagVisualizerModal dagTrace={inspectingDag} onClose={() => setInspectingDag(null)} />}
+    {sourceMessage && <SourcesDrawer open={Boolean(sourceMessage)} onClose={() => { setSourceMessage(null); setSourceNumber(null); setSourceData(null) }} citationValue={sourceData || resolveMessageCitations(sourceMessage, messages)} focusNumber={sourceNumber} answerText={(messages.find((item) => item.id === sourceMessage.id) || sourceMessage).content} />}
     {dislikeModalTarget && <Modal title="Share feedback" onClose={() => setDislikeModalTarget(null)}><form onSubmit={handleDislikeSubmit}>
       <div className="feedback-categories">
         {FEEDBACK_CATEGORIES.map((cat) => <button type="button" key={cat.id} className={`feedback-pill ${dislikeCategory === cat.id ? 'selected' : ''}`} onClick={() => setDislikeCategory(dislikeCategory === cat.id ? '' : cat.id)}>{cat.label}</button>)}

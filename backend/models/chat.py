@@ -46,6 +46,8 @@ class Message(SQLModel, table=True):
     variant_index: int = Field(default=1, description="Variant version number, e.g. 1, 2")
     is_complete: bool = Field(default=True, description="False when generation was interrupted and the saved answer is partial")
     latency_ms: Optional[float] = Field(default=None, nullable=True, description="End-to-end backend response generation time in milliseconds")
+    route: Optional[str] = Field(default=None, nullable=True, description="Assistant only: the route(s) the answer came from, e.g. 'INTERNAL_RAG'")
+    evidence: Optional[str] = Field(default=None, nullable=True, description="Assistant only, server-side: JSON of chunk ids, scores and the standalone query. Never sent to the browser.")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -63,7 +65,7 @@ class MessageFeedback(SQLModel, table=True):
 
 
 # ==========================================
-# Conversational Planning & DAG Models (Pydantic)
+# Conversation, routing and plan models (Pydantic)
 # ==========================================
 
 class ChatRole(str, Enum):
@@ -76,6 +78,10 @@ class ChatMessage(BaseModel):
     role: ChatRole
     content: str
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # Assistant turns only: which route answered and what evidence it used (see Message.evidence).
+    message_id: Optional[uuid.UUID] = None
+    route: Optional[str] = None
+    evidence: Optional[Dict[str, Any]] = None
 
 
 class PlanTaskType(str, Enum):
@@ -86,11 +92,11 @@ class PlanTaskType(str, Enum):
     GITHUB_SEARCH = "GITHUB_SEARCH"        # Read-only code, PRs, issues (Phase 6)
     DRIVE_SEARCH = "DRIVE_SEARCH"          # Read-only Shared Drive & Docs (Phase 6)
     ADMIN_OPERATION = "ADMIN_OPERATION"    # Privileged operational inspection/reindex tools
-    DIRECT_CHAT = "DIRECT_CHAT"            # Chit-chat, greetings, clarifications
+    GENERAL_KNOWLEDGE = "GENERAL_KNOWLEDGE"  # No lookup: general knowledge, small talk, clarifications
 
 
 class ToolAction(str, Enum):
-    """Typed sub-actions emitted by the Fast LLM planner so tools don't rely on regex heuristics."""
+    """Typed sub-actions the router emits so executors don't re-parse the query."""
     NONE = "none"
     DRIVE_LIST = "drive_list"
     DRIVE_SEARCH = "drive_search"
@@ -106,6 +112,11 @@ class ToolAction(str, Enum):
     GITHUB_PR_DIFF = "github_pr_diff"
     GITHUB_WORKFLOW_STATUS = "github_workflow_status"
     JIRA_GET_ISSUE = "jira_get_issue"
+    JIRA_LIST_PROJECTS = "jira_list_projects"
+    JIRA_SEARCH_ISSUES = "jira_search_issues"
+    JIRA_CREATE_ISSUE = "jira_create_issue"
+    JIRA_ADD_COMMENT = "jira_add_comment"
+    JIRA_TRANSITION_ISSUE = "jira_transition_issue"
     SQL_MY_TICKETS = "sql_my_tickets"
     SQL_TICKET_STATUS = "sql_ticket_status"
     SQL_LEAVE_BALANCE = "sql_leave_balance"
@@ -118,7 +129,7 @@ class ToolAction(str, Enum):
 
 
 class UpstreamContext(BaseModel):
-    """Typed structured payload extracted from upstream DAG task outputs for downstream tasks."""
+    """Typed entities and summaries from the parts a dependent part relies on."""
     issue_numbers: List[int] = Field(default_factory=list)
     pr_numbers: List[int] = Field(default_factory=list)
     file_paths: List[str] = Field(default_factory=list)
@@ -134,7 +145,7 @@ class PlanTask(BaseModel):
     query: str
     tool_action: Optional[ToolAction] = None
     depends_on: List[int] = Field(default_factory=list)
-    # Typed arguments emitted by the planner so tools never re-parse `query` with regex
+    # Typed arguments emitted by the router so executors never re-parse `query` with regex
     issue_number: Optional[int] = None
     pr_number: Optional[int] = None
     file_path: Optional[str] = None
@@ -152,9 +163,5 @@ class PlanTask(BaseModel):
 class ExecutionPlan(BaseModel):
     tasks: List[PlanTask]
     original_query: str
-    is_memory_command: bool = False
     rounds_executed: int = 1
     reflection_notes: List[str] = Field(default_factory=list)
-    should_save_memory: bool = False
-    memory_fact: Optional[str] = None
-    memory_category: Optional[str] = None

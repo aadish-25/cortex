@@ -46,6 +46,7 @@ async def run_rbac_126(
 ) -> Dict[str, Any]:
     from qdrant_client import models as qmodels
     from backend.core.config import settings
+    settings.SEMANTIC_CACHE_ENABLED = False  # every eval question must run a real search
     from backend.db.qdrant import get_qdrant_client
     from backend.services.retrieval.retrieval_service import (
         build_3d_rbac_filter,

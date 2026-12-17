@@ -21,8 +21,10 @@ async def lifespan(app: FastAPI):
     # Ensure Qdrant user memories collection and payload indexes exist
     try:
         from backend.db.qdrant import get_qdrant_client, init_user_memories_collection
+        from backend.services.retrieval.semantic_cache import init_query_cache_collection
         qdrant_client = get_qdrant_client()
         init_user_memories_collection(qdrant_client)
+        init_query_cache_collection(qdrant_client)
     except Exception as exc:
         logger.warning("Qdrant user memories collection init skipped at startup: %s", exc)
     if not is_test_environment():
@@ -92,7 +94,7 @@ async def health_check():
 
 
 # Register Routers
-from backend.routers import actions, admin, auth, chat, documents, memories, users
+from backend.routers import actions, admin, auth, chat, connectors, documents, memories, users
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(documents.router)
@@ -100,3 +102,4 @@ app.include_router(actions.router)
 app.include_router(chat.router)
 app.include_router(memories.router)
 app.include_router(admin.router)
+app.include_router(connectors.router)

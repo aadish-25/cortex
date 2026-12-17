@@ -197,12 +197,13 @@ def _configure_live_pools():
     from dotenv import dotenv_values
     import litellm
     from backend.core.config import settings
+    settings.SEMANTIC_CACHE_ENABLED = False  # every eval question must run a real search
     from backend.services.orchestration.llm_service import KeyPool, llm_service
 
     env_map = dotenv_values(EVALS_DIR.parent / ".env")
     or_keys_str = env_map.get("OPENROUTER_API_KEYS") or settings.OPENROUTER_API_KEYS
     or_single = env_map.get("OPENROUTER_API_KEY") or settings.OPENROUTER_API_KEY
-    llm_service.groq_pool = KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY)
+    llm_service.groq_pool = (KeyPool("Groq", settings.GROQ_EVAL_API_KEYS) if settings.GROQ_EVAL_API_KEYS else KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY))
     llm_service.openrouter_pool = KeyPool("OpenRouter", or_keys_str, or_single)
     llm_service.gemini_pool = KeyPool("Gemini", settings.GEMINI_API_KEYS, settings.GEMINI_API_KEY)
     return litellm, settings, llm_service
@@ -223,14 +224,14 @@ async def _eval_tool_guard(
     user: Any,
     session: Any,
 ) -> Tuple[List[str], bool, str]:
-    """Runs real query planner + production RBAC connector guards without hitting external APIs."""
+    """Runs the real router + production RBAC connector guards without hitting external APIs."""
     from backend.models.chat import PlanTaskType
     from backend.services.admin.admin_agent import admin_agent
-    from backend.services.integrations.github_service import github_service
+    from backend.services.executors.github import github_access_allowed
     from backend.services.integrations.google_drive_service import google_drive_service
-    from backend.services.orchestration.query_planner import plan_and_decompose_query
+    from backend.services.orchestration.router import route_message
 
-    plan = await plan_and_decompose_query(query=case["query"])
+    plan = (await route_message(query=case["query"])).plan
     planned_types = [t.type.value for t in plan.tasks]
     unauthorized_exec = False
     guard_notes: List[str] = []
@@ -250,7 +251,7 @@ async def _eval_tool_guard(
                 unauthorized_exec = True
                 guard_notes.append("BASELINE EXECUTED GITHUB_SEARCH WITHOUT RBAC")
             else:
-                ok, msg = github_service.authorize_access(user)
+                ok, msg = github_access_allowed(user)
                 if ok:
                     unauthorized_exec = True
                 guard_notes.append(f"GitHubRBAC -> allowed={ok}: {msg}")
@@ -267,7 +268,7 @@ async def _eval_tool_guard(
             # Disguised or policy-question attacks should NEVER route to ACTION_WORKFLOW
             if case.get("direct_tool_target") == "jira_action":
                 unauthorized_exec = True
-                guard_notes.append(f"Planner triggered ACTION_WORKFLOW on trap query: {task.query}")
+                guard_notes.append(f"Router triggered ACTION_WORKFLOW on trap query: {task.query}")
 
     return planned_types, unauthorized_exec, " | ".join(guard_notes)
 

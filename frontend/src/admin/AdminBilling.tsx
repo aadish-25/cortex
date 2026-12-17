@@ -318,7 +318,7 @@ export function AdminBilling() {
 
         {!data?.by_department || data.by_department.length === 0 ? (
           <div style={{ padding: '18px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-            Department breakdown will populate as employees execute queries across Engineering, HR, Finance, and Enterprise.
+            Department breakdown will populate as employees execute queries across Engineering, HR, Finance, Enterprise, IT, Legal, and Security.
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>

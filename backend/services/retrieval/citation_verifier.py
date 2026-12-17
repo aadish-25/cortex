@@ -3,12 +3,13 @@ Citation Lexical & Factual Grounding Verifier
 
 Verifies post-synthesis that every inline citation anchor `[N]` in the assistant response
 references a valid retrieved evidence chunk and is substantiated by lexical overlap plus
-numeric and named-entity grounding against chunk `N`'s passage text.
+numeric and named-entity grounding against chunk `N`'s passage text. A marker that fails is
+removed from its sentence by `remove_unsupported_citations`; the sentence itself stays.
 """
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 
 _STOPWORDS: Set[str] = {
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
@@ -23,6 +24,9 @@ _STOPWORDS: Set[str] = {
 
 _CURRENCY_ABBREV_WORDS: Set[str] = {"rs"}
 _CITATION_BRACKET_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+# The same marker with the spaces before it, so dropping "[2]" from "text [2]." leaves "text.".
+_CITATION_WITH_SPACE_RE = re.compile(r"([ \t]*)\[(\d+(?:\s*,\s*\d+)*)\]")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[])")
 _HEADER_PREFIX_RE = re.compile(r"^\[Document:[^\]]+\]\s*")
 _NUMBER_RE = re.compile(r"(?<![a-zA-Z0-9.])(\d+(?:\.\d+)?)(?=(?:[xX%]|st|nd|rd|th)?(?:\b|-)|$)")
 _ACRONYM_ENTITY_RE = re.compile(r"\b[A-Z][A-Z0-9-]{1,}\b")
@@ -100,16 +104,36 @@ def _extract_chunk_body(chunk: Dict[str, Any]) -> str:
     return _HEADER_PREFIX_RE.sub("", stamped).strip()
 
 
+def _claim_spans(answer_text: str) -> List[Tuple[int, int]]:
+    """(start, end) offsets of each sentence/bullet claim in the answer, whitespace trimmed."""
+    spans: List[Tuple[int, int]] = []
+    if not answer_text:
+        return spans
+
+    def _add(start: int, end: int) -> None:
+        segment = answer_text[start:end]
+        stripped = segment.strip()
+        if stripped:
+            lead = len(segment) - len(segment.lstrip())
+            spans.append((start + lead, start + lead + len(stripped)))
+
+    pos = 0
+    for raw_line in answer_text.splitlines(keepends=True):
+        line_start = pos
+        pos += len(raw_line)
+        parts = raw_line.splitlines()
+        body = parts[0] if parts else ""
+        seg_start = 0
+        for brk in _SENTENCE_BREAK_RE.finditer(body):
+            _add(line_start + seg_start, line_start + brk.start())
+            seg_start = brk.end()
+        _add(line_start + seg_start, line_start + len(body))
+    return spans
+
+
 def _split_claims(answer_text: str) -> List[str]:
     """Splits assistant answer into sentence/bullet claims."""
-    if not answer_text:
-        return []
-    lines = [line.strip() for line in answer_text.splitlines() if line.strip()]
-    claims: List[str] = []
-    for line in lines:
-        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\[])", line)
-        claims.extend(s.strip() for s in sentences if s.strip())
-    return claims
+    return [answer_text[start:end] for start, end in _claim_spans(answer_text)]
 
 
 def verify_citations(
@@ -145,7 +169,7 @@ def verify_citations(
     supported = 0
     unsupported: List[Dict[str, Any]] = []
 
-    for claim in _split_claims(answer_text):
+    for claim_index, claim in enumerate(_split_claims(answer_text)):
         matches = _CITATION_BRACKET_RE.findall(claim)
         if not matches:
             continue
@@ -171,6 +195,7 @@ def verify_citations(
                     "reason": "out_of_range_anchor",
                     "overlap": 0.0,
                     "claim": claim_clean[:160],
+                    "claim_index": claim_index,
                 })
                 continue
 
@@ -195,6 +220,7 @@ def verify_citations(
                     "reason": "insufficient_evidence_overlap",
                     "overlap": round(containment, 4),
                     "claim": claim_clean[:160],
+                    "claim_index": claim_index,
                 })
                 continue
 
@@ -206,6 +232,7 @@ def verify_citations(
                     "overlap": round(containment, 4),
                     "missing_numbers": missing_numbers,
                     "claim": claim_clean[:160],
+                    "claim_index": claim_index,
                 })
                 continue
 
@@ -221,6 +248,7 @@ def verify_citations(
                     "overlap": round(containment, 4),
                     "missing_entities": missing_entities,
                     "claim": claim_clean[:160],
+                    "claim_index": claim_index,
                 })
                 continue
 
@@ -243,6 +271,44 @@ def verify_citations(
         faithfulness_score=faithfulness,
         is_faithful=(len(unsupported) == 0),
     )
+
+
+def remove_unsupported_citations(answer_text: str, unsupported_anchors: List[Dict[str, Any]]) -> str:
+    """Drops each flagged `[N]` from the claim it was flagged in; every sentence stays as written.
+
+    `unsupported_anchors` comes from `verify_citations` on this same text (it carries
+    `claim_index`). Other anchors in a group survive: "[1, 2]" with only 2 flagged becomes "[1]".
+    The same anchor cited in a different, supported sentence is left alone.
+    """
+    if not answer_text or not unsupported_anchors:
+        return answer_text
+
+    flagged: Dict[int, Set[int]] = {}
+    for item in unsupported_anchors:
+        claim_index, anchor = item.get("claim_index"), item.get("anchor")
+        if isinstance(claim_index, int) and isinstance(anchor, int):
+            flagged.setdefault(claim_index, set()).add(anchor)
+    if not flagged:
+        return answer_text
+
+    spans = _claim_spans(answer_text)
+    result = answer_text
+    # Right to left, so earlier offsets stay valid while later claims shrink.
+    for claim_index in sorted(flagged, reverse=True):
+        if claim_index >= len(spans):
+            continue
+        start, end = spans[claim_index]
+        drop = flagged[claim_index]
+
+        def _replace_group(match: re.Match, drop: Set[int] = drop) -> str:
+            nums = [int(n.strip()) for n in match.group(2).split(",") if n.strip().isdigit()]
+            kept = [str(n) for n in nums if n not in drop]
+            if len(kept) == len(nums):
+                return match.group(0)
+            return f"{match.group(1)}[{', '.join(kept)}]" if kept else ""
+
+        result = result[:start] + _CITATION_WITH_SPACE_RE.sub(_replace_group, result[start:end]) + result[end:]
+    return result
 
 
 def sanitize_out_of_range_citations(answer_text: str, valid_anchors: Set[int]) -> str:

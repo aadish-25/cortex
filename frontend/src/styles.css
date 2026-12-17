@@ -960,3 +960,57 @@ h1, h2, h3 { font-family: 'Manrope', 'DM Sans', sans-serif; letter-spacing: -.03
 .memory-event-copy span { color: var(--muted); font-size: 10px; }
 
 
+
+/* Debug trace panel (DEBUG_TRACE on the backend) */
+.debug-trace { margin-top: 10px; border: 1px dashed var(--border, #d0d4da); border-radius: 8px; font-size: 12px; }
+.debug-trace-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 10px; background: none; border: 0; color: var(--muted, #6b7280); cursor: pointer; text-align: left; }
+.debug-summary { margin-left: auto; }
+.debug-count-error { color: var(--danger, #e03131); font-weight: 600; }
+.debug-count-warn { color: var(--warning, #e8a33d); font-weight: 600; }
+.debug-list { list-style: none; margin: 0; padding: 0 6px 6px; }
+.debug-row { border-top: 1px solid var(--border, #eceef1); }
+.debug-row-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px; background: none; border: 0; color: inherit; cursor: pointer; text-align: left; }
+.debug-stage { font-size: 11px; opacity: 0.8; min-width: 110px; }
+.debug-message { flex: 1; }
+.debug-reason { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-2, #f1f3f5); }
+.debug-time { font-size: 10px; opacity: 0.6; }
+.debug-error .debug-message { color: var(--danger, #e03131); }
+.debug-details { margin: 2px 0 6px 30px; padding: 6px 8px; background: var(--surface-2, #f6f7f9); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 260px; overflow: auto; }
+
+/* Chat box @mentions: a highlight layer behind a transparent-text textarea, and the tool menu. */
+.mention-input { position: relative; }
+.composer .mention-input textarea { position: relative; z-index: 1; scrollbar-gutter: stable; color: transparent; caret-color: var(--text); background: transparent; }
+.composer .mention-input textarea::selection { color: transparent; background: var(--primary-soft); }
+.mention-layer { position: absolute; z-index: 0; inset: 0; scrollbar-gutter: stable; padding: 4px 2px; overflow: hidden; color: var(--text); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; pointer-events: none; box-sizing: border-box; }
+.mention-chip { color: var(--primary); background: var(--primary-soft); border-radius: 4px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }
+.mention-menu { position: absolute; z-index: 20; left: 0; bottom: calc(100% + 6px); min-width: 220px; padding: 5px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
+.mention-menu-title { padding: 4px 8px 6px; color: var(--muted-2); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+.mention-menu button { display: flex; width: 100%; align-items: baseline; gap: 8px; padding: 7px 8px; color: var(--text); background: transparent; border: 0; border-radius: 7px; text-align: left; cursor: pointer; font-size: 12px; }
+.mention-menu button.active { background: var(--surface-hover, rgba(148, 163, 184, 0.12)); }
+.mention-menu button small { color: var(--muted); font-size: 10px; }
+.ticket-routing-note { margin: 6px 0 0; padding: 6px 9px; color: var(--text); background: color-mix(in srgb, #f59e0b 12%, transparent); border-left: 3px solid #f59e0b; border-radius: 6px; font-size: 11px; }
+
+/* Admin Connectors page */
+.connector-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; }
+.connector-actions { display: flex; align-items: center; gap: 10px; }
+.connector-status { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; color: var(--muted); background: var(--surface-hover, rgba(148, 163, 184, 0.12)); }
+.connector-status.connected { color: #15803d; background: rgba(34, 197, 94, 0.12); }
+.connector-status.error { color: #dc2626; background: rgba(239, 68, 68, 0.12); }
+.connector-status.disabled { color: var(--muted-2); }
+.connector-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); cursor: pointer; }
+.connector-status-message { margin: -8px 0 12px; font-size: 11px; }
+.connector-form { display: flex; flex-direction: column; gap: 12px; }
+.connector-field-label { display: flex; align-items: center; gap: 5px; }
+.connector-source { margin-left: auto; color: var(--muted-2); font-size: 9px; font-weight: 600; }
+.connector-source.saved { color: var(--primary); }
+.connector-help { color: var(--muted-2); font-size: 10px; font-weight: 500; }
+.connector-form textarea { min-height: 70px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.connector-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.connector-remove { color: #dc2626; }
+.connector-ok, .connector-error, .connector-warning { margin: 0; padding: 7px 10px; border-radius: 7px; font-size: 11px; }
+.connector-ok { color: #15803d; background: rgba(34, 197, 94, 0.1); }
+.connector-error { color: #dc2626; background: rgba(239, 68, 68, 0.1); }
+.connector-warning { color: var(--text); background: color-mix(in srgb, #f59e0b 12%, transparent); }
+.connector-advanced { display: flex; flex-direction: column; gap: 12px; }
+.connector-advanced summary { cursor: pointer; color: var(--muted); font-size: 11px; font-weight: 700; margin-bottom: 4px; }
+.connector-advanced[open] > label { margin-top: 10px; }

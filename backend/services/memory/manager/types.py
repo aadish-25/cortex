@@ -4,13 +4,17 @@ from typing import Any, Dict, List, Optional
 from backend.models.memory import UserMemory
 
 EXACT_DUPLICATE_THRESHOLD = 0.88
+# Untuned: 0.52 has not been measured against any labelled set. Leave it as is until a retrieval
+# eval (relevant vs. unrelated memories per query) picks a value; it is the only threshold used for
+# reading memories, so changing it by feel shifts every turn's context.
 MEMORY_RETRIEVAL_THRESHOLD = 0.52
 
 
 @dataclass
 class MemoryCommandResult:
     handled: bool = False
-    is_pure_memory_command: bool = False
+    # The part of the message that still needs an answer once the memory and answer-style
+    # instructions are taken out. None when nothing is left.
     remaining_user_query: Optional[str] = None
     actions_performed: List[str] = field(default_factory=list)
     saved: List[Dict[str, Any]] = field(default_factory=list)
@@ -22,6 +26,12 @@ class MemoryCommandResult:
     failed: List[str] = field(default_factory=list)
     clarification_question: Optional[str] = None
     factual_summary: str = ""
+
+    @property
+    def is_memory_only(self) -> bool:
+        """True when memory handled the turn and no question is left: the memory reply is the whole
+        answer. Decided from remaining_user_query alone, so there is one signal, not two that must agree."""
+        return self.handled and not (self.remaining_user_query or "").strip()
 
     def has_mutations(self) -> bool:
         return bool(self.saved or self.updated or self.deleted or self.rejected)

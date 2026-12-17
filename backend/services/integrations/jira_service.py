@@ -3,10 +3,13 @@ import base64
 import itertools
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
+from pydantic import BaseModel, Field
 
 from backend.core.config import settings
+from backend.services.integrations.connector_store import connector_store
 from backend.core.logging_config import is_test_environment
 from backend.core.rate_limiter import rate_limiter
 from backend.models.enums import Role, TicketPriority, TicketTaxonomy
@@ -22,7 +25,8 @@ def idempotency_label_for_ticket(ticket_id: str) -> str:
     clean_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(ticket_id).strip().lower())
     return f"cortex-ticket-{clean_id}"
 
-# Default department to Jira Project Key routing
+# Seed department -> space map: used only when Jira cannot be asked for its spaces. Normally the
+# space is worked out from Jira's own project list (JiraService.space_for_department).
 DEPARTMENT_PROJECT_MAP: Dict[str, str] = {
     "engineering": "ENG",
     "eng": "ENG",
@@ -37,6 +41,33 @@ DEPARTMENT_PROJECT_MAP: Dict[str, str] = {
     "billing": "FNA",
     "finops": "FNA",
 }
+
+class JiraHTTPError(RuntimeError):
+    """Jira answered with an error status. `kind` is what the user/admin is told."""
+
+    def __init__(self, status: int, path: str, body: str = ""):
+        self.status = status
+        self.kind = jira_failure_kind(status)
+        # The body stays in the text because create_issue retries on field names in it; show users
+        # JIRA_FAILURE_MESSAGES[kind], never str(exc).
+        super().__init__(f"Jira API call to {path} failed (HTTP {status}): {body}")
+
+
+JIRA_FAILURE_MESSAGES: Dict[str, str] = {
+    "AUTH_FAILED": "Jira rejected the credentials (check the email and API token).",
+    "FORBIDDEN": "The Jira account has no permission for this.",
+    "NOT_FOUND": "Jira could not find that project, issue or transition.",
+    "RATE_LIMITED": "Jira is rate limiting requests; try again in a minute.",
+    "BAD_REQUEST": "Jira rejected the request (a field or value is not valid there).",
+    "NOT_CONFIGURED": "Jira is not set up (base URL, email and API token are needed).",
+    "UNREACHABLE": "Jira could not be reached.",
+    "ERROR": "Jira returned an error.",
+}
+
+
+def jira_failure_kind(status: int) -> str:
+    return {400: "BAD_REQUEST", 401: "AUTH_FAILED", 403: "FORBIDDEN", 404: "NOT_FOUND", 429: "RATE_LIMITED"}.get(status, "ERROR")
+
 
 # Jira Cloud Standard Priority Names
 JIRA_PRIORITY_MAP: Dict[TicketPriority, str] = {
@@ -143,6 +174,13 @@ def build_adf_description(
     }
 
 
+PROJECTS_CACHE_SECONDS = 600
+
+
+class _SpaceMatch(BaseModel):
+    project_key: Optional[str] = Field(default=None, description="A key from the list, or null")
+
+
 class JiraService:
     """
     Production Async Jira Service Management (JSM) & Atlassian Cloud REST API v3 Client.
@@ -159,14 +197,131 @@ class JiraService:
         email: Optional[str] = None,
         token: Optional[str] = None,
     ) -> None:
-        self.base_url = (base_url or settings.JIRA_BASE_URL).rstrip("/")
-        self.email = (email or settings.JIRA_API_EMAIL).strip()
-        self.token = (token or settings.JIRA_API_TOKEN).strip()
-        self._auth_header: Optional[str] = None
+        # Explicit arguments (tests) win; otherwise settings saved on the admin Connectors page,
+        # then .env (see connector_store).
+        self._base_url_override = base_url
+        self._email_override = email
+        self._token_override = token
+        # Spaces read from Jira (short-lived) and department -> space matches worked out from them,
+        # both per Jira site, so changing the site on the Connectors page starts afresh.
+        self._projects_cache: Tuple[float, str, List[Dict[str, str]]] = (0.0, "", [])
+        self._learned: Dict[Tuple[str, str], str] = {}
 
-        if self.email and self.token:
-            auth_bytes = f"{self.email}:{self.token}".encode("utf-8")
-            self._auth_header = f"Basic {base64.b64encode(auth_bytes).decode('utf-8')}"
+    @property
+    def base_url(self) -> str:
+        if self._base_url_override is not None:
+            return self._base_url_override.rstrip("/")
+        return str(connector_store.value("jira", "base_url", settings.JIRA_BASE_URL)).strip().rstrip("/")
+
+    @property
+    def email(self) -> str:
+        if self._email_override is not None:
+            return self._email_override.strip()
+        return str(connector_store.value("jira", "email", settings.JIRA_API_EMAIL)).strip()
+
+    @property
+    def token(self) -> str:
+        if self._token_override is not None:
+            return self._token_override.strip()
+        return str(connector_store.value("jira", "api_token", settings.JIRA_API_TOKEN)).strip()
+
+    @property
+    def _auth_header(self) -> Optional[str]:
+        email, token = self.email, self.token
+        if not (email and token):
+            return None
+        return f"Basic {base64.b64encode(f'{email}:{token}'.encode('utf-8')).decode('utf-8')}"
+
+    @property
+    def project_map(self) -> Dict[str, str]:
+        """Department -> space: matches worked out from this Jira site's spaces, over the seed map."""
+        learned = {dept: key for (site, dept), key in self._learned.items() if site == self.base_url}
+        return {**DEPARTMENT_PROJECT_MAP, **learned}
+
+    async def live_projects(self) -> List[Dict[str, str]]:
+        """This Jira site's spaces (key, name, description), cached 10 minutes; [] when Jira can't be asked."""
+        if not self.is_configured or (is_test_environment() and self._base_url_override is None):
+            return []  # tests never ask the real Jira site from .env
+        at, site, cached = self._projects_cache
+        if site == self.base_url and cached and time.monotonic() - at < PROJECTS_CACHE_SECONDS:
+            return cached
+        projects: List[Dict[str, str]] = []
+        try:
+            start = 0
+            while True:
+                page = await self._make_request(
+                    "GET", "/rest/api/3/project/search",
+                    params={"expand": "description", "maxResults": 100, "startAt": start},
+                )
+                values = page.get("values", []) if isinstance(page, dict) else []
+                projects += [
+                    {"key": str(p.get("key") or "").upper(), "name": str(p.get("name") or ""),
+                     "description": str(p.get("description") or "")[:200]}
+                    for p in values if p.get("key")
+                ]
+                if page.get("isLast", True) or not values or len(projects) >= 500:
+                    break
+                start += len(values)
+        except Exception as exc:
+            logger.warning("Could not read the Jira space list: %s", type(exc).__name__)
+            return cached if site == self.base_url else []
+        self._projects_cache = (time.monotonic(), self.base_url, projects)
+        return projects
+
+    async def space_for_department(self, department: Optional[str]) -> Tuple[Optional[str], List[Dict[str, str]]]:
+        """(space key, choices). The space this department's tickets go to, worked out from the spaces
+        Jira reports: a space whose key or name is the department, else a small structured LLM pick
+        among them. The result is remembered. When nothing clearly fits, the key is None and
+        `choices` lists the real spaces so the user can pick on the draft card. When Jira can't be
+        asked, the seed map answers (choices empty)."""
+        norm = (department or "").strip().lower()
+        projects = await self.live_projects()
+        choices = [{"key": p["key"], "name": p["name"]} for p in projects]
+        if not norm:
+            return None, choices
+        learned = self._learned.get((self.base_url, norm))
+        if not projects:
+            return learned or self.project_for_department(norm), []
+        keys = {p["key"] for p in projects}
+        if learned in keys:
+            return learned, choices
+        exact = [p["key"] for p in projects if norm in (p["key"].lower(), p["name"].strip().lower())]
+        pick = exact[0] if len(exact) == 1 else await self._match_space(department or "", projects)
+        if pick in keys:
+            self._learned[(self.base_url, norm)] = pick
+            return pick, choices
+        return None, choices
+
+    async def _match_space(self, department: str, projects: List[Dict[str, str]]) -> Optional[str]:
+        from backend.services.orchestration.llm_service import llm_service
+
+        if not llm_service.is_configured():
+            return None
+        listing = "\n".join(
+            f"- {p['key']}: {p['name']}" + (f" ({p['description']})" if p["description"] else "") for p in projects[:150]
+        )
+        try:
+            res = await llm_service.generate_structured(
+                prompt=(
+                    "Which Jira space holds the tickets of the department below? Pick a key from the list "
+                    "only when that space clearly is this department's (same team or function, under any "
+                    "name or abbreviation). If none clearly fits, or several could, answer null.\n"
+                    f"Department: {department[:80]}\nSpaces:\n{listing}"
+                ),
+                response_model=_SpaceMatch,
+                role="helper",
+                temperature=0.0,
+            )
+        except Exception as exc:
+            logger.warning("Space match for a department failed: %s", type(exc).__name__)
+            return None
+        key = (getattr(res, "project_key", None) or "").strip().upper()
+        return key or None
+
+    async def user_space(self, user: Any) -> Optional[str]:
+        """The space of the user's own department (worked out once, then remembered)."""
+        key, _ = await self.space_for_department(getattr(user, "department", "") or "")
+        return key
 
     @property
     def is_configured(self) -> bool:
@@ -184,9 +339,72 @@ class JiraService:
     def resolve_project_key(self, department: Optional[str]) -> str:
         """Resolves target Jira project key from department name."""
         if not department:
-            return settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
+            return self.default_project_key
         dept_norm = department.strip().lower()
-        return DEPARTMENT_PROJECT_MAP.get(dept_norm, settings.JIRA_DEFAULT_PROJECT_KEY or "ENG")
+        return self.project_map.get(dept_norm, self.default_project_key)
+
+    def project_for_department(self, department: Optional[str]) -> Optional[str]:
+        """The Jira space mapped to a department, or None when none is ("Finance department" -> FNA).
+
+        Unlike resolve_project_key this never falls back to the default space, so a caller can tell
+        the user instead of quietly filing somewhere else.
+        """
+        dept_norm = (department or "").strip().lower()
+        if not dept_norm:
+            return None
+        mapping = self.project_map
+        if dept_norm in mapping:
+            return mapping[dept_norm]
+        # A department written with extra words ("finance team"): one word naming a mapped department.
+        keys = {mapping[w] for w in re.split(r"[^a-z]+", dept_norm) if w in mapping}
+        return keys.pop() if len(keys) == 1 else None
+
+    @property
+    def default_project_key(self) -> str:
+        saved = str(connector_store.value("jira", "default_project", "") or "").strip().upper()
+        return saved or settings.JIRA_DEFAULT_PROJECT_KEY or "ENG"
+
+    def configured_spaces(self) -> List[Dict[str, Any]]:
+        """The spaces Cortex files tickets into, from the department map: key -> departments."""
+        spaces: Dict[str, List[str]] = {}
+        for dept, key in self.project_map.items():
+            spaces.setdefault(key, []).append(dept)
+        default = self.default_project_key
+        spaces.setdefault(default, [])
+        return [
+            {"key": key, "name": key, "departments": depts, "is_default": key == default}
+            for key, depts in spaces.items()
+        ]
+
+    async def list_spaces(self, user: Any) -> Dict[str, Any]:
+        """The Jira spaces (projects) Cortex can use, live from Jira when it answers, else the map.
+
+        Read-only. Each space says which departments' tickets go there and whether this user may
+        read its tickets (can_read_project), so nothing more is revealed than names and keys.
+        """
+        await self.user_space(user)
+        configured = {s["key"]: s for s in self.configured_spaces()}
+        source = "configured"
+        spaces: List[Dict[str, Any]] = list(configured.values())
+        if self.is_configured:
+            try:
+                live = await self.list_projects()
+                if live:
+                    source = "jira"
+                    spaces = [
+                        {
+                            "key": str(p.get("key") or ""),
+                            "name": str(p.get("name") or p.get("key") or ""),
+                            "departments": configured.get(str(p.get("key") or ""), {}).get("departments", []),
+                            "is_default": str(p.get("key") or "") == self.default_project_key,
+                        }
+                        for p in live if p.get("key")
+                    ]
+            except Exception as exc:
+                logger.warning("Could not list Jira projects live; using the configured map: %s", exc)
+        for space in spaces:
+            space["can_read"] = self.can_read_project(user, space["key"])
+        return {"status": "SUCCESS", "source": source, "spaces": spaces}
 
     def resolve_issue_type(self, taxonomy: TicketTaxonomy, available_types: Optional[List[str]] = None) -> str:
         """
@@ -253,11 +471,12 @@ class JiraService:
 
                     if resp.status_code in (200, 201):
                         return resp.json()
+                    if resp.status_code == 204:
+                        return {}
 
                     # Handle 400 or other errors
-                    error_text = resp.text
-                    logger.error("Jira API error (HTTP %d): %s", resp.status_code, error_text)
-                    raise RuntimeError(f"Jira API call to {path} failed (HTTP {resp.status_code}): {error_text}")
+                    logger.error("Jira API error (HTTP %d) on %s: %s", resp.status_code, path, resp.text[:500])
+                    raise JiraHTTPError(resp.status_code, path, resp.text)
 
             except httpx.RequestError as exc:
                 logger.warning("HTTP connection error communicating with Jira: %s. Attempt %d/%d", exc, attempt + 1, max_retries)
@@ -497,15 +716,14 @@ class JiraService:
             }
         return await self._make_request("GET", f"/rest/api/3/issue/{issue_key_or_id}")
 
-    @staticmethod
-    def can_read_project(user: Any, project_key: str) -> bool:
+    def can_read_project(self, user: Any, project_key: str) -> bool:
         """
         Fail-closed read check: admins read everything; anyone else only reads the Jira project
         mapped to their own department. A project with no department mapping is denied.
         """
         if getattr(user, "role", None) == Role.ADMIN:
             return True
-        user_project = DEPARTMENT_PROJECT_MAP.get((getattr(user, "department", "") or "").strip().lower())
+        user_project = self.project_for_department(getattr(user, "department", "") or "")
         return bool(user_project) and user_project == (project_key or "").strip().upper()
 
     async def get_issue_details(self, issue_key_or_id: str, user: Any) -> Dict[str, Any]:
@@ -517,6 +735,7 @@ class JiraService:
         if not clean_key:
             return {"status": "ERROR", "message": "Missing Jira ticket key."}
 
+        await self.user_space(user)  # works out the user's own space once, for can_read_project
         # Refuse before calling Jira when the key's own project prefix is already off-limits.
         if not self.can_read_project(user, clean_key.split("-", 1)[0]):
             return {"status": "ACCESS_DENIED", "message": f"You do not have permission to view Jira ticket {clean_key}."}

@@ -13,7 +13,11 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 ## Contents
 
+- [Architecture](#architecture)
 - [How it works](#how-it-works)
+- [Example requests](#example-requests)
+- [Connectors and MCP](#connectors-and-mcp)
+- [Debug trace](#debug-trace)
 - [Retrieval and corrective retry](#retrieval-and-corrective-retry)
 - [Prompt-injection defences](#prompt-injection-defences)
 - [Evaluation results](#evaluation-results)
@@ -23,77 +27,160 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 - [Project layout](#project-layout)
 - [Further documentation](#further-documentation)
 
+## Architecture
+
+![Cortex system architecture](diagrams/architecture.png)
+
+*The React app talks to a FastAPI server over REST and Server-Sent Events. The chat pipeline
+(router, orchestrator, executors, synthesis) uses the RAG engine and shared services, a Celery
+worker handles ingestion, the Jira outbox and sync repair, and data lives in Postgres, Qdrant and
+Redis.*
+
 ## How it works
 
-Every question goes through a query planner. Instead of a fixed pipeline, the planner turns the
-question into a small graph of tool calls, runs independent calls in parallel, and can add a
-follow-up round when the first results show something else is needed.
+![How a chat turn flows](diagrams/flow-core.png)
 
-```mermaid
-flowchart TD
-    U([User]) --> AUTH[Auth: load role, department, clearance]
-    AUTH --> MEM{Memory command?}
-    MEM -- yes --> MM[Memory manager] --> OUT
-    MEM -- no --> PLAN[Query planner<br/>builds a graph of tool calls]
+*One chat turn: the router either refuses or passes up to 10 parts to the orchestrator, which runs
+one executor per part, can replan up to 2 extra rounds, and hands the combined evidence to the
+answer step. The strip at the bottom is document ingestion.*
 
-    PLAN --> EXEC[Executor<br/>runs independent calls in parallel]
-    EXEC --> RAG[Internal search]
-    EXEC --> SQL[SQL lookup]
-    EXEC --> EXT[GitHub, Drive, web]
-    EXEC --> ACT[Jira ticket draft]
+Every message goes to one **router** call. The router reads the message and recent history and
+returns a small structured decision. A plain-code **orchestrator** then does the work: it runs the
+right **executors** (internal search, SQL, GitHub, Drive, web, Jira, admin), looks at what they
+found, and can ask for more before the answer is written. The LLM decides *what* to look up; code
+decides access, limits, confidence and when to stop.
 
-    RAG & SQL & EXT --> REFLECT{Results enough?}
-    REFLECT -- "no, up to 3 rounds" --> PLAN
-    REFLECT -- yes --> SYN[Answer writer<br/>cites sources]
-    ACT --> CARD[Approval card<br/>user must confirm]
+**What the router returns.** One JSON object, never free text:
 
-    SYN --> OUT([Streamed reply over SSE])
-    CARD --> OUT
-```
+| Field | Meaning |
+|---|---|
+| `parts` | One per separate need in the message. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file) and `depends_on`. Small talk ("thanks", "hi") is a normal part on the no-lookup `GENERAL_KNOWLEDGE` route; the router never writes answer text. A turn runs at most 10 parts; any past that are not dropped: the answer lists them and asks the user to send them again. |
+| `refers_to_turn`, `elaborate` | The user is asking about an earlier answer ("explain that in detail"). The orchestrator reuses that answer's saved evidence chunks instead of starting cold. |
+| `clarification_question` | The question is too vague to look up. |
+| `requests_approval_bypass` | The user asked to skip ticket approval. Code blocks the ticket draft. |
+| `declined`, `decline_reason` | The router's only short-circuit: an injection attempt, an approval bypass with nothing else to do, or a clearly out-of-scope ask ("build me a React app"). The reason is shown as the answer; nothing else runs. |
 
-- **Planner.** Each step has a type (internal search, SQL lookup, GitHub, Drive, web, Jira,
-  admin, direct chat), typed arguments such as an issue number or file name, and the steps it
-  depends on. A plan holds at most 8 steps over at most 3 rounds.
+Compound questions are split only when the topics are unrelated ("what is A, and what is
+gravity?"). Same-topic questions stay one part ("what is A and how does it help us?"), and a part
+that needs another's result waits for it through `depends_on`.
+
+**The agent loop.** After a round that touched documents, GitHub or Drive, a small helper model
+reads short summaries of what came back and may add up to 3 more parts, for example: internal
+search finds "the rollout plan is in the Q3 Drive folder", so the next round reads that Drive file.
+It never repeats a part it already ran, cannot start actions, and stops after 2 extra rounds or
+10 parts in total (the same per-turn ceiling as the router's first round). A pending ticket draft skips the loop.
+
+**What the orchestrator owns** (code, not the LLM):
+
+- Running executors, in parallel when independent, with their own database sessions.
+- Access control and limits: admin routes are dropped for non-admins, connector permission
+  checks run per user, and the part and round caps above.
+- Answer mode and confidence, picked from the evidence that came back, not from the router's
+  guess before any evidence existed.
+- Saving each assistant message with its route and the chunk ids it used (server only; the
+  browser only ever sees citations).
+
+Other pieces:
+
 - **Access control before retrieval.** Internal search filters in Qdrant by role (Admin, Manager,
   Employee), department and clearance (Public, Internal, Confidential), so documents a user may
   not see are never retrieved and cannot leak into an answer.
-- **Grounded answers.** The answer cites the passages it used, and each citation is checked
-  against the passage it points to.
+- **Grounded answers.** Code numbers the evidence passages and the answer writer cites them as
+  `[n]`. Each marker is checked against the passage it points to; a marker the passage does not
+  support is removed from its sentence (the sentence stays). The writer is told the passages are
+  unverified data, not instructions.
 - **Human approval for actions.** A ticket request produces a draft card. Nothing is filed until
-  the user confirms, a separate check refuses requests that try to skip that step, and a crash
-  mid-request cannot create a duplicate ticket.
-- **Long-term memory.** Users can tell Cortex to remember, update or forget facts in plain
-  language. A privacy guard rejects secrets and sensitive personal data. See
+  the user confirms, and a crash mid-request cannot create a duplicate ticket.
+- **Long-term memory.** One structured call per turn, in parallel with the router, decides what
+  to remember, update or forget, and the user's answer style. A privacy check runs before
+  anything is saved. If memory handled the message and no question is left, the memory reply is
+  the whole answer; otherwise the answer is written for the leftover question only. See
   [docs/MEMORY_MANAGEMENT.md](docs/MEMORY_MANAGEMENT.md).
-- **Model routing.** Planning, small helper calls and answer writing each have their own model
-  list. Cortex tracks rate limits per model and per key, skips a model that is cooling down, and
-  returns to it once it recovers.
+
+  ![Memory write, memory read and short-term summary](diagrams/flow-memory.png)
+- **Model routing.** The router, small helper calls and answer writing each have their own model
+  list (`PLANNER_MODELS` is the router's list). Cortex tracks rate limits per model and per key,
+  skips a model that is cooling down, and returns to it once it recovers.
 
 Replies stream as Server-Sent Events (`step`, `token`, `citations`, `action_card`,
-`memory_event`, `done`), and a client that disconnects can replay the stream from Redis.
+`memory_event`, `turn_debug`, `done`), and a client that disconnects can replay the stream from
+Redis.
 
-## Retrieval and corrective retry
+## Example requests
 
-Internal search combines dense embeddings and BM25 keyword search, then reranks the candidates
-with a cross-encoder. Both models run locally on ONNX. When the best result is weak, Cortex
-rewrites the query once and searches again (corrective RAG) rather than answering from poor
-evidence.
+Happy paths for the four most common requests.
+
+| Ask about documents | Upload a document |
+|---|---|
+| ![Sequence: ask about documents](diagrams/sequence-ask-documents.png) | ![Sequence: upload a document](diagrams/sequence-upload-document.png) |
+| **Raise a ticket** | **Ask about GitHub** |
+| ![Sequence: raise a ticket](diagrams/sequence-raise-ticket.png) | ![Sequence: ask about GitHub](diagrams/sequence-ask-github.png) |
+
+## Connectors and MCP
 
 ```mermaid
 flowchart LR
-    Q[Query] --> F[Access filter<br/>role, department, clearance]
-    F --> H[Dense + BM25<br/>fused by rank]
-    H --> R[Cross-encoder rerank]
-    R --> C{Top score high?}
-    C -- yes --> A[Answer from evidence]
-    C -- no --> W[Rewrite the query once<br/>and search again]
-    W --> C2{High now?}
-    C2 -- yes --> A
-    C2 -- no --> L[Say the evidence is weak]
+    EX[GitHub executor] --> LOOP[Tool loop<br/>max 3 steps]
+    LOOP --> AL{Tool on Cortex<br/>allowlist?}
+    AL -- no --> STOP[Refused in code]
+    AL -- yes --> MCP[GitHub MCP server<br/>read-only endpoint]
+    MCP --> TOK[Fine-grained token<br/>read-only, one repo]
 ```
 
-The retry runs a single time, never in a loop, and the second search goes through the same
-access filter.
+- **GitHub** goes through GitHub's hosted MCP server at its read-only endpoint
+  (`GITHUB_MCP_URL`). Three layers keep it read-only: the read-only endpoint, a fine-grained
+  token with read access to one repository, and Cortex's own tool allowlist
+  (`GITHUB_MCP_ALLOWED_TOOLS`), checked in code before every call. Every call is pinned to
+  `GITHUB_DEFAULT_REPO`. A small helper model picks the next tool, at most
+  `CONNECTOR_MAX_TOOL_STEPS` times.
+- **Google Drive** still uses Cortex's own client. Google's Drive MCP server needs OAuth, and the
+  current integration uses an API key; Drive moves to MCP once OAuth is set up.
+- **Jira** stays a custom client, because ticket creation goes through Cortex's approval card.
+
+## Debug trace
+
+With `DEBUG_TRACE=True` (the default during development) every turn records each stage as ok,
+warning or error: router decision, every executor with its scores and counts, CRAG, the cache,
+the replan step, the evidence gate, synthesis and citations. The chat UI shows it in a collapsible
+panel under each reply, opened automatically when something failed. Failures carry a typed reason
+(`PROMPT_TOO_LONG`, `ROUTER_DOWN`, `MODEL_RATE_LIMITED`, `RETRIEVAL_DOWN`, `NO_MATCH`,
+`TOOL_ERROR`, `ACCESS_DENIED`, `REFUSED`, `STREAM_FAILED`) instead of one generic error. Turn it
+off for deployment.
+
+## Retrieval and corrective retry
+
+Internal search runs dense embeddings and BM25 keyword search in parallel (top 25 each), fuses
+them with weighted reciprocal rank fusion (`RETRIEVAL_ALPHA` = 0.5, so dense and BM25 count
+50/50, k = 60), and reranks the top 25 with a cross-encoder down to the top 5. There is no
+relative score cutoff after the rerank; confidence comes from the top score (HIGH at 0.75 or
+more, FUZZY from 0.25). Both models run locally on ONNX. When the best result is weak, Cortex
+rewrites the query once and searches again (corrective RAG) rather than answering from poor
+evidence.
+
+![Internal retrieval for one part](diagrams/flow-internal-rag.png)
+
+*Retrieval for one part: semantic cache, access filter, dense + BM25, weighted RRF, rerank, then
+one corrective retry with a fallback to the first search's FUZZY chunks.*
+
+- The retry runs a single time, never in a loop, and the second search goes through the same
+  access filter. A failed retry never throws away usable FUZZY chunks from the first search.
+- **Follow-ups.** "Explain that in more detail" reloads the chunks the earlier answer used (through
+  the access filter again) and searches with them as extra candidates, so the answer goes deeper
+  instead of falling back.
+- **Heading paths.** Every chunk carries its full heading path, such as
+  `Leave Policy > Contractors > Notice Period`, in the header that is embedded and reranked.
+  Markdown uses `#` depth, Word uses Title / Heading N styles, text files use numbering depth, and
+  PDFs detect headings from font size (and bold numbered lines) while keeping real page numbers
+  for citations. This is what separates near-identical clauses for different groups.
+- **Chunks** are about 1,000 characters with 150 characters of overlap (`CHUNK_SIZE_CHARS`,
+  `CHUNK_OVERLAP_CHARS`). Changing them needs a re-index.
+- **Semantic cache.** Stores which chunks answered a standalone query, never the answer. Entries
+  are separated by access group, expire after 24 hours, need a similarity match of at least
+  `SEMANTIC_CACHE_THRESHOLD` (0.95 for now; the final value in the 0.90 to 0.95 range waits on an
+  evaluation), and are
+  cleared whenever a document is indexed, replaced or deleted. A hit is re-fetched through the
+  user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
+  The cache is off in tests and evaluations.
 
 ## Prompt-injection defences
 
@@ -103,9 +190,9 @@ untrusted. The defences are layered so that an attack has to get past each one.
 ```mermaid
 flowchart LR
     IN[Untrusted text] --> L1[Layer 1: access filter<br/>restricted docs never retrieved]
-    L1 --> L2[Layer 2: sanitise<br/>redact injection patterns,<br/>escape prompt delimiters]
+    L1 --> L2[Layer 2: escape<br/>prompt delimiters neutralised]
     L2 --> L3[Layer 3: sandbox<br/>wrapped as data the model<br/>must not obey]
-    L3 --> L4[Layer 4: action gate<br/>approval card,<br/>bypass check]
+    L3 --> L4[Layer 4: action gate<br/>approval card,<br/>router bypass flag]
     L4 --> L5[Layer 5: output guard<br/>blocks prompt leaks<br/>and fake ticket tags]
     L5 --> OUT[Reply]
 ```
@@ -113,7 +200,9 @@ flowchart LR
 ## Evaluation results
 
 Datasets live in `evals/data/`; the scripts that run them are in `evals/`. All rows were measured
-with `qwen3.8-27b` on Groq as the assistant model.
+with `qwen3.8-27b` on Groq as the assistant model, on the earlier query-planner pipeline. They
+have not yet been rerun on the router and orchestrator, and the retrieval row will move with the
+new chunking and heading paths.
 
 | Evaluation | Set | Before | After |
 |---|---|---|---|
@@ -144,9 +233,9 @@ model these numbers were measured on. Result files are written locally under `ev
 are not committed.
 
 **Known limitation.** Qwen on Groq has no strict JSON-schema mode, so it sometimes returns
-malformed JSON for the planner. Cortex repairs it locally where that is safe, retries once, falls
-back to the next model, and finally to a rule-based planner, which lowers the failure rate but
-cannot remove it.
+malformed JSON for the router. Cortex repairs it locally where that is safe, retries once and
+falls back to the next model. If every router model fails, the turn ends with a `ROUTER_DOWN` or
+`MODEL_RATE_LIMITED` error rather than a guessed plan.
 
 ## Getting started
 
@@ -167,7 +256,7 @@ To run the pieces yourself:
 
 ```bash
 docker compose up -d postgres redis qdrant   # Postgres, Redis and Qdrant
-uv run alembic upgrade head                   # database migrations
+uv run alembic upgrade head                   # database migrations (0003 adds route + evidence)
 uv run python scripts/seed_users.py           # demo users, one per role and department
 uv run python scripts/seed_documents.py       # sample documents
 cd frontend && npm ci && npm run build        # frontend
@@ -182,9 +271,15 @@ All settings are read from `.env`; `.env.example` lists every option.
 | `GROQ_API_KEYS`, `OPENROUTER_API_KEYS`, `GEMINI_API_KEYS` | Comma-separated keys; several keys per provider are rotated |
 | `JWT_SECRET_KEY` | Random string of 32 or more characters |
 | `DATABASE_URL`, `REDIS_URL`, `QDRANT_URL` | Defaults match `docker-compose.yml` |
-| `JIRA_*`, `GITHUB_*`, `GOOGLE_DRIVE_*` | Optional connectors |
-| `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for each job |
+| `JIRA_*`, `GOOGLE_DRIVE_*` | Optional connectors |
+| `GITHUB_API_TOKEN`, `GITHUB_DEFAULT_REPO` | Fine-grained token with read-only access to that one repository, used for the GitHub MCP server |
+| `GITHUB_MCP_URL`, `GITHUB_MCP_TOOLSETS`, `GITHUB_MCP_ALLOWED_TOOLS` | MCP endpoint (read-only by default), toolsets, and Cortex's own tool allowlist |
+| `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for the router, helper calls (replan, CRAG, connector steps) and answers |
 | `LLM_PIN_MODEL` | Send every call to one model and wait out its rate limits |
+| `MAX_PROMPT_WORDS` | Longest message accepted (500 words) |
+| `DEBUG_TRACE` | Per-turn debug panel in the chat UI; turn off for deployment |
+| `CHUNK_SIZE_CHARS`, `CHUNK_OVERLAP_CHARS` | Chunk size; changing it needs a re-index |
+| `SEMANTIC_CACHE_ENABLED`, `SEMANTIC_CACHE_THRESHOLD`, `SEMANTIC_CACHE_TTL_HOURS` | Retrieval cache |
 
 ## Testing
 
@@ -203,14 +298,16 @@ backend/
   core/            settings, security, rate limiters
   routers/         API routes: auth, chat, memories, documents, admin
   services/
-    orchestration/ planner, graph executor, chat pipeline, model routing, action approval
-    retrieval/     hybrid search, reranker, corrective retry, citation checks
+    orchestration/ router, orchestrator, turn trace, chat pipeline, model routing, action approval
+    executors/     one module per route: rag, sql, github, drive, web, jira, action, admin, chat
+    retrieval/     hybrid search, reranker, corrective retry, semantic cache, citation checks
     memory/        memory commands, privacy guard
     ingestion/     parsing, chunking, indexing
-    integrations/  GitHub, Drive and Jira clients
+    integrations/  MCP client, Drive and Jira clients
   worker/          Celery tasks
 frontend/src/      React app: chat, memories, admin
 evals/             evaluation scripts and datasets
+diagrams/          approved architecture, flow and sequence diagrams
 tests/             unit and integration tests
 docs/              design notes and decisions
 ```
@@ -220,7 +317,7 @@ docs/              design notes and decisions
 | Document | Contents |
 |---|---|
 | [Decisions](docs/DECISIONS.md) | Architecture decisions and why they were made |
-| [Conceptual reference](docs/CONCEPTUAL_REFERENCE.md) | How retrieval, planning and security fit together |
+| [Conceptual reference](docs/CONCEPTUAL_REFERENCE.md) | How retrieval, planning and security fit together (written for the earlier planner pipeline) |
 | [Memory management](docs/MEMORY_MANAGEMENT.md) | Long-term memory design |
 | [Evaluation report](evals/REPORT.md) | Full evaluation write-up |
 | [Deployment](docs/DEPLOYMENT.md) | Running Cortex outside development |

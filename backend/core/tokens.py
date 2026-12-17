@@ -1,4 +1,4 @@
-"""Token counting shared by the LLM gateway, the planner and the context window builder."""
+"""Token counting shared by the LLM gateway, the router and the context window builder."""
 
 from typing import Any
 

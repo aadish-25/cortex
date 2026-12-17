@@ -160,9 +160,6 @@ async def process_turn(
         if saved is not None and mutated is not None:
             mutated.append(saved)
 
-    result.is_pure_memory_command = bool(
-        result.handled and decision.is_pure_memory_command and not result.remaining_user_query
-    )
     if result.handled:
         result.factual_summary = build_factual_summary(result)
     return result

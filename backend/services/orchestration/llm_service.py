@@ -658,7 +658,8 @@ class LLMService:
         p_tok, c_tok, cached = self._usage(response)
         cost_calc = await self._record_usage(attempt, p_tok, c_tok, user_id, session)
 
-        raw_content = (getattr(response.choices[0].message, "content", "") or "{}").strip()
+        choice = response.choices[0]
+        raw_content = (getattr(choice.message, "content", "") or "{}").strip()
         if "```" in raw_content:
             raw_content = re.sub(r"^```(?:json)?\s*\n?|\n?```$", "", raw_content).strip()
         try:
@@ -668,7 +669,22 @@ class LLMService:
             if not json_match:
                 raise
             parsed = response_model.model_validate_json(json_match.group(1))
+        self._warn_if_all_defaults(parsed, response_model, raw_content, attempt, choice)
         return parsed, p_tok, c_tok, cached, cost_calc, response
+
+    @staticmethod
+    def _warn_if_all_defaults(parsed: Any, response_model: Type[BaseModel], raw_content: str, attempt: Any, choice: Any) -> None:
+        """A reply that validates but equals the schema defaults carries no decision. Keep what the
+        model actually wrote (or that it wrote nothing) so the cause can be seen, not guessed."""
+        try:
+            is_default = parsed == response_model()
+        except Exception:
+            return  # the model has required fields, so an all-default reply cannot validate
+        if is_default:
+            logger.warning(
+                "[%s] %s returned a reply equal to the schema defaults. finish_reason=%s raw=%r",
+                attempt.model, response_model.__name__, getattr(choice, "finish_reason", None), raw_content[:500],
+            )
 
     @staticmethod
     def _build_json_object_fallback_messages(

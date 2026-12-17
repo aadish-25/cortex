@@ -61,6 +61,28 @@ class DraftAccessDeniedError(ActionError):
     pass
 
 
+
+async def _space_for(department: str) -> tuple[str, Optional[str], list]:
+    """(Jira space, note, choices), worked out from the spaces Jira reports.
+
+    When no space clearly is the department's, the space is left empty and `choices` lists Jira's
+    real spaces, so the user picks one on the card instead of the ticket quietly landing in the
+    default space. Only when Jira can't be asked does it fall back to the default space (and say so).
+    """
+    key, choices = await jira_service.space_for_department(department)
+    if key:
+        return key, None, []
+    if choices:
+        return "", (
+            f"Cortex couldn't tell which Jira space is for the '{department}' department. "
+            "Pick the space on the card before you confirm."
+        ), choices
+    default = jira_service.default_project_key
+    return default, (
+        f"No Jira space is known for the '{department}' department, so this draft is in the default "
+        f"space {default}. Change the department on the card if it belongs elsewhere."
+    ), []
+
 class ActionEngine:
     """
     15-Minute ActionDraft State Machine & Human-in-the-Loop Ticketing Engine.
@@ -106,6 +128,8 @@ class ActionEngine:
             ttl_seconds_remaining=ttl,
             jira_key=payload.jira_key,
             jira_url=payload.jira_url,
+            routing_note=payload.routing_note,
+            space_choices=payload.space_choices,
         )
 
     async def create_draft(
@@ -118,9 +142,11 @@ class ActionEngine:
         Evaluates operational feasibility and creates a 15-minute expiring ActionDraft.
         Enforces strict taxonomy validation and auto-populates domain context.
         """
+        # Only a department the request states is a hint. The user's own department is a last
+        # fallback: "raise a ticket for finance" from an engineer goes to Finance.
         guard_result = await action_guard.evaluate(
             query=request.query,
-            department_hint=request.department or user.department,
+            department_hint=request.department,
             taxonomy_hint=request.taxonomy_tier,
         )
 
@@ -134,8 +160,8 @@ class ActionEngine:
                 guard_result.refusal_reason or "Request lacks clear operational merit for ticketing."
             )
 
-        target_dept = guard_result.department or request.department or user.department or "Engineering"
-        target_project = jira_service.resolve_project_key(target_dept)
+        target_dept = request.department or guard_result.department or user.department or "Engineering"
+        target_project, routing_note, space_choices = await _space_for(target_dept)
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES)
@@ -157,6 +183,8 @@ class ActionEngine:
             domain_fields=merged_domain,
             status=ActionDraftStatus.PENDING,
             feasibility_reason=guard_result.refusal_reason,
+            routing_note=routing_note,
+            space_choices=space_choices,
         )
 
         draft = ActionDraft(
@@ -198,6 +226,93 @@ class ActionEngine:
 
         return self._to_response(draft)
 
+    async def create_tool_draft(
+        self,
+        session: AsyncSession,
+        user: User,
+        tool_name: str,
+        args: Dict[str, Any],
+        title: str,
+        description: str,
+    ) -> ActionDraftResponse:
+        """A draft for a write tool on an existing Jira issue (comment, status change). Nothing runs
+        until the user confirms it; confirm_draft then calls the tool with exactly these arguments."""
+        from backend.services.integrations.jira_tools import JIRA_TOOLS
+
+        tool = JIRA_TOOLS.get(tool_name)
+        if tool is None or tool.kind != "write" or tool.run is None:
+            raise ActionError(f"'{tool_name}' is not a write tool that can be drafted.")
+        tool.args(**args)  # validate now, not at confirm time
+        project_key = str(args.get("issue_key") or "").split("-", 1)[0].upper()
+        await jira_service.user_space(user)
+        if not jira_service.can_read_project(user, project_key):
+            raise DraftAccessDeniedError(f"You do not have permission to use Jira space {project_key}.")
+        department = next((d.title() for d, k in jira_service.project_map.items() if k == project_key), project_key)
+        now = datetime.now(timezone.utc)
+        payload = ActionDraftPayload(
+            department=department,
+            project_key=project_key,
+            title=title,
+            description=description,
+            domain_fields=dict(args),
+            status=ActionDraftStatus.PENDING,
+        )
+        draft = ActionDraft(
+            user_id=user.id,
+            action_type=tool_name.upper(),
+            payload=payload.model_dump_json(),
+            expires_at=now + timedelta(minutes=ACTION_DRAFT_TTL_MINUTES),
+            is_committed=False,
+            created_at=now,
+        )
+        session.add(draft)
+        session.add(AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CREATED",
+            category=AuditCategory.WORKFLOW,
+            status_code=201,
+            details=json.dumps({"draft_id": str(draft.id), "action": tool_name, "project_key": project_key,
+                                "issue_key": args.get("issue_key")}),
+            created_at=now,
+        ))
+        await session.commit()
+        await session.refresh(draft)
+        return self._to_response(draft)
+
+    async def _confirm_tool_draft(self, session: AsyncSession, user: User, draft: ActionDraft) -> ActionDraftResponse:
+        """Runs a confirmed write tool once. A failure leaves the draft pending so the user can retry."""
+        from backend.services.integrations.jira_tools import JIRA_TOOLS, JiraToolError
+
+        payload = draft.parsed_payload
+        tool = JIRA_TOOLS.get(draft.action_type.lower())
+        if tool is None or tool.run is None:
+            raise ActionError(f"Unknown action '{draft.action_type}'.")
+        args = dict(payload.domain_fields)
+        if "body" in tool.args.model_fields and payload.description.strip():
+            args["body"] = payload.description  # the user may have edited the comment on the card
+        try:
+            result = await tool.run(tool.args(**{k: v for k, v in args.items() if k in tool.args.model_fields}), user)
+        except JiraToolError as exc:
+            raise ActionError(str(exc)) from exc
+        now = datetime.now(timezone.utc)
+        draft.is_committed = True
+        payload.status = ActionDraftStatus.CONFIRMED
+        payload.jira_key = result.get("issue_key")
+        payload.jira_url = result.get("url")
+        draft.set_payload(payload)
+        session.add(draft)
+        session.add(AuditLog(
+            user_id=user.id,
+            event_tag="ACTION_DRAFT_CONFIRMED",
+            category=AuditCategory.WORKFLOW,
+            status_code=200,
+            details=json.dumps({"draft_id": str(draft.id), "action": tool.name, "issue_key": result.get("issue_key")}),
+            created_at=now,
+        ))
+        await session.commit()
+        await session.refresh(draft)
+        return self._to_response(draft)
+
     async def get_draft(
         self,
         session: AsyncSession,
@@ -228,6 +343,7 @@ class ActionEngine:
         priority: Optional[TicketPriority] = None,
         department: Optional[str] = None,
         domain_fields: Optional[Dict[str, Any]] = None,
+        project_key: Optional[str] = None,
     ) -> ActionDraftResponse:
         """Updates fields of a pending ActionDraft before user commits it."""
         stmt = sa_select(ActionDraft).where(ActionDraft.id == draft_id).with_for_update()
@@ -259,6 +375,16 @@ class ActionEngine:
             payload.priority = priority
         if department is not None and department.strip():
             payload.department = department.strip()
+            if draft.action_type == "RAISE_TICKET":
+                # The space follows the department; before, the draft kept its old space.
+                payload.project_key, payload.routing_note, payload.space_choices = await _space_for(payload.department)
+        if project_key is not None and project_key.strip() and draft.action_type == "RAISE_TICKET":
+            # The user picked a space on the card: only one Jira actually has (or one already offered).
+            picked = project_key.strip().upper()
+            known = {c["key"] for c in payload.space_choices} or {p["key"] for p in await jira_service.live_projects()}
+            if known and picked not in known:
+                raise ActionError(f"Jira has no space {picked}.")
+            payload.project_key, payload.routing_note, payload.space_choices = picked, None, []
         if domain_fields is not None:
             payload.domain_fields.update(domain_fields)
 
@@ -274,9 +400,10 @@ class ActionEngine:
         session: AsyncSession,
         user: User,
         draft_id: uuid.UUID,
-    ) -> Tuple[Ticket, ActionDraftResponse]:
+    ) -> Tuple[Optional[Ticket], ActionDraftResponse]:
         """
-        Confirms an ActionDraft with row-level locking and two-phase commit:
+        Confirms an ActionDraft. A write-tool draft (comment, status change) runs its tool and
+        returns no Ticket; a ticket draft follows the steps below. with row-level locking and two-phase commit:
           - Locks draft row via SELECT ... FOR UPDATE to serialize concurrent confirms
           - Rejects double-confirm while status == CONFIRMING; returns existing Ticket if committed
           - Enforces strict 15-minute TTL (throws DraftExpiredError if expired)
@@ -297,6 +424,17 @@ class ActionEngine:
         payload_check = draft.parsed_payload
         if payload_check.status == ActionDraftStatus.CONFIRMING:
             raise ActionError("Action draft is already being confirmed by a concurrent request. Please wait.")
+
+        if draft.action_type != "RAISE_TICKET":
+            if draft.is_committed:
+                return None, self._to_response(draft)
+            expires_at = draft.expires_at if draft.expires_at.tzinfo else draft.expires_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > expires_at:
+                raise DraftExpiredError(f"Action draft {draft_id} has expired. Please ask again.")
+            return None, await self._confirm_tool_draft(session, user, draft)
+
+        if not draft.is_committed and not payload_check.project_key:
+            raise ActionError("Pick the Jira space for this ticket on the card first.")
 
         # 1. Idempotency Check: if already committed, return the existing ticket
         if draft.is_committed:

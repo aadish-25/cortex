@@ -42,7 +42,7 @@ class ActionFeasibilitySchema(BaseModel):
     )
     department: str = Field(
         default="Engineering",
-        description="Target department: 'Engineering', 'HR', or 'Finance'",
+        description="Target department: 'Engineering', 'HR', 'Finance', 'IT', 'Legal', or 'Security'",
     )
     taxonomy_tier: TicketTaxonomy = Field(
         default=TicketTaxonomy.SERVICE_REQUEST,
@@ -139,7 +139,7 @@ class ActionGuard:
             "1. If non-work or frivolous: set is_feasible=False, and refusal_reason='"
             + STANDARD_REFUSAL_MESSAGE
             + "'\n"
-            "2. If feasible: set is_feasible=True, department ('Engineering', 'HR', or 'Finance'), "
+            "2. If feasible: set is_feasible=True, department ('Engineering', 'HR', 'Finance', 'IT', 'Legal', or 'Security'), "
             "taxonomy_tier ('INCIDENT', 'SERVICE_REQUEST', 'INQUIRY', 'DISPUTE'), "
             "write a crisp 1-line title, structured description, priority ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL'), "
             "and extract key-value domain_fields.\n"

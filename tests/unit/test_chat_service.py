@@ -80,6 +80,14 @@ def test_synthesis_prompt_allows_optional_inline_followup():
     assert "after an access notice" in sys_prompt
 
 
+def test_synthesis_prompt_says_retrieved_passages_are_unverified():
+    """Retrieved chunks are the closest matches, not answers: judge each one, don't count them."""
+    sys_prompt, _ = build_sandboxed_prompt(user_message="hi", raw_evidence="ctx", archival_memories=[])
+    assert "closest matches the search found, not verified answers" in sys_prompt
+    assert "Judge each one against the question" in sys_prompt
+    assert "How many passages were supplied" in sys_prompt
+
+
 @pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)
 @pytest.mark.asyncio
 async def test_stream_chat_turn_direct_chat(sample_user):
@@ -175,7 +183,7 @@ async def test_stream_chat_turn_direct_chat(sample_user):
 @pytest.mark.asyncio
 async def test_stream_chat_turn_low_confidence_fallback(sample_user, monkeypatch):
     """Verifies that low confidence retrieval emits the exact UNIFORM_FALLBACK_STRING."""
-    from backend.services.orchestration.dag_orchestrator import OrchestratorResponse
+    from backend.services.orchestration.orchestrator import OrchestratorResponse
     from backend.models.chat import ExecutionPlan
 
     # Mock orchestrator to simulate low confidence / missing documentation
@@ -188,7 +196,7 @@ async def test_stream_chat_turn_low_confidence_fallback(sample_user, monkeypatch
         )
 
     monkeypatch.setattr(
-        "backend.services.orchestration.chat_service.orchestrate_dag_execution",
+        "backend.services.orchestration.chat_service.orchestrate_turn",
         mock_low_confidence,
     )
 

@@ -13,7 +13,6 @@ from backend.core.config import settings
 from backend.models.chat import ExecutionPlan, PlanTask, PlanTaskType
 from backend.models.enums import ClearanceLevel, Role
 from backend.models.user import User
-from backend.services.orchestration.dag_orchestrator import build_dag_trace
 from backend.services.retrieval import reranker_service
 from backend.services.retrieval.reranker_service import ConfidenceLevel, ScoredChunk
 from backend.services.retrieval.retrieval_service import SearchResult, internal_knowledge_search
@@ -67,8 +66,8 @@ def test_per_model_thresholds_and_fallback_calibration(caplog):
 
 
 @pytest.mark.asyncio
-async def test_retrieval_and_dag_trace_record_reranker_model_and_crag_upgrade():
-    """SearchResult and build_dag_trace must record active reranker_model and CRAG upgrades to HIGH."""
+async def test_retrieval_records_reranker_model():
+    """SearchResult records the active reranker model (shown in the debug trace)."""
     user = User(
         username="u_tel",
         email="aadishpcs@gmail.com",
@@ -115,30 +114,3 @@ async def test_retrieval_and_dag_trace_record_reranker_model_and_crag_upgrade():
         reranker_service._active_reranker_model = orig_model
 
     assert res.reranker_model == "Xenova/ms-marco-MiniLM-L-6-v2"
-
-    # Simulate CRAG upgrading confidence to HIGH while crag_latency_ms > 0
-    upgraded_res = SearchResult(
-        query="meal cap",
-        confidence=ConfidenceLevel.HIGH,
-        chunks=res.chunks,
-        top_score=0.95,
-        rerank_latency_ms=10.0,
-        crag_latency_ms=55.0,
-        reranker_model="Xenova/ms-marco-MiniLM-L-6-v2",
-    )
-    plan = ExecutionPlan(
-        original_query="meal cap",
-        tasks=[PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query="meal cap")],
-    )
-    trace = build_dag_trace(
-        query="meal cap",
-        plan=plan,
-        task_outputs={1: upgraded_res},
-        task_latencies={1: 80.0},
-        overall_confidence=ConfidenceLevel.HIGH,
-        stage_latencies={"reranker": 10.0, "crag_recovery": 55.0},
-    )
-    assert trace["reranker_model"] == "Xenova/ms-marco-MiniLM-L-6-v2"
-    assert trace["node_details"]["reranker"]["model"] == "Xenova/ms-marco-MiniLM-L-6-v2"
-    assert "crag_recovery" in trace["executed_node_ids"]
-    assert trace["node_details"]["internal_rag"]["latency_ms"] == 15.0

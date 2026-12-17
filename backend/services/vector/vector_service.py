@@ -8,6 +8,7 @@ from backend.core.config import settings
 from backend.models.enums import ClearanceLevel
 from backend.db.qdrant import init_qdrant_collection
 from backend.services.ingestion.chunking_service import DocumentChunk
+from backend.services.retrieval.semantic_cache import invalidate_query_cache
 from backend.services.vector.embedding_service import (
     generate_dense_embeddings,
     generate_sparse_embeddings,
@@ -80,6 +81,8 @@ def index_document_chunks(
         collection_name=target_collection,
         points=points,
     )
+    if is_live:
+        invalidate_query_cache(client)
     logger.info(
         "Indexed %d chunks for document %s (v%d, is_live=%s)",
         len(points),
@@ -118,6 +121,7 @@ def purge_superseded_versions(
             )
         ),
     )
+    invalidate_query_cache(client)
     logger.info("Purged superseded Qdrant vectors for %d document version(s).", len(id_strings))
     return len(id_strings)
 
@@ -180,6 +184,9 @@ def activate_document_version(
             )
         ),
     )
+
+    # A new live version may answer cached questions better than the old chunks did.
+    invalidate_query_cache(client)
 
     # Step 3: Purge chunks belonging to prior document revisions (distinct UUIDs)
     if superseded_ids:

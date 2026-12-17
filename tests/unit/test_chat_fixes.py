@@ -18,7 +18,7 @@ import pytest
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType
 from backend.models.enums import ClearanceLevel
 from backend.services.orchestration.chat_service import build_sandboxed_prompt
-from backend.services.orchestration.dag_orchestrator import synthesis_join_node
+from backend.services.executors import render_evidence
 from backend.services.orchestration.web_search_service import execute_web_search
 from backend.services.retrieval.reranker_service import ScoredChunk
 from backend.services.retrieval.retrieval_service import SearchResult, ConfidenceLevel
@@ -67,8 +67,8 @@ async def test_web_search_failure_returns_empty_never_fabricates():
         assert not any("verified-external-source.org" in r.url for r in results)
 
 
-def test_synthesis_join_node_numeric_citation_map_and_evidence():
-    """F4 & F8 Test: Verifies synthesis_join_node outputs numbered citation map and evidence chunks."""
+def test_render_evidence_numeric_citation_map_and_evidence():
+    """F4 & F8 Test: rendered evidence carries a numbered citation map and chunk ids."""
     plan = ExecutionPlan(
         tasks=[
             PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query="Leave policy"),
@@ -101,11 +101,8 @@ def test_synthesis_join_node_numeric_citation_map_and_evidence():
         chunks=[chunk1, chunk2],
     )
 
-    response_text, citation_map, evidence_chunks = synthesis_join_node(
-        plan=plan,
-        task_outputs={1: search_result},
-        all_citations=[chunk1.citation, chunk2.citation],
-    )
+    response_text, book = render_evidence(plan.tasks, {1: search_result})
+    citation_map, evidence_chunks = book.citation_map, book.evidence_chunks
 
     # F4: Numeric citation map
     assert 1 in citation_map

@@ -91,7 +91,7 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
     dag_spy = AsyncMock()
     with patch("backend.routers.chat.get_qdrant_client", return_value=mem_qdrant), \
          patch("backend.routers.memories._safe_qdrant_client", return_value=mem_qdrant), \
-         patch("backend.services.orchestration.chat_service.orchestrate_dag_execution", dag_spy), \
+         patch("backend.services.orchestration.chat_service.orchestrate_turn", dag_spy), \
          patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
 
         transport = ASGITransport(app=app)

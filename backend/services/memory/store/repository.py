@@ -393,6 +393,7 @@ class MemoryStore:
         limit: int = 5,
         threshold: float = 0.52,
         categories: Optional[Sequence[str]] = None,
+        exclude_categories: Optional[Sequence[str]] = None,
     ) -> List[Tuple[UserMemory, float]]:
         points = await query_qdrant_memory_points(
             client,
@@ -402,6 +403,7 @@ class MemoryStore:
             limit=limit,
             threshold=threshold,
             categories=categories,
+            exclude_categories=exclude_categories,
         )
         if not points:
             return []
@@ -429,10 +431,12 @@ class MemoryStore:
         )
         active_rows = {m.id: m for m in (await session.execute(stmt)).scalars().all()}
 
+        # Checked again against PostgreSQL, the source of truth, in case a Qdrant payload is stale.
+        excluded = {normalize_memory_category(c) for c in exclude_categories or ()}
         verified: List[Tuple[UserMemory, float]] = []
         for pid in ordered_ids:
             mem = active_rows.get(pid)
-            if mem is not None:
+            if mem is not None and mem.category not in excluded:
                 verified.append((mem, score_by_id[pid]))
                 if len(verified) >= limit:
                     break

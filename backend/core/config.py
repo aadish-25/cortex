@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     CORTEX_BOOTSTRAP_ADMIN_PASSWORD: str = ""
     # Provider Multi-Key Rotation Pools (Priority: Groq -> OpenRouter -> Gemini)
     GROQ_API_KEYS: str = ""
+    # Separate Groq keys for eval scripts only; evals fall back to GROQ_API_KEYS when empty.
+    GROQ_EVAL_API_KEYS: str = ""
     OPENROUTER_API_KEYS: str = ""
     GEMINI_API_KEYS: str = ""
 
@@ -44,9 +46,31 @@ class Settings(BaseSettings):
     JIRA_API_TOKEN: str = ""
     JIRA_DEFAULT_PROJECT_KEY: str = "ITSD"
 
+    # Web search: providers are tried in this order, skipping any without a key; DuckDuckGo's HTML
+    # page needs no key and is the last resort.
+    SERPAPI_API_KEY: str = ""
+    TAVILY_API_KEY: str = ""
+    WEB_SEARCH_MAX_RESULTS: int = 6
+    WEB_SEARCH_TIMEOUT_S: float = 8.0
+
     # External MCP Integrations (Phase 6)
     GITHUB_API_TOKEN: str = ""
     GITHUB_DEFAULT_REPO: str = ""
+    # GitHub is reached through GitHub's hosted MCP server in read-only mode. Use a fine-grained
+    # token with read-only access to the one repository. Cortex only calls the tools listed below.
+    GITHUB_MCP_URL: str = "https://api.githubcopilot.com/mcp/readonly"
+    GITHUB_MCP_TOOLSETS: str = "repos,issues,pull_requests,actions"
+    GITHUB_MCP_ALLOWED_TOOLS: list[str] = [
+        "get_file_contents", "search_code", "list_commits", "get_commit", "list_branches",
+        "list_issues", "issue_read", "search_issues",
+        "list_pull_requests", "pull_request_read", "search_pull_requests",
+        "actions_list", "actions_get",
+    ]
+    # Tool calls one connector part may make in its loop (the model picks each next call).
+    CONNECTOR_MAX_TOOL_STEPS: int = 3
+    # Optional Fernet key for connector tokens saved from the Connectors page. Empty = Cortex makes
+    # and keeps its own key (see backend/core/secret_box.py).
+    CONNECTOR_SECRETS_KEY: str = ""
     GOOGLE_DRIVE_API_KEY: str = ""
     GOOGLE_DRIVE_ROOT_FOLDER_ID: str = ""
 
@@ -105,6 +129,7 @@ class Settings(BaseSettings):
     # the answer. Each list is tried in order before the rest of the cascade.
     # Evals set LLM_ROLE_ROUTING=false to keep the plain cascade order.
     LLM_ROLE_ROUTING: bool = True
+    # The "planner" role is the router call (services/orchestration/router.py).
     PLANNER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
     HELPER_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-20b"]
     SYNTHESIS_MODELS: list[str] = ["groq/qwen/qwen3.8-27b", "groq/openai/gpt-oss-120b"]
@@ -147,11 +172,17 @@ class Settings(BaseSettings):
     CHAT_RATE_LIMIT_MESSAGES: int = 30        # per user
     CHAT_RATE_LIMIT_WINDOW_S: int = 60
     MAX_CHAT_MESSAGE_CHARS: int = 8000
+    # Longer messages get a short "please shorten" reply and no model call.
+    MAX_PROMPT_WORDS: int = 500
+    # Development aid: send a per-turn debug trace (route, scores, CRAG, errors) to the chat UI.
+    # Turn this off before deploying.
+    DEBUG_TRACE: bool = True
     ENFORCE_REQUEST_LIMITS_IN_TESTS: bool = False
 
     # Internal pipeline constants
     QDRANT_COLLECTION: str = "cortex_documents"
     QDRANT_USER_MEMORIES_COLLECTION: str = "cortex_user_memories"
+    QDRANT_QUERY_CACHE_COLLECTION: str = "cortex_query_cache"
     MAX_CONVERSATION_TOKENS: int = 8000
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
     RERANKER_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
@@ -165,6 +196,21 @@ class Settings(BaseSettings):
     SPARSE_TOP_K: int = 25
     RRF_TOP_K: int = 25
     FINAL_TOP_K: int = 5
+
+    # Chunking. Changing these needs a re-index. The embedder and the reranker
+    # read 512 tokens, so keep CHUNK_SIZE_CHARS + header well under ~1,800 chars.
+    CHUNK_SIZE_CHARS: int = 1000
+    CHUNK_OVERLAP_CHARS: int = 150
+
+    # Semantic retrieval cache: a near-identical standalone query (cosine >= threshold)
+    # from the same access group reuses the earlier chunk ids. Chunks are re-fetched
+    # with the user's RBAC filter and re-ranked; only a HIGH result is served.
+    # Answers are never cached. Any document change clears the cache.
+    SEMANTIC_CACHE_ENABLED: bool = True
+    # Not final: the value (somewhere in 0.90 to 0.95) waits for an eval of hit rate against wrong
+    # hits. Leave it at 0.95 until that eval has run.
+    SEMANTIC_CACHE_THRESHOLD: float = 0.95
+    SEMANTIC_CACHE_TTL_HOURS: int = 24
 
 
 settings = Settings()  # type: ignore[call-arg]

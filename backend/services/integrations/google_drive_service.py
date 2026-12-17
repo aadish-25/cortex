@@ -4,11 +4,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.core.config import settings
+from backend.services.integrations.connector_store import connector_store
 from backend.core.logging_config import is_test_environment
 from backend.core.rate_limiter import get_degradation_message, rate_limiter
 from backend.models.enums import CLEARANCE_RANK, ClearanceLevel, Role
 
 logger = logging.getLogger(__name__)
+
+# The whole file text is kept (the Drive step picks the relevant parts); this only bounds memory.
+MAX_FILE_TEXT_CHARS = 400_000
 
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 
@@ -63,9 +67,31 @@ class GoogleDriveService:
         oauth_token: Optional[str] = None,
         root_folder_id: Optional[str] = None,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else settings.GOOGLE_DRIVE_API_KEY).strip()
-        self.oauth_token = (oauth_token if oauth_token is not None else "").strip()
-        self.root_folder_id = (root_folder_id if root_folder_id is not None else settings.GOOGLE_DRIVE_ROOT_FOLDER_ID).strip()
+        # Explicit arguments (tests) win; otherwise the admin Connectors page, then .env.
+        self._api_key_override = api_key
+        self._oauth_token_override = oauth_token
+        self._root_folder_override = root_folder_id
+
+    @property
+    def api_key(self) -> str:
+        if self._api_key_override is not None:
+            return self._api_key_override.strip()
+        return str(connector_store.value("drive", "api_key", settings.GOOGLE_DRIVE_API_KEY)).strip()
+
+    @property
+    def oauth_token(self) -> str:
+        if self._oauth_token_override is not None:
+            return self._oauth_token_override.strip()
+        return str(connector_store.value("drive", "oauth_token", "")).strip()
+
+    @property
+    def root_folder_id(self) -> str:
+        if self._root_folder_override is not None:
+            return self._root_folder_override.strip()
+        raw = str(connector_store.value("drive", "root_folder_id", settings.GOOGLE_DRIVE_ROOT_FOLDER_ID)).strip()
+        # A pasted folder link (".../drive/folders/<id>?usp=sharing") works as well as the bare id.
+        match = re.search(r"/folders/([\w-]+)", raw) or re.search(r"[?&]id=([\w-]+)", raw)
+        return match.group(1) if match else raw
 
     @property
     def is_configured(self) -> bool:
@@ -400,7 +426,7 @@ class GoogleDriveService:
                     "name": file_name,
                     "mimeType": mime_type,
                     "webViewLink": web_link,
-                    "content": text_content[:12000],
+                    "content": text_content[:MAX_FILE_TEXT_CHARS],
                 }
         except httpx.HTTPError as exc:
             logger.error("Google Drive read_file_text failed: %s", exc)

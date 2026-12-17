@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any, ClassVar, Dict, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 import uuid
 from sqlmodel import Field, SQLModel
 
@@ -19,6 +19,10 @@ class ActionDraftPayload(SQLModel):
     jira_key: Optional[str] = None
     jira_url: Optional[str] = None
     feasibility_reason: Optional[str] = None
+    # Set when the space is not certain: either the user must pick one of `space_choices` (Jira's
+    # real spaces), or Jira could not be asked and the draft went to the default space.
+    routing_note: Optional[str] = None
+    space_choices: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class ActionDraft(SQLModel, table=True):
@@ -58,6 +62,8 @@ class ActionDraftCreateRequest(SQLModel):
 
 
 class ActionDraftResponse(SQLModel):
+    routing_note: Optional[str] = None
+    space_choices: List[Dict[str, str]] = Field(default_factory=list)
     draft_id: uuid.UUID
     action_type: str
     user_id: uuid.UUID

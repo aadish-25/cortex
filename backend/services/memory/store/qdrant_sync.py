@@ -92,6 +92,7 @@ async def query_qdrant_memory_points(
     limit: int = 5,
     threshold: float = 0.52,
     categories: Optional[Sequence[str]] = None,
+    exclude_categories: Optional[Sequence[str]] = None,
 ) -> List[Any]:
     qclient = resolve_qdrant_client(client)
     if qclient is None or not query or not query.strip():
@@ -113,11 +114,17 @@ async def query_qdrant_memory_points(
                 must_conditions.append(
                     models.FieldCondition(key="category", match=models.MatchAny(any=norm_cats))
                 )
+        must_not_conditions: List[Any] = []
+        if exclude_categories:
+            excluded = [normalize_memory_category(c) for c in exclude_categories]
+            must_not_conditions.append(
+                models.FieldCondition(key="category", match=models.MatchAny(any=excluded))
+            )
         results = await asyncio.to_thread(
             qclient.query_points,
             collection_name=collection_name,
             query=embeddings[0],
-            query_filter=models.Filter(must=must_conditions),
+            query_filter=models.Filter(must=must_conditions, must_not=must_not_conditions or None),
             limit=max(limit * 2, 10),
             score_threshold=threshold,
         )
