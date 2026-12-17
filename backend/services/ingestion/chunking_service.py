@@ -15,10 +15,21 @@ class DocumentChunk:
     stamped_content: str  # Vector-ready content with D6 identity header
 
 
+def _section_without_title(section: str, title: str) -> str:
+    """Drops a leading path part that only repeats the document title ("Policy > Notice" in "Policy")."""
+    first, separator, rest = section.partition(" > ")
+
+    def words(value: str) -> str:
+        return " ".join(re.findall(r"\w+", value.lower()))
+
+    return rest if separator and words(first) == words(title) else section
+
+
 def stamp_identity_header(title: str, version: int, department: str, section: str, text: str) -> str:
     """
     Prepends Contextual Identity Header to anchor the chunk mathematically (Decision D6).
     """
+    section = _section_without_title(section, title)
     header = f"[Document: {title} | Version: {version} | Department: {department} | Section: {section}]"
     return f"{header}\n\n{text}"
 
