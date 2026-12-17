@@ -18,12 +18,13 @@ from backend.services.retrieval.citation_verifier import (
         ("x 【1】【4】", "x [1][4]"),
         ("［１］", "[1]"),
         ("【2†source】", "[2]"),
-        ("【1， 3】", "[1, 3]"),
-        ("【1、3】", "[1, 3]"),
+        ("【1， 3】", "[1][3]"),
+        ("【1、3】", "[1][3]"),
         ("〔7〕", "[7]"),
         ("[５]", "[5]"),
         ("[^3] more", "[3] more"),
-        ("[1,2]", "[1, 2]"),
+        ("[1,2]", "[1][2]"),
+        ("[1][3]", "[1][3]"),
         ("[1]", "[1]"),
     ],
 )
@@ -47,7 +48,7 @@ def test_non_markers_are_left_alone(text):
 
 def test_normalize_is_idempotent():
     once = normalize_citation_markers("a 【1】 b ［２, 3］")
-    assert normalize_citation_markers(once) == once == "a [1] b [2, 3]"
+    assert normalize_citation_markers(once) == once == "a [1] b [2][3]"
 
 
 def _stream(tokens):
@@ -59,7 +60,7 @@ def _stream(tokens):
 
 def test_stream_joins_marker_split_across_tokens():
     shown = _stream(["chunk ", "【", "1", ", 3", "】. Done"])
-    assert "".join(shown) == "chunk [1, 3]. Done"
+    assert "".join(shown) == "chunk [1][3]. Done"
     # The opener is held back, never shown half-written.
     assert all("【" not in piece for piece in shown)
 
