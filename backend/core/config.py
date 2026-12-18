@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str
     CORTEX_BOOTSTRAP_ADMIN_PASSWORD: str = ""
-    # Provider Multi-Key Rotation Pools (Priority: Groq -> OpenRouter -> Gemini)
+    # Provider Multi-Key Rotation Pools (Priority: Groq -> Gemini -> OpenRouter free)
     GROQ_API_KEYS: str = ""
     # Separate Groq keys for eval scripts only; evals fall back to GROQ_API_KEYS when empty.
     GROQ_EVAL_API_KEYS: str = ""
