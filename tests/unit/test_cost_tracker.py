@@ -128,3 +128,67 @@ async def test_db_persistence_token_usage_with_badges():
             await session.execute(delete(TokenUsageLog).where(TokenUsageLog.user_id == test_uid))
             await session.execute(delete(User).where(User.id == test_uid))
             await session.commit()
+
+
+async def _make_user() -> uuid.UUID:
+    """token_usage.user_id references users, so the rows need a real user."""
+    from backend.models.enums import ClearanceLevel, Role
+    from backend.models.user import User
+
+    uid = uuid.uuid4()
+    async with async_session() as session:
+        session.add(User(
+            id=uid,
+            name="Batch Writer User",
+            username=f"batch_{uid.hex[:8]}",
+            email=f"batch_{uid.hex[:8]}@cortex.test",
+            job_title="QA Engineer",
+            role=Role.EMPLOYEE,
+            department="Engineering",
+            clearance_level=ClearanceLevel.INTERNAL,
+            hashed_password="hash",
+        ))
+        await session.commit()
+    return uid
+
+
+@pytest.mark.asyncio
+async def test_batch_writer_commits_queued_rows_together_and_on_stop():
+    """With the API's batch writer running, usage rows are queued and committed together; stopping
+    the writer (app shutdown) commits whatever is still queued."""
+    from sqlmodel import select
+
+    from backend.models.token_usage import TokenUsageLog
+
+    await init_db()
+    tracker = CostTracker()
+    tracker.USAGE_FLUSH_INTERVAL_S = 60.0  # no timed flush during the test
+    user_id = await _make_user()
+    tracker.start_batch_writer()
+    try:
+        for _ in range(3):
+            await tracker.record_usage("groq", "llama-3.1-8b-instant", 10, 5, user_id=user_id)
+        assert len(tracker._pending_rows) == 3
+    finally:
+        await tracker.stop_batch_writer()
+
+    assert tracker._pending_rows == []
+    async with async_session() as session:
+        rows = (await session.execute(select(TokenUsageLog).where(TokenUsageLog.user_id == user_id))).scalars().all()
+    assert len(rows) == 3
+
+
+@pytest.mark.asyncio
+async def test_without_batch_writer_each_row_is_written_at_once():
+    from sqlmodel import select
+
+    from backend.models.token_usage import TokenUsageLog
+
+    await init_db()
+    tracker = CostTracker()
+    user_id = await _make_user()
+    await tracker.record_usage("groq", "llama-3.1-8b-instant", 10, 5, user_id=user_id)
+    assert tracker._pending_rows == []
+    async with async_session() as session:
+        rows = (await session.execute(select(TokenUsageLog).where(TokenUsageLog.user_id == user_id))).scalars().all()
+    assert len(rows) == 1

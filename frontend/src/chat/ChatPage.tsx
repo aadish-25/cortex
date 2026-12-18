@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { announceConversationUpdated, cacheConversation, freshCachedConversation, parseServerTime } from './conversationCache'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowUp, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, ExternalLink, FileSearch, FileText, LoaderCircle, Mic, MoreHorizontal, Pencil, Plus, RefreshCw, Search, ShieldAlert, Square, ThumbsDown, ThumbsUp, X } from 'lucide-react'
 import { joinTranscriptSegments, useSpeechRecognition } from '../hooks/useSpeechRecognition'
@@ -852,6 +853,30 @@ function ActionDraftCard({ draft }: { draft: any }) {
   )
 }
 
+// The model list and the @connector list rarely change: fetched once per few minutes, not on every
+// chat page mount.
+const STATIC_LIST_TTL_MS = 5 * 60 * 1000
+const staticListCache = new Map<string, { at: number; promise: Promise<unknown> }>()
+function cachedGet<T>(path: string, userId: string | undefined): Promise<T> {
+  // Per user: what is offered depends on the signed-in user's role and department
+  const key = `${userId ?? ''}|${path}`
+  const hit = staticListCache.get(key)
+  if (hit && Date.now() - hit.at < STATIC_LIST_TTL_MS) return hit.promise as Promise<T>
+  const promise = api<T>(path)
+  staticListCache.set(key, { at: Date.now(), promise })
+  promise.catch(() => staticListCache.delete(key))
+  return promise
+}
+
+/** Saved-message fields a 'done' or 'interrupted' event carries (server timestamp, branch link, variant). */
+function savedMessageFields(data: any): Partial<UIMessage> {
+  const out: Partial<UIMessage> = {}
+  if (typeof data?.created_at === 'string') out.created_at = data.created_at
+  if (typeof data?.variant_index === 'number') out.variant_index = data.variant_index
+  if (typeof data?.parent_message_id === 'string') out.parent_message_id = data.parent_message_id
+  return out
+}
+
 export function ChatPage() {
   const { conversationId } = useParams()
   const navigate = useNavigate()
@@ -1023,37 +1048,59 @@ export function ChatPage() {
       activeAssistantIdRef.current = null
     }
 
-    // Prevent flicker: retain in-memory messages only when they already belong to this conversationId.
+    // The messages on screen already belong to this conversation (a new chat just got its id):
+    // they came from the stream, so there is nothing to fetch.
     if (conversationId && messages.length > 0 && messages.some((m) => m.conversation_id === conversationId)) {
-      void loadMessages(conversationId, 1)
       return
     }
 
     setInput('')
-    setBranchChoices({})
     setEditingUserId(null)
     setEditDraftText('')
     if (conversationId) {
+      // Opened before and nothing newer saved since (per the sidebar): show it without a fetch.
+      const cached = freshCachedConversation<UIMessage>(conversationId)
+      if (cached) {
+        setMessages(cached.messages)
+        setBranchChoices(cached.branchChoices)
+        setHistoryPage(cached.historyPage); setHistoryPages(cached.historyPages)
+        return
+      }
+      setBranchChoices({})
       setMessages([]); setHistoryPage(1); setHistoryPages(1)
       void loadMessages(conversationId, 1)
     } else {
+      setBranchChoices({})
       setMessages([]); setHistoryPage(1); setHistoryPages(1)
     }
   }, [conversationId, loadMessages])
 
+  // Keep the in-page cache of this conversation current once nothing is streaming.
   useEffect(() => {
-    // Only connectors that are set up and allowed for this user are offered after "@".
-    api<Array<{ name: string; label: string; configured: boolean; available: boolean }>>('/api/v1/chat/connectors')
-      .then((items) => setMentionTools(items.filter((item) => item.available).map(({ name, label }) => ({ name, label }))))
-      .catch(() => setMentionTools([]))
-  }, [])
+    if (!conversationId || isStreaming || loadingHistory || messages.length === 0) return
+    if (!messages.every((m) => m.conversation_id === conversationId)) return
+    let lastMessageAt = NaN
+    for (const m of messages) {
+      if (m.streaming || m.error) continue
+      const t = parseServerTime(m.created_at)
+      if (Number.isFinite(t) && !(t <= lastMessageAt)) lastMessageAt = t
+    }
+    cacheConversation<UIMessage>(conversationId, { messages, branchChoices, historyPage, historyPages, lastMessageAt })
+  }, [conversationId, messages, branchChoices, historyPage, historyPages, isStreaming, loadingHistory])
 
   useEffect(() => {
-    api<Array<{ id: string; name: string; provider: string; badge: string }>>('/api/v1/chat/available-models').then((items) => {
+    // Only connectors that are set up and allowed for this user are offered after "@".
+    cachedGet<Array<{ name: string; label: string; configured: boolean; available: boolean }>>('/api/v1/chat/connectors', user?.id)
+      .then((items) => setMentionTools(items.filter((item) => item.available).map(({ name, label }) => ({ name, label }))))
+      .catch(() => setMentionTools([]))
+  }, [user?.id])
+
+  useEffect(() => {
+    cachedGet<Array<{ id: string; name: string; provider: string; badge: string }>>('/api/v1/chat/available-models', user?.id).then((items) => {
       setModels(items)
       if (items[0]) setSelectedModel((current) => current || items[0].id)
     }).catch(() => undefined)
-  }, [])
+  }, [user?.id])
 
   const activeBranch = useMemo(() => buildActiveBranch(messages, branchChoices), [messages, branchChoices])
   const lastBranchNode = activeBranch.nodes[activeBranch.nodes.length - 1]
@@ -1094,6 +1141,7 @@ export function ChatPage() {
           conversation_id: convId || undefined,
           parent_message_id: event.data?.parent_message_id ?? null,
           variant_index: event.data?.variant_index || 1,
+          ...(typeof event.data?.created_at === 'string' ? { created_at: event.data.created_at } : {}),
         })
       }
     } else if (event.type === 'step') {
@@ -1127,8 +1175,13 @@ export function ChatPage() {
         interrupted: true,
         id: event.data?.message_id || assistantId,
         ...(resolvedLatencyMs !== undefined ? { latency_ms: resolvedLatencyMs } : {}),
+        ...savedMessageFields(event.data),
       })
       setIsStreaming(false)
+      // The partial answer is saved too (the final 'interrupted' event carries its id)
+      if (event.data?.message_id && event.data?.conversation_id && typeof event.data?.created_at === 'string') {
+        announceConversationUpdated({ id: event.data.conversation_id, updatedAt: event.data.created_at, isNew: !conversationId })
+      }
     } else if (event.type === 'error') {
       if (!event.data?.retryable) {
         flushBufferedTokens()
@@ -1167,10 +1220,15 @@ export function ChatPage() {
         ...(resolvedLatencyMs !== undefined ? { latency_ms: resolvedLatencyMs } : {}),
         // The server's output filters can change the streamed text; its saved version wins.
         ...(typeof event.data?.final_content === 'string' ? { content: event.data.final_content } : {}),
+        ...savedMessageFields(event.data),
       })
       setIsStreaming(false)
+      // No refetch: the stream already gave every saved field. The sidebar moves this
+      // conversation to the top (and, for a new chat, fetches its generated title once).
+      if (newConvId && typeof event.data?.created_at === 'string') {
+        announceConversationUpdated({ id: newConvId, updatedAt: event.data.created_at, isNew: !conversationId })
+      }
       if (newConvId && !conversationId) navigate(`/chat/${newConvId}`, { replace: true })
-      if (newConvId) void loadMessages(newConvId, 1)
     }
   }
 
@@ -1325,7 +1383,6 @@ export function ChatPage() {
       selected_model: selectedModel || null,
       custom_instruction: customInstruction || null,
     }, assistantId)
-    if (conversationId) await loadMessages(conversationId, 1)
   }
 
   async function feedback(message: UIMessage, positive: boolean) {

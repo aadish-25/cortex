@@ -4,6 +4,8 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+from sqlalchemy import literal_column, select as sa_select, update as sa_update
+from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select, col
 
@@ -35,7 +37,21 @@ POST_COMPACTION_RAW_RATIO = 0.45
 WindowState = Tuple[Optional[Conversation], Optional[str], List[ChatMessage], int, bool]
 
 
-def _to_chat_message(m: Message) -> ChatMessage:
+# What a history turn needs from a message row. `citations` (the browser's evidence list, often
+# large) and the bookkeeping columns are left out.
+_HISTORY_COLUMNS = (
+    "id",
+    "parent_message_id",
+    "sender",
+    "content",
+    "created_at",
+    "variant_index",
+    "route",
+    "evidence",
+)
+
+
+def _to_chat_message(m: Any) -> ChatMessage:
     """One stored message as a history turn, carrying the route and evidence of assistant turns."""
     evidence: Optional[Dict[str, Any]] = None
     if m.sender != "user" and getattr(m, "evidence", None):
@@ -97,7 +113,7 @@ class MemoryService:
         )
         session.add(new_conv)
         await session.commit()
-        await session.refresh(new_conv)
+        # No refresh: expire_on_commit is off and every column was set here.
         logger.info("Created new Conversation %s for user %s", new_conv.id, user_id)
         return new_conv
 
@@ -138,16 +154,16 @@ class MemoryService:
         )
         session.add(msg)
 
-        # Update conversation updated_at timestamp
-        conv_stmt = select(Conversation).where(Conversation.id == conversation_id)
-        conv_res = await session.execute(conv_stmt)
-        conv = conv_res.scalar_one_or_none()
-        if conv:
-            conv.updated_at = datetime.now(timezone.utc)
-            session.add(conv)
+        # Bump the conversation's updated_at with one UPDATE instead of reading the row first
+        await session.execute(
+            sa_update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(updated_at=msg.created_at)
+            .execution_options(synchronize_session=False)
+        )
 
         await session.commit()
-        await session.refresh(msg)
+        # No refresh: expire_on_commit is off and every column was set above.
         return msg
 
     async def get_conversation_history(
@@ -167,49 +183,126 @@ class MemoryService:
             return []
 
         if leaf_message_id is not None:
-            all_stmt = (
-                select(Message)
-                .where(Message.conversation_id == conversation_id)
-                .order_by(col(Message.created_at).asc(), col(Message.id).asc())
-            )
-            all_rows = list((await session.execute(all_stmt)).scalars().all())
-            by_id = {m.id: m for m in all_rows}
-            position = {m.id: i for i, m in enumerate(all_rows)}
-            chain: List[Message] = []
-            seen: set[uuid.UUID] = set()
-            curr_id: Optional[uuid.UUID] = leaf_message_id
-            while curr_id is not None and curr_id in by_id and curr_id not in seen:
-                seen.add(curr_id)
-                node = by_id[curr_id]
-                chain.append(node)
-                if node.parent_message_id is not None:
-                    curr_id = node.parent_message_id
-                else:
-                    # Legacy unlinked Turn 2+ message (variant_index == 1 created after an earlier assistant)
-                    # Link it to the closest earlier message from the other side. Rows are sorted by
-                    # created_at, so walk back from this row instead of rescanning the whole list.
-                    curr_id = None
-                    if node.sender == "user" and node.variant_index == 1:
-                        for i in range(position[node.id] - 1, -1, -1):
-                            m = all_rows[i]
-                            if m.created_at < node.created_at and m.sender != node.sender and m.id not in seen:
-                                curr_id = m.id
-                                break
-            chain.reverse()
-            if len(chain) > limit:
-                chain = chain[-limit:]
+            chain = await self._read_branch_chain(session, conversation_id, leaf_message_id, limit)
+            if chain is None:
+                # The branch reaches a legacy message with no parent link: walk it in Python.
+                chain = await self._walk_branch_in_python(session, conversation_id, leaf_message_id, limit)
             return [_to_chat_message(m) for m in chain]
 
         stmt = (
-            select(Message)
+            sa_select(*[getattr(Message, c) for c in _HISTORY_COLUMNS])
             .where(Message.conversation_id == conversation_id)
             .order_by(col(Message.created_at).desc())
             .limit(limit)
         )
         res = await session.execute(stmt)
-        messages = list(reversed(res.scalars().all()))
+        messages = list(reversed(res.all()))
 
         return [_to_chat_message(m) for m in messages]
+
+    async def _read_branch_chain(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        leaf_message_id: uuid.UUID,
+        limit: int,
+    ) -> Optional[List[Any]]:
+        """
+        Reads the branch ending at `leaf_message_id` with one recursive query that follows
+        `parent_message_id` up from the leaf, at most `limit` rows deep, and only the columns a
+        history turn needs (no citations JSON). Returns the rows oldest first, or None when the
+        walk stops at a legacy user message that has no parent link but does have an earlier
+        reply before it: that branch needs the Python walk, which links such messages by time.
+        """
+        cols = _HISTORY_COLUMNS
+        base = (
+            sa_select(*[getattr(Message, c) for c in cols], literal_column("1").label("depth"))
+            .where(Message.id == leaf_message_id, Message.conversation_id == conversation_id)
+        )
+        chain_cte = base.cte("branch_chain", recursive=True)
+        parent = aliased(Message)
+        step = (
+            sa_select(*[getattr(parent, c) for c in cols], (chain_cte.c.depth + 1).label("depth"))
+            .join(chain_cte, parent.id == chain_cte.c.parent_message_id)
+            .where(parent.conversation_id == conversation_id, chain_cte.c.depth < limit)
+        )
+        chain_cte = chain_cte.union_all(step)
+        rows = (await session.execute(sa_select(chain_cte).order_by(chain_cte.c.depth.asc()))).all()
+
+        # Leaf first. A cycle cannot loop forever (depth cap) but could repeat rows: keep the first.
+        seen: set[uuid.UUID] = set()
+        chain: List[Any] = []
+        for row in rows:
+            if row.id in seen:
+                break
+            seen.add(row.id)
+            chain.append(row)
+        if not chain:
+            return []
+
+        root = chain[-1]
+        if (
+            len(chain) < limit
+            and root.parent_message_id is None
+            and root.sender == "user"
+            and root.variant_index == 1
+        ):
+            # Turn 1 has no parent either; only an earlier reply means the link is missing.
+            earlier_reply = (await session.execute(
+                sa_select(Message.id)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.created_at < root.created_at,
+                    Message.sender != "user",
+                )
+                .limit(1)
+            )).first()
+            if earlier_reply is not None:
+                return None
+        chain.reverse()
+        return chain
+
+    async def _walk_branch_in_python(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        leaf_message_id: uuid.UUID,
+        limit: int,
+    ) -> List[Any]:
+        """Fallback for branches with legacy unlinked messages: reads the conversation's messages
+        (history columns only) and links an unlinked user turn to the closest earlier reply."""
+        all_stmt = (
+            sa_select(*[getattr(Message, c) for c in _HISTORY_COLUMNS])
+            .where(Message.conversation_id == conversation_id)
+            .order_by(col(Message.created_at).asc(), col(Message.id).asc())
+        )
+        all_rows = list((await session.execute(all_stmt)).all())
+        by_id = {m.id: m for m in all_rows}
+        position = {m.id: i for i, m in enumerate(all_rows)}
+        chain: List[Any] = []
+        seen: set[uuid.UUID] = set()
+        curr_id: Optional[uuid.UUID] = leaf_message_id
+        while curr_id is not None and curr_id in by_id and curr_id not in seen:
+            seen.add(curr_id)
+            node = by_id[curr_id]
+            chain.append(node)
+            if node.parent_message_id is not None:
+                curr_id = node.parent_message_id
+            else:
+                # Legacy unlinked Turn 2+ message (variant_index == 1 created after an earlier assistant)
+                # Link it to the closest earlier message from the other side. Rows are sorted by
+                # created_at, so walk back from this row instead of rescanning the whole list.
+                curr_id = None
+                if node.sender == "user" and node.variant_index == 1:
+                    for i in range(position[node.id] - 1, -1, -1):
+                        m = all_rows[i]
+                        if m.created_at < node.created_at and m.sender != node.sender and m.id not in seen:
+                            curr_id = m.id
+                            break
+        chain.reverse()
+        if len(chain) > limit:
+            chain = chain[-limit:]
+        return chain
 
     def build_user_context_block(self, user: User) -> str:
         """
@@ -231,6 +324,7 @@ class MemoryService:
         conversation_id: uuid.UUID,
         leaf_message_id: Optional[uuid.UUID] = None,
         empty_branch: bool = False,
+        conversation: Optional[Conversation] = None,
     ) -> WindowState:
         """
         Loads conversation watermark state and splits messages into:
@@ -240,9 +334,9 @@ class MemoryService:
           - active_tokens (summary_tokens + unsummarized_tokens)
           - requires_compaction (True when active_tokens > MAX_CONVERSATION_TOKENS and enough turns exist)
         """
-        conv_stmt = select(Conversation).where(Conversation.id == conversation_id)
-        conv_res = await session.execute(conv_stmt)
-        conversation = conv_res.scalar_one_or_none()
+        if conversation is None or conversation.id != conversation_id:
+            conv_res = await session.execute(select(Conversation).where(Conversation.id == conversation_id))
+            conversation = conv_res.scalar_one_or_none()
         cached_summary = conversation.summary.strip() if (conversation and conversation.summary) else None
         watermark = conversation.summarized_until_at if conversation else None
 
@@ -291,10 +385,13 @@ class MemoryService:
         conversation_id: uuid.UUID,
         leaf_message_id: Optional[uuid.UUID] = None,
         empty_branch: bool = False,
+        conversation: Optional[Conversation] = None,
     ) -> WindowState:
-        """Loads the branch history once so a turn can check and then build its context window from it."""
+        """Loads the branch history once so a turn can check and then build its context window from it.
+        Pass `conversation` when the caller already holds the row, to skip reading it again."""
         return await self._load_active_window_state(
-            session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch
+            session, conversation_id, leaf_message_id=leaf_message_id, empty_branch=empty_branch,
+            conversation=conversation,
         )
 
     async def needs_compaction(

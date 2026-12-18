@@ -104,9 +104,11 @@ export function AdminUsers() {
 
   useEffect(() => {
     void load(1)
+    // Quiet refresh every 15 s, skipped while the tab is hidden
     const interval = setInterval(() => {
+      if (document.hidden) return
       void load(pageRef.current, undefined, true)
-    }, 5000)
+    }, 15_000)
     return () => clearInterval(interval)
   }, [])
 

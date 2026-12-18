@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import ClassVar, Optional
 import uuid
+from sqlalchemy import Index
 from sqlmodel import Field, SQLModel
 
 from backend.models.enums import ClearanceLevel, DocumentStatus
@@ -15,6 +16,8 @@ class DocumentBase(SQLModel):
 
 class Document(DocumentBase, table=True):
     __tablename__: ClassVar[str] = "documents"
+    # Versions of one file in one department (migration 0005)
+    __table_args__ = (Index("ix_documents_filename_department_version", "filename", "department", "version"),)
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     file_hash: str = Field(index=True, description="SHA-256 hash of file content for deduplication")

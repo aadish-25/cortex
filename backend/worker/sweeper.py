@@ -70,10 +70,16 @@ async def _release_lock(redis, lock_key: str, owner_token: str) -> bool:
         return False
 
 
-async def _scroll_all_points(qdrant_client: QdrantClient, collection_name: str) -> List[Any]:
+async def _scroll_all_points(
+    qdrant_client: QdrantClient,
+    collection_name: str,
+    payload_keys: Optional[List[str]] = None,
+    raise_on_error: bool = False,
+) -> List[Any]:
     """
     Paginate through all points in a Qdrant collection using the scroll API.
-    Fetches SCROLL_BATCH_SIZE points per page until exhausted.
+    Fetches SCROLL_BATCH_SIZE points per page until exhausted. `payload_keys` limits the payload
+    to the fields the caller reads (the chunk text is never needed here).
     """
     all_points: List[Any] = []
     offset = None
@@ -82,7 +88,7 @@ async def _scroll_all_points(qdrant_client: QdrantClient, collection_name: str) 
         scroll_kwargs: Dict[str, Any] = {
             "collection_name": collection_name,
             "limit": SCROLL_BATCH_SIZE,
-            "with_payload": True,
+            "with_payload": payload_keys if payload_keys else True,
             "with_vectors": False,
         }
         if offset is not None:
@@ -92,6 +98,8 @@ async def _scroll_all_points(qdrant_client: QdrantClient, collection_name: str) 
             scroll_res = await asyncio.to_thread(qdrant_client.scroll, **scroll_kwargs)
         except Exception as exc:
             logger.warning("Qdrant scroll failed at offset=%s: %s", offset, exc)
+            if raise_on_error:
+                raise
             break
 
         points, next_offset = scroll_res if isinstance(scroll_res, tuple) else (scroll_res[0], scroll_res[1] if len(scroll_res) > 1 else None)
@@ -138,6 +146,27 @@ async def run_reconciliation_sweeper(
             "errors": [],
         }
 
+        # One scroll of the document collection (id fields only) serves both passes. It used to
+        # be one Qdrant count per active document plus a full-payload scroll.
+        # If the scroll fails, both passes are skipped: an empty or partial point list would make
+        # every document look like it has no vectors.
+        try:
+            all_points: Optional[List[Any]] = await _scroll_all_points(
+                qdrant_client,
+                settings.QDRANT_COLLECTION,
+                payload_keys=["doc_id", "document_id"],
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            all_points = None
+            logger.warning("Sweeper: document collection scroll failed; skipping both passes: %s", exc)
+            stats["errors"].append(f"Document scroll failed: {exc}")
+
+        def _point_doc_id(point: Any) -> Optional[str]:
+            payload = point.payload or {}
+            doc_id = payload.get("doc_id") or payload.get("document_id")
+            return str(doc_id) if doc_id else None
+
         # -------------------------------------------------------------------
         # 1. Forward Pass: Active SQL Documents -> Qdrant Vector Existence
         # -------------------------------------------------------------------
@@ -149,31 +178,15 @@ async def run_reconciliation_sweeper(
         active_docs = list(res.scalars().all())
         stats["active_docs_scanned"] = len(active_docs)
 
-        active_doc_ids: Set[str] = {str(d.id) for d in active_docs}
-
-        for doc in active_docs:
-            try:
-                filter_cond = models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="doc_id",
-                            match=models.MatchValue(value=str(doc.id)),
-                        )
-                    ]
-                )
-                count_res = qdrant_client.count(
-                    collection_name=settings.QDRANT_COLLECTION,
-                    count_filter=filter_cond,
-                    exact=False,
-                )
-                if count_res.count == 0:
+        if all_points is not None:
+            docs_with_vectors: Set[str] = {d for d in (_point_doc_id(p) for p in all_points) if d}
+            for doc in active_docs:
+                if str(doc.id) not in docs_with_vectors:
                     logger.warning("Sweeper: Active document_id=%s has no vectors in Qdrant; flagging for reindex.", doc.id)
                     doc.status = DocumentStatus.UPDATING
                     doc.is_live = False
                     session.add(doc)
                     stats["missing_docs_flagged"] += 1
-            except Exception as exc:
-                stats["errors"].append(f"Forward check failed for doc {doc.id}: {exc}")
 
         if stats["missing_docs_flagged"] > 0:
             await session.commit()
@@ -182,29 +195,29 @@ async def run_reconciliation_sweeper(
         # 2. Reverse Pass: Qdrant Vectors -> Live SQL Document Existence
         #    Keep live vectors belonging to zero-downtime UPDATING docs protected.
         # -------------------------------------------------------------------
-        try:
-            live_stmt = select(Document.id).where(Document.is_live == True)  # noqa: E712
-            live_res = await session.execute(live_stmt)
-            live_doc_ids: Set[str] = {str(did) for did in live_res.scalars().all()}
-            all_points = await _scroll_all_points(qdrant_client, settings.QDRANT_COLLECTION)
+        if all_points is not None:
+            try:
+                live_stmt = select(Document.id).where(Document.is_live == True)  # noqa: E712
+                live_res = await session.execute(live_stmt)
+                live_doc_ids: Set[str] = {str(did) for did in live_res.scalars().all()}
 
-            orphan_ids: List[str] = []
-            for point in all_points:
-                payload = point.payload or {}
-                doc_id = payload.get("doc_id") or payload.get("document_id")
-                if doc_id and str(doc_id) not in live_doc_ids:
-                    orphan_ids.append(str(point.id))
+                orphan_ids: List[str] = []
+                for point in all_points:
+                    doc_id = _point_doc_id(point)
+                    if doc_id and doc_id not in live_doc_ids:
+                        orphan_ids.append(str(point.id))
 
-            if orphan_ids:
-                qdrant_client.delete(
-                    collection_name=settings.QDRANT_COLLECTION,
-                    points_selector=models.PointIdsList(points=orphan_ids),
-                )
-                stats["orphan_points_purged"] = len(orphan_ids)
-                logger.info("Sweeper: Purged %d orphan Qdrant points.", len(orphan_ids))
-        except Exception as exc:
-            logger.warning("Reverse sweep Qdrant scroll failed: %s", exc)
-            stats["errors"].append(f"Reverse sweep failed: {exc}")
+                if orphan_ids:
+                    await asyncio.to_thread(
+                        qdrant_client.delete,
+                        collection_name=settings.QDRANT_COLLECTION,
+                        points_selector=models.PointIdsList(points=orphan_ids),
+                    )
+                    stats["orphan_points_purged"] = len(orphan_ids)
+                    logger.info("Sweeper: Purged %d orphan Qdrant points.", len(orphan_ids))
+            except Exception as exc:
+                logger.warning("Reverse sweep failed: %s", exc)
+                stats["errors"].append(f"Reverse sweep failed: {exc}")
 
         # -------------------------------------------------------------------
         # 3. User Memory Reconciliation (PostgreSQL user_memories <-> Qdrant)
@@ -299,7 +312,9 @@ async def reconcile_user_memories(
                     )
                 ).scalars().all()
             }
-            all_mem_points = await _scroll_all_points(qdrant_client, settings.QDRANT_USER_MEMORIES_COLLECTION)
+            all_mem_points = await _scroll_all_points(
+                qdrant_client, settings.QDRANT_USER_MEMORIES_COLLECTION, payload_keys=["user_id"]
+            )
             orphan_ids = [
                 str(p.id)
                 for p in all_mem_points

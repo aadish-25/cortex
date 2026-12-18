@@ -69,21 +69,31 @@ class MemoryStore:
         self,
         session: AsyncSession,
         conversation_id: uuid.UUID,
-        message_ids: Sequence[uuid.UUID] = (),
+        message_ids: Optional[Sequence[uuid.UUID]] = None,
     ) -> None:
         """Clears memory links to a conversation that is about to be deleted. Memories stay;
-        only their source pointers go. Does not commit: it joins the caller's transaction."""
+        only their source pointers go. Does not commit: it joins the caller's transaction.
+        Without `message_ids`, the conversation's messages are matched in SQL (no id list)."""
+        from backend.models.chat import Message
+
         await session.execute(
             update(UserMemory)
             .where(UserMemory.source_conversation_id == conversation_id)
             .values(source_conversation_id=None)
         )
-        if message_ids:
-            await session.execute(
-                update(UserMemory)
-                .where(UserMemory.source_message_id.in_(list(message_ids)))
-                .values(source_message_id=None)
+        if message_ids is None:
+            source_filter = UserMemory.source_message_id.in_(
+                select(Message.id).where(Message.conversation_id == conversation_id)
             )
+        elif message_ids:
+            source_filter = UserMemory.source_message_id.in_(list(message_ids))
+        else:
+            return
+        await session.execute(
+            update(UserMemory)
+            .where(source_filter)
+            .values(source_message_id=None)
+        )
 
     async def create_memory(
         self,
@@ -121,14 +131,12 @@ class MemoryStore:
         )
         session.add(mem)
         await session.commit()
-        await session.refresh(mem)
         await self.invalidate_user_cache(user_id)
 
         if await self._upsert_qdrant_point(client, mem):
             mem.sync_status = MemorySyncStatus.SYNCED.value
             session.add(mem)
             await session.commit()
-            await session.refresh(mem)
         return mem
 
     async def get_memory(
@@ -174,14 +182,12 @@ class MemoryStore:
         mem.sync_status = MemorySyncStatus.PENDING_UPSERT.value
         session.add(mem)
         await session.commit()
-        await session.refresh(mem)
         await self.invalidate_user_cache(user_id)
 
         if mem.status == MemoryStatus.ACTIVE.value and await self._upsert_qdrant_point(client, mem):
             mem.sync_status = MemorySyncStatus.SYNCED.value
             session.add(mem)
             await session.commit()
-            await session.refresh(mem)
         return mem
 
     async def supersede_memory(
@@ -232,8 +238,6 @@ class MemoryStore:
         session.add(old_mem)
         session.add(new_mem)
         await session.commit()
-        await session.refresh(old_mem)
-        await session.refresh(new_mem)
         await self.invalidate_user_cache(user_id)
 
         dirty = False
@@ -247,8 +251,6 @@ class MemoryStore:
             dirty = True
         if dirty:
             await session.commit()
-            await session.refresh(old_mem)
-            await session.refresh(new_mem)
         return old_mem, new_mem
 
     async def soft_delete_memory(
@@ -332,7 +334,10 @@ class MemoryStore:
         status: str = MemoryStatus.ACTIVE.value,
         limit: int = 25,
         offset: int = 0,
+        with_total: bool = True,
     ) -> Tuple[List[UserMemory], int]:
+        """One page of memories and the total match count. Callers that only need the page pass
+        `with_total=False`: the COUNT query is skipped and the total returned is -1."""
         now = datetime.now(timezone.utc)
         conditions: List[Any] = [UserMemory.user_id == user_id]
 
@@ -350,7 +355,9 @@ class MemoryStore:
             term = f"%{search.strip()}%"
             conditions.append(or_(col(UserMemory.content).ilike(term), col(UserMemory.category).ilike(term)))
 
-        total = int((await session.execute(select(func.count(UserMemory.id)).where(*conditions))).scalar_one() or 0)
+        total = -1
+        if with_total:
+            total = int((await session.execute(select(func.count(UserMemory.id)).where(*conditions))).scalar_one() or 0)
         stmt = (
             select(UserMemory)
             .where(*conditions)

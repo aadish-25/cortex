@@ -49,9 +49,18 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Startup warmup failed (will lazy-load on first query): %s", exc)
 
+    # Token usage rows are queued and committed in batches by this process (flushed on shutdown)
+    from backend.services.orchestration.cost_tracker import cost_tracker
+
+    if not is_test_environment():
+        cost_tracker.start_batch_writer()
+
     # The Jira outbox is drained only by Celery beat (drain_jira_outbox_task, every 60 s). A second
     # in-process drainer per API worker let two drainers pick up the same tickets.
-    yield
+    try:
+        yield
+    finally:
+        await cost_tracker.stop_batch_writer()
 
 
 docs_url = "/docs" if settings.ENVIRONMENT == "development" else None
@@ -86,6 +95,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Per-request SQL statement count, logged when the debug trace is on (development aid)
+from backend.db.query_counter import QueryCounterMiddleware  # noqa: E402
+
+app.add_middleware(QueryCounterMiddleware, log=settings.DEBUG_TRACE)
 
 # Health check endpoint for zero-downtime deployment (DEPLOYMENT.md)
 @app.get("/health", tags=["health"])

@@ -1,7 +1,10 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from backend.models.memory import UserMemory
+
+if TYPE_CHECKING:
+    from backend.services.memory.style import ResponseStyle
 
 EXACT_DUPLICATE_THRESHOLD = 0.88
 # Untuned: 0.52 has not been measured against any labelled set. Leave it as is until a retrieval
@@ -26,6 +29,9 @@ class MemoryCommandResult:
     failed: List[str] = field(default_factory=list)
     clarification_question: Optional[str] = None
     factual_summary: str = ""
+    # The user's answer style after this turn's memory changes. The memory turn reads it anyway,
+    # so synthesis reuses it instead of reading the same row again. None when it was not read.
+    response_style: Optional["ResponseStyle"] = None
 
     @property
     def is_memory_only(self) -> bool:

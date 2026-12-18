@@ -127,7 +127,7 @@ export function AdminOverview() {
       (s) => s.status === 'WAITING' || s.status === 'CHECKING'
     )
     const intervalMs = hasWaiting ? 3_000 : 30_000
-    const timer = setInterval(() => { void refreshAll() }, intervalMs)
+    const timer = setInterval(() => { if (!document.hidden) void refreshAll() }, intervalMs)
     return () => clearInterval(timer)
   }, [refreshAll, health?.services])
 

@@ -613,18 +613,13 @@ async def get_quality_analytics(session: AsyncSession, days: int = 7) -> Dict[st
             func.count(QueryQualityLog.id).label("total"),
             func.sum(case((QueryQualityLog.is_fallback.is_(True), 1), else_=0)).label("fallbacks"),
             func.avg(QueryQualityLog.top_reranker_score).label("average_score"),
+            func.sum(case((QueryQualityLog.confidence.in_(["LOW", "FUZZY"]), 1), else_=0)).label("low_confidence"),
         ).where(QueryQualityLog.created_at >= since)
     )
     row = result.one()
     total = int(row.total or 0)
     fallbacks = int(row.fallbacks or 0)
-    low_result = await session.execute(
-        select(func.count(QueryQualityLog.id)).where(
-            QueryQualityLog.created_at >= since,
-            QueryQualityLog.confidence.in_(["LOW", "FUZZY"]),
-        )
-    )
-    low_confidence = int(low_result.scalar_one() or 0)
+    low_confidence = int(row.low_confidence or 0)
     return {
         "period_days": days,
         "total_queries": total,

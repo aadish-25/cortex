@@ -160,6 +160,7 @@ async def search_user_memories(
         search=q.strip(),
         status="active",
         limit=limit,
+        with_total=False,
     )
     for m in kw_items:
         if m.id not in seen_ids and len(results) < limit:
