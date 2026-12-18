@@ -284,14 +284,6 @@ def _to_result(raw: RawResult) -> WebSearchResult:
     )
 
 
-def rebuild_web_result(title: str, url: str, snippet: str) -> Optional[WebSearchResult]:
-    """A result saved with an earlier answer, sanitised and sandboxed again before reuse."""
-    clean_url = _http_url(url)
-    if not clean_url or not snippet:
-        return None
-    return _to_result((html.unescape(str(title or "Web Result")), clean_url, html.unescape(str(snippet))))
-
-
 async def search_web(query: str, max_results: Optional[int] = None) -> WebSearchOutcome:
     """Tries each configured provider in order and stops at the first with results. Every attempt is
     recorded (provider, status, result count, HTTP status) for the debug trace."""

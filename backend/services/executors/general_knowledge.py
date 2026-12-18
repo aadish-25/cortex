@@ -1,5 +1,6 @@
 """GENERAL_KNOWLEDGE: the no-lookup route. General knowledge, small talk (hi, thanks, bye),
-questions about Cortex or the conversation, and clarification questions.
+questions about Cortex or the conversation, vague messages (the answer asks what the user means)
+and asks Cortex can't do (the answer says so).
 No lookup: it hands synthesis a short note on what Cortex can do for this user."""
 from typing import Any, List
 
@@ -8,12 +9,6 @@ from backend.services.executors.base import CortexNote, EvidenceBook, ExecutorCo
 
 
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
-    if task.needs_clarification and task.clarification_question:
-        return (
-            "GENERAL_KNOWLEDGE_CONTEXT:\n"
-            f"Clarification Request: {task.clarification_question}\n"
-            "Ask the user this clarification question directly and concisely."
-        ), []
     from backend.services.executors import available_connectors, connector_facts
 
     capabilities = [
@@ -37,9 +32,11 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         + "\n".join(capabilities)
         + facts_block
         + "\nAnswer the user's message naturally and briefly (a greeting or thanks gets one short, friendly sentence). Never claim a tool, space or access that is not listed here."
+        + "\nIf the message is too vague to act on, ask one short question about what the user means."
+        + "\nIf it asks for something outside this list (building an app, writing a whole project), say politely that Cortex can't do that, and what it can help with instead. Small, related help (explaining a concept, a short code snippet) is fine."
     ), []
 
 
 def render(output: Any, book: EvidenceBook) -> str:
-    # All of it is Cortex's own note (the clarification request, what Cortex can do, tool facts).
+    # All of it is Cortex's own note (what Cortex can do, tool facts, how to answer).
     return CortexNote(output) if isinstance(output, str) and output.strip() else ""

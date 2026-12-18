@@ -119,31 +119,3 @@ async def test_cache_hit_that_reranks_low_falls_back_to_search():
         result, _ = await rag.run(task, _ctx())
     assert result is fresh
     store.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_repeated_question_marked_as_follow_up_still_uses_the_cache_but_is_not_stored():
-    """The router may flag a pasted-twice question as referring to the earlier turn, which seeds the
-    earlier chunks. It must still be able to hit; a miss with seeds is not stored."""
-    task = SimpleNamespace(query="notice period for contractors")
-    hit = semantic_cache.CacheLookup(["a"], 0.99, [0.1] * 384)
-    ctx = ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace(),
-                          cacheable=True, seed_chunk_ids=["a"])
-    with patch.object(rag, "is_test_environment", return_value=False), \
-         patch.object(rag.semantic_cache, "lookup", return_value=hit), \
-         patch.object(rag, "fetch_chunks_by_ids", new=AsyncMock(return_value=[{"id": "a", "text": "t"}])), \
-         patch.object(rag, "rerank_chunks", return_value=[_scored(0.9)]), \
-         patch.object(rag, "internal_knowledge_search", new=AsyncMock()) as search:
-        result, _ = await rag.run(task, ctx)
-    assert result.cache_hit is True
-    search.assert_not_awaited()
-
-    miss = semantic_cache.CacheLookup([], 0.5, [0.1] * 384)
-    fresh = rag.SearchResult(query=task.query, confidence=ConfidenceLevel.HIGH, chunks=[_scored(0.8)], top_score=0.8)
-    with patch.object(rag, "is_test_environment", return_value=False), \
-         patch.object(rag.semantic_cache, "lookup", return_value=miss), \
-         patch.object(rag.semantic_cache, "store") as store, \
-         patch.object(rag, "fetch_chunks_by_ids", new=AsyncMock(return_value=[{"id": "a", "text": "t"}])), \
-         patch.object(rag, "internal_knowledge_search", new=AsyncMock(return_value=fresh)):
-        await rag.run(task, ctx)
-    store.assert_not_called()

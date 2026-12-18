@@ -1,4 +1,4 @@
-"""The replan gate, evidence dedupe, the chunk floor, citation repair, cache keys, router checks."""
+"""Evidence dedupe, the chunk floor, citation repair, cache keys, router checks."""
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,27 +15,6 @@ from backend.services.retrieval.reranker_service import ConfidenceLevel, rerank_
 from backend.services.retrieval.retrieval_service import SearchResult
 from backend.services.retrieval.semantic_cache import _entry_id, _normalize
 
-
-
-# ---- replan gate -----------------------------------------------------------------------------
-
-def _rag(task_id: int, level: ConfidenceLevel) -> tuple[PlanTask, SearchResult]:
-    return (PlanTask(id=task_id, type=PlanTaskType.INTERNAL_RAG, query="q"),
-            SearchResult(query="q", confidence=level, chunks=[]))
-
-
-def test_replan_skipped_when_every_document_part_is_high():
-    t1, r1 = _rag(1, ConfidenceLevel.HIGH)
-    needed, why = orch._needs_replan([t1], {1: r1})
-    assert not needed and "HIGH" in why
-
-
-def test_replan_asked_when_a_part_is_weak_or_a_connector_ran():
-    t1, r1 = _rag(1, ConfidenceLevel.HIGH)
-    t2, r2 = _rag(2, ConfidenceLevel.FUZZY)
-    assert orch._needs_replan([t1, t2], {1: r1, 2: r2})[0]
-    web = PlanTask(id=3, type=PlanTaskType.EXTERNAL_WEB, query="q")
-    assert orch._needs_replan([t1, web], {1: r1, 3: []})[0]
 
 
 def test_router_query_that_copies_the_last_answer_is_replaced():

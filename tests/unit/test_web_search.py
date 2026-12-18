@@ -75,28 +75,8 @@ def test_serpapi_payload_keeps_answer_box_prices_and_snippets():
     assert "Updated Dec 2026" in raw[2][2]
 
 
-def _ctx(seed_web=None):
-    return ExecutorContext(client=MagicMock(), session=MagicMock(), user=MagicMock(), trace=TurnTrace(),
-                           seed_web=seed_web or [])
-
-
-async def test_empty_search_still_uses_the_earlier_answers_sources():
-    seeds = [{"title": "Mouse list", "url": "https://example.com/mice", "snippet": "Logitech G203 Rs 1,495"}]
-    empty = wss.WebSearchOutcome(status=wss.STATUS_BLOCKED,
-                                 attempts=[wss.SearchAttempt("duckduckgo", wss.STATUS_BLOCKED, 0, 202)])
-    with patch.object(web_executor, "search_web", new=AsyncMock(return_value=empty)):
-        output, cites = await web_executor.run(PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="mouse details"), _ctx(seeds))
-    assert [r.url for r in output] == ["https://example.com/mice"] and cites == ["https://example.com/mice"]
-
-
-async def test_fresh_and_seed_results_merge_by_url():
-    seeds = [{"title": "Old", "url": "https://example.com/a", "snippet": "old"},
-             {"title": "Old B", "url": "https://example.com/b", "snippet": "b"}]
-    fresh = wss.WebSearchOutcome(results=[wss._to_result(("New A", "https://example.com/a", "new"))],
-                                 provider="serpapi", status=wss.STATUS_OK)
-    with patch.object(web_executor, "search_web", new=AsyncMock(return_value=fresh)):
-        output, _ = await web_executor.run(PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q"), _ctx(seeds))
-    assert [(r.title, r.url) for r in output] == [("New A", "https://example.com/a"), ("Old B", "https://example.com/b")]
+def _ctx():
+    return ExecutorContext(client=MagicMock(), session=MagicMock(), user=MagicMock(), trace=TurnTrace())
 
 
 async def test_nothing_anywhere_returns_search_unavailable():
@@ -105,7 +85,7 @@ async def test_nothing_anywhere_returns_search_unavailable():
     assert output["status"] == "SEARCH_UNAVAILABLE" and cites == []
 
 
-def test_render_saves_web_sources_for_follow_ups():
+def test_render_saves_web_sources_on_the_message():
     book = EvidenceBook()
     web_executor.render([wss._to_result(("T", "https://example.com/x", "s"))], book)
     assert book.evidence_chunks[0]["web"] == {"title": "T", "url": "https://example.com/x", "snippet": "s"}
@@ -117,31 +97,6 @@ def _user():
     return user
 
 
-async def test_web_follow_up_gets_seeds_web_replan_and_saves_sources():
-    history = [
-        ChatMessage(role=ChatRole.USER, content="best mouse under 2000"),
-        ChatMessage(role=ChatRole.ASSISTANT, content="G203 [1]", route="EXTERNAL_WEB",
-                    evidence={"web": [{"title": "Mouse list", "url": "https://example.com/mice", "snippet": "G203"}]}),
-    ]
-    plan = ExecutionPlan(original_query="gimme details",
-                         tasks=[PlanTask(id=1, type=PlanTaskType.GENERAL_KNOWLEDGE, query="mouse details")])
-    seen = {}
-
-    async def fake_run(task, ctx):
-        seen["type"], seen["seeds"] = task.type, ctx.seed_web
-        return [wss._to_result(("Mouse list", "https://example.com/mice", "G203 Rs 1,495"))], ["https://example.com/mice"]
-
-    replan = AsyncMock(return_value=([], "enough"))
-    routed = RouteResult(plan=plan, refers_to_turn=1, elaborate=True)
-    with patch.object(orch, "route_message", new=AsyncMock(return_value=routed)), \
-         patch.object(orch, "run_part", new=fake_run), patch.object(orch, "replan", new=replan):
-        res = await orch.orchestrate_turn(MagicMock(), MagicMock(), _user(), "gimme details", history=history)
-    assert seen["type"] == PlanTaskType.EXTERNAL_WEB and seen["seeds"][0]["url"] == "https://example.com/mice"
-    assert replan.await_args.kwargs["allow_web"] is True
-    assert res.evidence_record["web"][0]["url"] == "https://example.com/mice"
-    assert res.sources_unavailable is False
-
-
 async def test_every_tool_failing_is_flagged_and_named():
     plan = ExecutionPlan(original_query="q", tasks=[PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q")])
 
@@ -149,24 +104,9 @@ async def test_every_tool_failing_is_flagged_and_named():
         return {"status": "SEARCH_UNAVAILABLE", "message": "down"}, []
 
     with patch.object(orch, "route_message", new=AsyncMock(return_value=RouteResult(plan=plan))), \
-         patch.object(orch, "run_part", new=fake_run), patch.object(orch, "replan", new=AsyncMock(return_value=([], None))):
+         patch.object(orch, "run_part", new=fake_run):
         res = await orch.orchestrate_turn(MagicMock(), MagicMock(), _user(), "q")
     assert res.sources_unavailable is True and res.unavailable_routes == ["EXTERNAL_WEB"]
     assert "live web search" in sources_unavailable_notice(res.unavailable_routes)
 
 
-async def test_mixed_turn_does_not_allow_web_in_replan():
-    plan = ExecutionPlan(original_query="q", tasks=[
-        PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q"),
-        PlanTask(id=2, type=PlanTaskType.GITHUB_SEARCH, query="q"),
-    ])
-
-    async def fake_run(task, ctx):
-        return {"status": "OK", "message": "x"}, []
-
-    replan = AsyncMock(return_value=([], None))
-    with patch.object(orch, "route_message", new=AsyncMock(return_value=RouteResult(plan=plan))), \
-         patch.object(orch, "run_part", new=fake_run), patch.object(orch, "replan", new=replan), \
-         patch.object(orch, "async_session", MagicMock()):
-        await orch.orchestrate_turn(MagicMock(), MagicMock(), _user(), "q")
-    assert replan.await_args.kwargs["allow_web"] is False

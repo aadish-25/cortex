@@ -160,8 +160,6 @@ class PlanTask(BaseModel):
     jira_key: Optional[str] = None
     ticket_id: Optional[str] = None
     department: Optional[str] = None
-    needs_clarification: bool = False
-    clarification_question: Optional[str] = None
     status: str = "PENDING"
     output: Optional[Any] = None
     citations: List[str] = Field(default_factory=list)

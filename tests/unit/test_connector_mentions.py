@@ -1,5 +1,5 @@
 """Connectors (Drive, GitHub, Jira) run only when the current message names them; the router's
-generic-RAG defaults, the clarification retry, Drive file reading and the answer prompt."""
+generic-RAG defaults, Drive file reading and the answer prompt."""
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -31,9 +31,9 @@ def _drive_part(**kw):
 
 def test_registry_is_built_from_executors():
     assert {"drive", "github", "jira"} <= set(CONNECTORS)
-    prompt = router.router_system_prompt()
+    block = router._named_connectors_block(set(CONNECTORS))
     for c in CONNECTORS.values():
-        assert f"@{c.name}" in prompt
+        assert f"@{c.name}" in block
 
 
 def test_named_in_message_needs_the_word_or_mention():
@@ -53,11 +53,12 @@ def test_only_the_current_message_counts():
 async def test_router_is_told_which_connectors_the_message_names():
     result, gen = await _route("which jira spaces u have", RouterDecision(parts=[
         RouterPart(id=1, route=PlanTaskType.STRUCTURED_LOOKUP, query="list Jira spaces", tool_action=ToolAction.JIRA_LIST_PROJECTS)]))
-    assert "<named_connectors>jira</named_connectors>" in gen.await_args.kwargs["prompt"]
+    prompt = gen.await_args.kwargs["prompt"]
+    assert "<named_connectors>\n- @jira" in prompt and "@drive" not in prompt
     assert result.plan.tasks[0].tool_action == ToolAction.JIRA_LIST_PROJECTS
     _, gen = await _route("what is the answer engine", RouterDecision(parts=[
         RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="answer engine")]))
-    assert "<named_connectors>none</named_connectors>" in gen.await_args.kwargs["prompt"]
+    assert "<named_connectors>\nnone\n</named_connectors>" in gen.await_args.kwargs["prompt"]
 
 
 # ---------- routing ----------
@@ -106,50 +107,6 @@ async def test_jira_read_needs_a_jira_mention_but_ticket_drafts_do_not():
     assert result.plan.tasks[0].jira_key is None
 
 
-# ---------- clarification retry ----------
-
-@pytest.mark.asyncio
-async def test_clarification_with_history_is_retried_once():
-    history = [
-        ChatMessage(role=ChatRole.USER, content="how to improve the answer engine"),
-        ChatMessage(role=ChatRole.ASSISTANT, content="Some ideas...", route="INTERNAL_RAG"),
-    ]
-    first = RouterDecision(clarification_question="What should I search for?")
-    second = RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.EXTERNAL_WEB, query="ways to improve an AI answer engine")],
-                            refers_to_turn=1)
-    result, gen = await _route("do a web search na", first, second, history=history)
-    assert gen.await_count == 2
-    assert "Read the conversation again" in gen.await_args.kwargs["prompt"]
-    assert result.plan.tasks[0].type == PlanTaskType.EXTERNAL_WEB
-
-
-@pytest.mark.asyncio
-async def test_clarification_without_history_is_accepted_and_second_try_is_final():
-    q = RouterDecision(clarification_question="Which issues do you mean?")
-    result, gen = await _route("any issues?", q)
-    assert gen.await_count == 1 and result.plan.tasks[0].needs_clarification
-
-    history = [ChatMessage(role=ChatRole.USER, content="hi"), ChatMessage(role=ChatRole.ASSISTANT, content="Hello!")]
-    result, gen = await _route("any issues?", q, q, history=history)
-    assert gen.await_count == 2
-    assert result.plan.tasks[0].clarification_question == "Which issues do you mean?"
-
-
-# ---------- replan ----------
-
-@pytest.mark.asyncio
-async def test_replan_cannot_add_an_unnamed_connector():
-    decision = router.ReplanDecision(is_sufficient=False, next_parts=[
-        RouterPart(id=9, route=PlanTaskType.DRIVE_SEARCH, query="Travel.pdf", tool_action=ToolAction.DRIVE_READ_FILE),
-        RouterPart(id=10, route=PlanTaskType.INTERNAL_RAG, query="travel claims"),
-    ])
-    with patch(f"{LLM}.is_configured", return_value=True), \
-         patch(f"{LLM}.generate_structured", new=AsyncMock(return_value=decision)):
-        new, _ = await router.replan("travel policy", [], "", 2, 3, "Employee", set())
-    assert [t.type for t in new] == [PlanTaskType.INTERNAL_RAG]
-    assert "DRIVE_SEARCH" not in router._replan_prompt("q", [], "", 3, "Employee", False, set())
-
-
 def _user():
     user = MagicMock()
     user.role.value = "Employee"
@@ -173,8 +130,7 @@ async def test_file_links_alone_are_not_sufficient():
 
     routed = RouteResult(plan=plan)
     with patch.object(orch, "route_message", new=AsyncMock(return_value=routed)), \
-         patch.object(orch, "run_part", new=fake_run), \
-         patch.object(orch, "replan", new=AsyncMock(return_value=([], "enough"))):
+         patch.object(orch, "run_part", new=fake_run):
         res = await orch.orchestrate_turn(MagicMock(), MagicMock(), _user(), "@drive what does the SRS say")
     assert [t.tool_action for t in ran] == [ToolAction.DRIVE_SEARCH, ToolAction.DRIVE_READ_FILE]
     assert ran[1].depends_on == [1]
@@ -230,8 +186,8 @@ def test_answer_prompt_is_generic_rag_and_knows_web_search():
     from backend.services.orchestration.chat_service import build_sandboxed_prompt
 
     system, _ = build_sandboxed_prompt("hi", "", [])
-    assert "never say you cannot search the web" in system
-    assert "Clarification Request: ask just that question" in system
+    assert "Cortex can search the web" in system
+    assert "Clarification Request" not in system
     assert "Do not fill gaps from general knowledge" not in system
     assert "enterprise AI assistant for internal corporate operations" not in system
 
