@@ -207,9 +207,10 @@ class Settings(BaseSettings):
     # with the user's RBAC filter and re-ranked; only a HIGH result is served.
     # Answers are never cached. Any document change clears the cache.
     SEMANTIC_CACHE_ENABLED: bool = True
-    # Not final: the value (somewhere in 0.90 to 0.95) waits for an eval of hit rate against wrong
-    # hits. Leave it at 0.95 until that eval has run.
-    SEMANTIC_CACHE_THRESHOLD: float = 0.95
+    # Only the same question or a paraphrase may hit. Measured with bge-small on one question:
+    # paraphrase 0.997, different capitals/punctuation 0.987, a changed number 0.964, an added
+    # "and how do I claim it" 0.966. At 0.98 the last two miss and run a normal search.
+    SEMANTIC_CACHE_THRESHOLD: float = 0.98
     SEMANTIC_CACHE_TTL_HOURS: int = 24
 
 

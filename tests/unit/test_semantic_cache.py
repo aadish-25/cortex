@@ -41,7 +41,7 @@ def test_lookup_below_threshold_is_a_miss():
 
 
 def test_lookup_hit_filters_by_access_group():
-    client = _client_with(0.97, ["a", "b"])
+    client = _client_with(0.99, ["a", "b"])
     with patch.object(semantic_cache, "_embed", return_value=[0.1] * 384):
         hit = semantic_cache.lookup(client, _user(), "notice period for contractors")
     assert hit.chunk_ids == ["a", "b"]
@@ -60,14 +60,13 @@ def test_store_overwrites_the_same_query():
     assert first == second
 
 
-def test_exact_match_is_found_without_embedding():
-    client = MagicMock()
-    client.collection_exists.return_value = True
-    client.retrieve.return_value = [SimpleNamespace(payload={"chunk_ids": ["a"], "created_at": 9e12})]
-    with patch.object(semantic_cache, "_embed") as embed:
-        hit = semantic_cache.lookup(client, _user(), "Notice period?")
-    assert hit.exact and hit.chunk_ids == ["a"]
-    embed.assert_not_called()
+def test_similarity_threshold_is_strict():
+    assert semantic_cache.settings.SEMANTIC_CACHE_THRESHOLD >= 0.98
+    with patch.object(semantic_cache, "_embed", return_value=[0.1] * 384):
+        # 0.966 is where an extra "and how do I claim it" scored; it must miss
+        miss = semantic_cache.lookup(_client_with(0.966, ["a"]), _user(), "q")
+        hit = semantic_cache.lookup(_client_with(0.987, ["a"]), _user(), "q")
+    assert miss.chunk_ids == [] and hit.chunk_ids == ["a"]
 
 
 def test_removing_documents_clears_only_entries_that_used_them():
@@ -120,3 +119,31 @@ async def test_cache_hit_that_reranks_low_falls_back_to_search():
         result, _ = await rag.run(task, _ctx())
     assert result is fresh
     store.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_repeated_question_marked_as_follow_up_still_uses_the_cache_but_is_not_stored():
+    """The router may flag a pasted-twice question as referring to the earlier turn, which seeds the
+    earlier chunks. It must still be able to hit; a miss with seeds is not stored."""
+    task = SimpleNamespace(query="notice period for contractors")
+    hit = semantic_cache.CacheLookup(["a"], 0.99, [0.1] * 384)
+    ctx = ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace(),
+                          cacheable=True, seed_chunk_ids=["a"])
+    with patch.object(rag, "is_test_environment", return_value=False), \
+         patch.object(rag.semantic_cache, "lookup", return_value=hit), \
+         patch.object(rag, "fetch_chunks_by_ids", new=AsyncMock(return_value=[{"id": "a", "text": "t"}])), \
+         patch.object(rag, "rerank_chunks", return_value=[_scored(0.9)]), \
+         patch.object(rag, "internal_knowledge_search", new=AsyncMock()) as search:
+        result, _ = await rag.run(task, ctx)
+    assert result.cache_hit is True
+    search.assert_not_awaited()
+
+    miss = semantic_cache.CacheLookup([], 0.5, [0.1] * 384)
+    fresh = rag.SearchResult(query=task.query, confidence=ConfidenceLevel.HIGH, chunks=[_scored(0.8)], top_score=0.8)
+    with patch.object(rag, "is_test_environment", return_value=False), \
+         patch.object(rag.semantic_cache, "lookup", return_value=miss), \
+         patch.object(rag.semantic_cache, "store") as store, \
+         patch.object(rag, "fetch_chunks_by_ids", new=AsyncMock(return_value=[{"id": "a", "text": "t"}])), \
+         patch.object(rag, "internal_knowledge_search", new=AsyncMock(return_value=fresh)):
+        await rag.run(task, ctx)
+    store.assert_not_called()

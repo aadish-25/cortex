@@ -44,11 +44,10 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
     top_k = ELABORATE_TOP_K if seeds else ctx.top_k
 
     # Cache key: the router's standalone query (task.query). The orchestrator decides which turns may
-    # use it. Never under tests or evals, so every measured question runs a real search.
-    use_cache = (
-        settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not seeds
-        and not is_test_environment()
-    )
+    # use it. A repeated question the router marks as "refers to an earlier turn" still looks up
+    # (that was why a pasted-twice question missed), but only a search without seeds is stored.
+    # Never under tests or evals, so every measured question runs a real search.
+    use_cache = settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not is_test_environment()
     cache_vector = None
     if use_cache:
         cached, cache_vector = await _from_cache(task, ctx, top_k)
@@ -131,7 +130,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             top_score=round(result.top_score, 3) if result.top_score is not None else None,
         )
 
-    if use_cache and result.confidence == ConfidenceLevel.HIGH and result.chunks:
+    if use_cache and not seeds and result.confidence == ConfidenceLevel.HIGH and result.chunks:
         try:
             ids = [c.chunk_id for c in result.chunks]
             doc_ids = sorted({str(c.payload.get("document_id") or "") for c in result.chunks} - {""})
@@ -170,7 +169,7 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
         return None, hit.vector
 
     elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-    ctx.trace.ok("rag.cache", "Served from the cache (exact match)" if hit.exact else "Served from the cache (similar question)",
+    ctx.trace.ok("rag.cache", "Served from the cache",
                  similarity=round(hit.similarity or 0, 3),
                  chunks=len(reranked), top_score=round(top, 3), cache_ms=elapsed)
     return SearchResult(

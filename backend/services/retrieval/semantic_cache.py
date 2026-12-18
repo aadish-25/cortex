@@ -7,9 +7,9 @@ and re-ranked against the new query; only a HIGH result is served. So a cached i
 can never show a user more than a fresh search would, and an irrelevant hit is
 dropped. The key is the router's standalone query: it already carries the conversation's
 context ("Northstar API key rotation frequency", not "how often"), so any turn can
-use the cache. Exact match on the normalized query first, then the nearest earlier
-query from the same access group at >= SEMANTIC_CACHE_THRESHOLD, which absorbs small
-differences between rewrites. New or changed
+use the cache. The nearest earlier query from the same access group at >= SEMANTIC_CACHE_THRESHOLD
+(0.98: the same question or a paraphrase; the same text scores 1.0), which absorbs the small
+differences between two rewrites of one question. New or changed
 documents clear everything; removed documents clear only entries that used them.
 """
 from __future__ import annotations
@@ -37,7 +37,6 @@ class CacheLookup:
     chunk_ids: List[str]
     similarity: Optional[float]
     vector: Optional[List[float]]  # reused by store() on a miss
-    exact: bool = False
 
 
 def access_group(user: User) -> str:
@@ -83,18 +82,13 @@ def _embed(query: str) -> List[float]:
 def lookup(client: QdrantClient, user: User, query: str) -> CacheLookup:
     """The cached chunk ids for this question, within the TTL.
 
-    `query` is the router's standalone query. First an exact match on the normalized text; then the nearest earlier question from the same access group, if similar enough.
+    `query` is the router's standalone query: the nearest earlier question from the same access group, if similar enough.
     """
     name = settings.QDRANT_QUERY_CACHE_COLLECTION
     group = access_group(user)
     fresh_after = time.time() - settings.SEMANTIC_CACHE_TTL_HOURS * 3600
     if not client.collection_exists(name):
         return CacheLookup([], None, _embed(query))
-    exact = client.retrieve(collection_name=name, ids=[_entry_id(group, query)], with_payload=True)
-    if exact:
-        payload = exact[0].payload or {}
-        if float(payload.get("created_at") or 0) >= fresh_after:
-            return CacheLookup([str(i) for i in payload.get("chunk_ids", [])], 1.0, None, exact=True)
     vector = _embed(query)
     points = client.query_points(
         collection_name=name,
