@@ -6,7 +6,7 @@ hit the chunks are fetched again through the user's RBAC filter (live versions o
 and re-ranked against the new query; only a HIGH result is served. So a cached id
 can never show a user more than a fresh search would, and an irrelevant hit is
 dropped. The key is the router's standalone query: it already carries the conversation's
-context ("Northstar API key rotation frequency", not "how often"), so any turn can
+context ("Pixel 9 battery life", not "how long does it last"), so any turn can
 use the cache. The nearest earlier query from the same access group at >= SEMANTIC_CACHE_THRESHOLD
 (0.98: the same question or a paraphrase; the same text scores 1.0), which absorbs the small
 differences between two rewrites of one question. New or changed
