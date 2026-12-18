@@ -53,14 +53,11 @@ def test_store_overwrites_the_same_query():
     client = MagicMock()
     client.collection_exists.return_value = True
     with patch.object(semantic_cache, "_embed", return_value=[0.1] * 384):
-        semantic_cache.store(client, _user(), "Notice  period?", "", ["a"], ["d1"])
-        semantic_cache.store(client, _user(), "notice period", "", ["b"], ["d1"])
-        semantic_cache.store(client, _user(), "notice period", "d1", ["b"], ["d1"])
+        semantic_cache.store(client, _user(), "Notice  period?", ["a"], ["d1"])
+        semantic_cache.store(client, _user(), "notice period", ["b"], ["d1"])
     first = client.upsert.call_args_list[0].kwargs["points"][0].id
     second = client.upsert.call_args_list[1].kwargs["points"][0].id
-    scoped = client.upsert.call_args_list[2].kwargs["points"][0].id
     assert first == second
-    assert scoped != second  # a different document scope is a different entry
 
 
 def test_exact_match_is_found_without_embedding():
@@ -68,7 +65,7 @@ def test_exact_match_is_found_without_embedding():
     client.collection_exists.return_value = True
     client.retrieve.return_value = [SimpleNamespace(payload={"chunk_ids": ["a"], "created_at": 9e12})]
     with patch.object(semantic_cache, "_embed") as embed:
-        hit = semantic_cache.lookup(client, _user(), "Notice period?", "")
+        hit = semantic_cache.lookup(client, _user(), "Notice period?")
     assert hit.exact and hit.chunk_ids == ["a"]
     embed.assert_not_called()
 

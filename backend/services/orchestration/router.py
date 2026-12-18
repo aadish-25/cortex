@@ -296,7 +296,10 @@ Understand English, Hinglish, slang and typos.
 Return:
 - parts: one part per separate need in the message, however many there are. Each part has a route
   and a `query` that stands alone (pronouns and "it"/"that"/"the above ones" resolved from the
-  conversation).
+  conversation). Keep the names the user is asking about in the query: the product, project,
+  client or document named in the message or the recent turns ("how often must keys rotate" after
+  talking about Northstar -> "Northstar API key rotation frequency"). A query without the name
+  finds the same topic in other documents.
   - Small talk (hi, thanks, ok, bye, how are you) is a GENERAL_KNOWLEDGE part.
   - Same topic, same route ("what is X and how does it help us") -> ONE part.
   - Different needs ("summarise X from my docs and search the web for alternatives") -> separate parts.

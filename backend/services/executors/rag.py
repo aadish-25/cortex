@@ -42,11 +42,9 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         except Exception as exc:
             ctx.trace.warn("rag.seed", "Could not load the earlier answer's chunks", error=str(exc))
     top_k = ELABORATE_TOP_K if seeds else ctx.top_k
-    scope = ctx.scope
-    in_scope = False  # the result below came from the scoped search
 
-    # The cache is for one fresh document question per turn (the orchestrator decides: no
-    # follow-up, no seeds). Never under tests or evals, so every measured question runs a real search.
+    # The cache is for the first question of a conversation only (the orchestrator decides): later
+    # questions can lean on earlier turns, so the same words may not mean the same question. Never under tests or evals, so every measured question runs a real search.
     use_cache = (
         settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not seeds and bool(ctx.user_text)
         and not is_test_environment()
@@ -64,32 +62,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             query=task.query,
             top_k=top_k,
             extra_candidates=seeds or None,
-            scope_doc_ids=scope.doc_ids if scope else None,
         )
-        if scope:
-            ctx.trace.ok(
-                "rag.scope",
-                f"Searched {', '.join(scope.titles)[:160]} first",
-                basis=scope.reason,
-                top_score=round(result.top_score, 3) if result.top_score is not None else None,
-                confidence=result.confidence.value,
-            )
-            in_scope = True
-            if result.confidence == ConfidenceLevel.LOW:
-                # The conversation's documents have nothing on this: the user moved on. Search all.
-                # A FUZZY in-scope answer is kept: a stronger match in another document is usually
-                # that document's own version of the topic (the Vault rotation policy for a
-                # Northstar question), which is exactly what scoping is for.
-                result = await internal_knowledge_search(
-                    client=ctx.client,
-                    user=ctx.user,
-                    query=task.query,
-                    top_k=top_k,
-                    extra_candidates=seeds or None,
-                )
-                in_scope = False
-                ctx.trace.ok("rag.scope", "Nothing in scope; searched all documents",
-                             top_score=round(result.top_score, 3) if result.top_score is not None else None)
     except Exception as exc:
         ctx.trace.error("rag.search", "Document search failed", reason=FailureReason.RETRIEVAL_DOWN, error=str(exc))
         return {"status": "TOOL_ERROR", "reason": FailureReason.RETRIEVAL_DOWN.value,
@@ -119,7 +92,6 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
                 user=ctx.user,
                 original_query=task.query,
                 top_k=top_k,
-                scope_doc_ids=scope.doc_ids if (scope and in_scope) else None,
             )
         except Exception as exc:
             ctx.trace.warn("rag.crag", "Corrective pass failed; keeping the first search", error=str(exc))
@@ -164,7 +136,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             ids = [c.chunk_id for c in result.chunks]
             doc_ids = sorted({str(c.payload.get("document_id") or "") for c in result.chunks} - {""})
             await asyncio.to_thread(
-                semantic_cache.store, ctx.client, ctx.user, ctx.user_text, _scope_key(ctx), ids, doc_ids, cache_vector
+                semantic_cache.store, ctx.client, ctx.user, ctx.user_text, ids, doc_ids, cache_vector
             )
         except Exception as exc:
             ctx.trace.warn("rag.cache", "Could not save this search to the cache", error=str(exc))
@@ -177,7 +149,7 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
     """A cached hit is served only if its chunks still pass RBAC and still rerank HIGH."""
     t0 = time.perf_counter()
     try:
-        hit = await asyncio.to_thread(semantic_cache.lookup, ctx.client, ctx.user, ctx.user_text, _scope_key(ctx))
+        hit = await asyncio.to_thread(semantic_cache.lookup, ctx.client, ctx.user, ctx.user_text)
     except Exception as exc:
         ctx.trace.warn("rag.cache", "Cache lookup failed; searching normally", error=str(exc))
         return None, None
@@ -211,10 +183,6 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
         reranker_model=model,
         cache_hit=True,
     ), hit.vector
-
-
-def _scope_key(ctx: ExecutorContext) -> str:
-    return ctx.scope.key if ctx.scope else ""
 
 
 def render(output: Any, book: EvidenceBook) -> str:

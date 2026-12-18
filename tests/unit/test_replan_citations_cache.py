@@ -1,14 +1,11 @@
-"""Document scope, the replan gate, evidence dedupe, the chunk floor and citation repair."""
-from collections import Counter
+"""The replan gate, evidence dedupe, the chunk floor, citation repair, cache keys, router checks."""
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType
-from backend.models.enums import ClearanceLevel, Role
 from backend.services.executors.base import EvidenceBook
 from backend.services.orchestration import orchestrator as orch
 from backend.services.orchestration.turn_trace import TurnTrace
-from backend.services.retrieval import doc_scope as ds
 from backend.services.retrieval.citation_verifier import (
     reattribute_citations,
     remove_unsupported_citations,
@@ -18,67 +15,6 @@ from backend.services.retrieval.reranker_service import ConfidenceLevel, rerank_
 from backend.services.retrieval.retrieval_service import SearchResult
 from backend.services.retrieval.semantic_cache import _entry_id, _normalize
 
-ADMIN = SimpleNamespace(role=Role.ADMIN, department="Enterprise", clearance_level=ClearanceLevel.CONFIDENTIAL)
-HR_USER = SimpleNamespace(role=Role.EMPLOYEE, department="HR", clearance_level=ClearanceLevel.INTERNAL)
-
-
-def _catalogue() -> ds.Catalogue:
-    docs = {
-        "ns": ds.DocInfo("ns", "northstar cloud source handbook", "Enterprise", "Public"),
-        "pl": ds.DocInfo("pl", "Platform Architecture Manual 2026", "Engineering", "Confidential"),
-        "mp": ds.DocInfo("mp", "Meridian Pay - Pricing", "Enterprise", "Public"),
-        "md": ds.DocInfo("md", "Project Meridian - Playbook", "Enterprise", "Public"),
-    }
-    return ds.Catalogue(docs=docs, names={"northstar": {"ns"}, "meridian": {"mp", "md"}})
-
-
-# ---- names -----------------------------------------------------------------------------------
-
-def test_is_name_rules():
-    # only the titled document uses it
-    assert ds._is_name("northstar", {"a"}, Counter({"a": 2}), 2, 2)
-    # used everywhere, rarely capitalised: not a name
-    assert not ds._is_name("security", {"a"}, Counter({d: 10 for d in "abcdefghij"}), 30, 100)
-    # a capitalised project name mentioned across the corpus is still a name
-    assert ds._is_name("apex", {"a"}, Counter({"a": 50, **{d: 5 for d in "bcdefghijk"}}), 96, 100)
-    # titles three documents: too broad
-    assert not ds._is_name("project", {"a", "b", "c"}, Counter({"a": 1}), 1, 1)
-
-
-def test_named_documents_is_typo_tolerant_and_respects_access():
-    cat = _catalogue()
-    assert ds.named_documents("northstart api key rotatiioin", cat, ADMIN) == {"ns"}
-    assert ds.named_documents("north star plans", cat, ADMIN) == {"ns"}
-    assert ds.named_documents("meridian pricing", cat, ADMIN) == {"mp", "md"}
-    assert ds.named_documents("how often must api keys be rotated", cat, ADMIN) == set()
-
-
-def test_scope_named_now_then_sticky_then_cleared():
-    cat = _catalogue()
-    history = [
-        ChatMessage(role=ChatRole.USER, content="i want northstar api key rotation information"),
-        ChatMessage(role=ChatRole.ASSISTANT, content="90 days [1]"),
-        ChatMessage(role=ChatRole.USER, content="what is northstar"),
-        ChatMessage(role=ChatRole.ASSISTANT, content="A SaaS platform [1]"),
-    ]
-    with patch.object(ds, "get_catalogue", return_value=cat):
-        now = ds.resolve_scope(None, ADMIN, "meridian pricing", history)
-        assert now.doc_ids == ["md", "mp"] or set(now.doc_ids) == {"md", "mp"}
-        assert now.reason == "named"
-
-        sticky = ds.resolve_scope(None, ADMIN, "how often must api keys eb roataed", history)
-        assert sticky.doc_ids == ["ns"] and sticky.reason == "earlier_turn"
-
-        assert ds.resolve_scope(None, ADMIN, "check all documents for key rotation", history) is None
-
-        ref = ds.resolve_scope(None, ADMIN, "are these from different pages", [], referenced_doc_ids=["pl"])
-        assert ref.doc_ids == ["pl"] and ref.reason == "referenced_answer"
-
-
-def test_scope_never_names_a_document_the_user_cannot_read():
-    cat = _catalogue()
-    cat.names["platform"] = {"pl"}
-    assert ds.named_documents("platform manual", cat, HR_USER) == set()
 
 
 # ---- replan gate -----------------------------------------------------------------------------
@@ -180,17 +116,17 @@ def test_unsupported_marker_without_a_better_chunk_is_removed():
 
 # ---- cache key -------------------------------------------------------------------------------
 
-def test_cache_key_ignores_case_spacing_and_punctuation_but_not_scope():
+def test_cache_key_ignores_case_spacing_and_punctuation():
     assert _normalize("  What service credit applies at 96.5% availability? ") == \
         _normalize("what service credit applies at 96.5% availability")
-    assert _entry_id("admin", "", "How often?") == _entry_id("admin", "", "how often")
-    assert _entry_id("admin", "ns", "how often") != _entry_id("admin", "", "how often")
+    assert _entry_id("admin", "How often?") == _entry_id("admin", "how often")
+    assert _entry_id("admin", "how often") != _entry_id("HR|INTERNAL", "how often")
 
 
-def test_trace_payload_survives_scope_details_and_string_reasons():
+def test_trace_payload_survives_string_reasons():
     import json as _json
     trace = TurnTrace()
-    trace.ok("scope", "1 document(s) in scope", basis="named", documents=["northstar"])
+    trace.ok("rag.search", "search", top_score=0.9, queries=["q"])
     trace.ok("odd", "a string where a FailureReason belongs", reason="named")
     payload = trace.to_payload()
     _json.dumps(payload)
@@ -198,28 +134,14 @@ def test_trace_payload_survives_scope_details_and_string_reasons():
 
 
 # ---- router check ----------------------------------------------------------------------------
-import pytest as _pytest
 
-
-@_pytest.mark.asyncio
-async def test_question_naming_documents_is_searched_in_the_documents_not_the_web():
-    cat = _catalogue()
+def test_records_lookup_without_a_record_type_is_dropped():
     plan = ExecutionPlan(original_query="x", tasks=[
-        PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="compare northstar availability"),
+        PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q"),
         PlanTask(id=2, type=PlanTaskType.STRUCTURED_LOOKUP, query="sla"),
     ])
-    with patch.object(orch, "get_catalogue", return_value=cat):
-        await orch._keep_named_documents_in_the_documents(None, ADMIN, plan, "Compare northstar availability SLAs", TurnTrace())
-    assert [t.type for t in plan.tasks] == [PlanTaskType.INTERNAL_RAG]
-
-
-@_pytest.mark.asyncio
-async def test_web_stays_when_the_user_asks_for_it_or_names_no_document():
-    cat = _catalogue()
-    asked = ExecutionPlan(original_query="x", tasks=[PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q")])
-    public = ExecutionPlan(original_query="x", tasks=[PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q")])
-    with patch.object(orch, "get_catalogue", return_value=cat):
-        await orch._keep_named_documents_in_the_documents(None, ADMIN, asked, "search the web for northstar news", TurnTrace())
-        await orch._keep_named_documents_in_the_documents(None, ADMIN, public, "best laptops under 50000", TurnTrace())
-    assert [t.type for t in asked.tasks] == [PlanTaskType.INTERNAL_RAG, PlanTaskType.EXTERNAL_WEB]
-    assert [t.type for t in public.tasks] == [PlanTaskType.EXTERNAL_WEB]
+    orch._drop_empty_lookups(plan, "q", TurnTrace())
+    assert [t.type for t in plan.tasks] == [PlanTaskType.EXTERNAL_WEB]
+    only = ExecutionPlan(original_query="x", tasks=[PlanTask(id=1, type=PlanTaskType.STRUCTURED_LOOKUP, query="sla")])
+    orch._drop_empty_lookups(only, "what is the sla", TurnTrace())
+    assert [t.type for t in only.tasks] == [PlanTaskType.INTERNAL_RAG]

@@ -218,7 +218,6 @@ async def internal_knowledge_search(
     alpha: Optional[float] = None,
     rrf_top_k: int = settings.RRF_TOP_K,
     extra_candidates: Optional[List[Dict[str, Any]]] = None,
-    scope_doc_ids: Optional[List[str]] = None,
 ) -> SearchResult:
     """
     End-to-End Enterprise Retrieval Pipeline (Phase 2.5):
@@ -228,14 +227,8 @@ async def internal_knowledge_search(
     4. FastEmbed Cross-Encoder Re-Ranking -> Top 5 passages (Decision D7).
     5. Calibrated Confidence Cutoff (Decisions D10 & D11).
     """
-    # 1. Build RBAC pre-filter (unauthorized vectors are unreachable), narrowed to the
-    #    conversation's documents when a scope is given (see doc_scope).
+    # 1. Build RBAC pre-filter (unauthorized vectors are unreachable)
     rbac_filter = build_3d_rbac_filter(user)
-    if scope_doc_ids:
-        rbac_filter = models.Filter(must=[
-            rbac_filter,
-            models.FieldCondition(key="document_id", match=models.MatchAny(any=list(scope_doc_ids))),
-        ])
 
     # 2. Execute parallel hybrid retrieval
     dense_hits, sparse_hits = await execute_hybrid_search(client, query, rbac_filter)

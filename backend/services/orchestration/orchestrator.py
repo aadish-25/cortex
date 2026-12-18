@@ -38,9 +38,8 @@ from backend.services.orchestration.router import (
     route_message,
 )
 from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
-from backend.services.retrieval.doc_scope import get_catalogue, named_documents, resolve_scope
 from backend.services.retrieval.reranker_service import ConfidenceLevel
-from backend.services.retrieval.retrieval_service import SearchResult, fetch_chunks_by_ids
+from backend.services.retrieval.retrieval_service import SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +143,7 @@ def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], ela
                 trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
                 break
     # Any follow-up on a document answer ("explain more", "are these from different pages") lets
-    # the earlier chunks compete; the scope (resolve_scope) keeps the search on their documents.
+    # the earlier chunks compete with a fresh search.
     return chunk_ids if has_rag else []
 
 
@@ -205,46 +204,16 @@ def _tool_failed(task: PlanTask, outputs: Dict[int, Any]) -> bool:
     return o is None or (isinstance(o, dict) and o.get("status") in _FAILED_STATUSES)
 
 
-_ASKED_FOR_WEB_RE = re.compile(r"\b(web|internet|online|google|search engine|news|latest public)\b", re.I)
-
-
-async def _keep_named_documents_in_the_documents(
-    client: QdrantClient, user: User, plan: ExecutionPlan, query: str, trace: TurnTrace
-) -> None:
-    """Checks in code, after the router, two mistakes the model makes:
-
-    - A question that names the user's own documents (a project, a client, a handbook) sent to web
-      search or nowhere. Seen: "Compare Apex Bank and MedCore Diagnostics ..." went to EXTERNAL_WEB
-      because it says "compare", so internal names left for a web search and no document was read.
-      Such a question gets a document search, and the web part is dropped unless the user asked
-      for the web.
-    - A STRUCTURED_LOOKUP with no record type: it can only come back "UNKNOWN", so it is dropped.
-    """
+def _drop_empty_lookups(plan: ExecutionPlan, query: str, trace: TurnTrace) -> None:
+    """A STRUCTURED_LOOKUP with no record type can only come back "UNKNOWN": drop it. If nothing is
+    left, search the documents with the user's words."""
     dropped = [t for t in plan.tasks if t.type == PlanTaskType.STRUCTURED_LOOKUP and t.tool_action is None]
-    if dropped:
-        plan.tasks = [t for t in plan.tasks if t not in dropped]
-        trace.warn("router.check", "Dropped a records lookup with no record type",
-                   parts=[t.query[:120] for t in dropped])
-    if any(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks):
+    if not dropped:
         return
-    if any(t.type in (PlanTaskType.ACTION_WORKFLOW, PlanTaskType.ADMIN_OPERATION) or t.needs_clarification for t in plan.tasks):
-        return
-    try:
-        named = await asyncio.to_thread(lambda: named_documents(query, get_catalogue(client), user))
-    except Exception:
-        named = set()
-    if not named and plan.tasks:
-        return
-    if _ASKED_FOR_WEB_RE.search(query):
-        kept = plan.tasks
-    else:
-        kept = [t for t in plan.tasks if t.type != PlanTaskType.EXTERNAL_WEB]
-    next_id = max((t.id for t in plan.tasks), default=0) + 1
-    removed = [t.type.value for t in plan.tasks if t not in kept]
-    plan.tasks = [PlanTask(id=next_id, type=PlanTaskType.INTERNAL_RAG, query=query.strip())] + kept
-    trace.warn("router.check",
-               "The question names your documents; searching them" if named else "No part left; searching the documents",
-               removed=removed or None)
+    plan.tasks = [t for t in plan.tasks if t not in dropped]
+    if not plan.tasks:
+        plan.tasks = [PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query=query.strip())]
+    trace.warn("router.check", "Dropped a records lookup with no record type", parts=[t.query[:120] for t in dropped])
 
 
 _QUERY_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -269,23 +238,6 @@ def _keep_query_off_last_answer(plan: ExecutionPlan, history: List[ChatMessage],
             plan.tasks[i] = t.model_copy(update={"query": user_text.strip()})
             trace.warn("router.query", "Search query repeated the last answer; searching the user's words instead",
                        router_query=t.query[:200])
-
-
-async def _referenced_doc_ids(client: QdrantClient, user: User, referenced: Optional[ChatMessage]) -> List[str]:
-    """Documents the referenced answer came from (saved on the message, or looked up from its chunks)."""
-    if referenced is None or not referenced.evidence:
-        return []
-    saved = [str(d) for d in referenced.evidence.get("doc_ids") or [] if d]
-    if saved:
-        return saved
-    chunk_ids = [str(c) for c in referenced.evidence.get("chunk_ids") or [] if c]
-    if not chunk_ids:
-        return []
-    try:
-        chunks = await fetch_chunks_by_ids(client, user, chunk_ids)
-    except Exception:
-        return []
-    return sorted({str(c.get("document_id") or "") for c in chunks} - {""})
 
 
 def _needs_replan(last_round: List[PlanTask], outputs: Dict[int, Any]) -> tuple[bool, str]:
@@ -376,7 +328,7 @@ async def orchestrate_turn(
             route="REFUSED",
         )
 
-    await _keep_named_documents_in_the_documents(client, user, plan, query, trace)
+    _drop_empty_lookups(plan, query, trace)
 
     referenced = _referenced_answer(history, routed.refers_to_turn)
     seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
@@ -384,22 +336,12 @@ async def orchestrate_turn(
     first_round_ids = {t.id for t in plan.tasks}
     _keep_query_off_last_answer(plan, history, query, trace)
 
-    # Which documents the conversation is about (named now, named in recent turns, or the
-    # documents of the answer this follow-up refers to). Decided in code, not by the rewrite.
-    scope = None
-    rag_parts = [t for t in plan.tasks if t.type == PlanTaskType.INTERNAL_RAG]
-    if rag_parts:
-        t_s = time.perf_counter()
-        ref_docs = await _referenced_doc_ids(client, user, referenced) if routed.refers_to_turn else []
-        try:
-            scope = await asyncio.to_thread(resolve_scope, client, user, query, history, ref_docs)
-        except Exception as exc:
-            trace.warn("scope", "Could not resolve the document scope; searching all documents", error=str(exc))
-        if scope:
-            trace.ok("scope", f"{len(scope.doc_ids)} document(s) in scope", basis=scope.reason,
-                     documents=scope.titles, ms=round((time.perf_counter() - t_s) * 1000.0, 1))
-    # The cache serves one fresh document question; follow-ups lean on history and are not cached.
-    cacheable = len(rag_parts) == 1 and len(plan.tasks) == 1 and not routed.refers_to_turn and not routed.elaborate
+    # The cache serves only a conversation's first question, asked as one document search: any
+    # later question can lean on earlier turns, so the same words may not mean the same thing.
+    cacheable = (
+        not history and len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
+        and not routed.refers_to_turn and not routed.elaborate
+    )
 
     # 2. Execute rounds
     outputs: Dict[int, Any] = {}
@@ -418,7 +360,6 @@ async def orchestrate_turn(
             ctx = ExecutorContext(
                 client=client, session=db, user=user, trace=trace, history=history,
                 upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds, seed_web=web_seeds,
-                scope=scope if task.type == PlanTaskType.INTERNAL_RAG else None,
                 user_text=query,
                 cacheable=cacheable and task.id in first_round_ids,
             )

@@ -1,4 +1,4 @@
-"""Retrieval cache: the user's question (+ access group + document scope) -> chunk ids.
+"""Retrieval cache: the user's question (+ access group) -> chunk ids.
 
 Stores where the evidence was, never an answer. An entry is only visible to
 users in the same access group (admin, or department + clearance), and on a
@@ -6,9 +6,8 @@ hit the chunks are fetched again through the user's RBAC filter (live versions o
 and re-ranked against the new query; only a HIGH result is served. So a cached id
 can never show a user more than a fresh search would, and an irrelevant hit is
 dropped. The key is the user's own words, never the router's rewrite (which
-differs run to run), plus the conversation's document scope, so "rotation" asked
-in a Northstar conversation and asked cold are different entries. Follow-ups that
-lean on history are not cached at all (the orchestrator decides). New or changed
+differs run to run). Only the first question of a conversation is cached or served:
+later questions can depend on earlier turns (the orchestrator decides). New or changed
 documents clear everything; removed documents clear only entries that used them.
 """
 from __future__ import annotations
@@ -52,8 +51,8 @@ def _normalize(query: str) -> str:
     return " ".join(re.sub(r"[^\w%.]+", " ", query.lower()).split()).strip(" .")
 
 
-def _entry_id(group: str, scope_key: str, query: str) -> str:
-    return str(uuid.uuid5(_NAMESPACE, f"{group}\n{scope_key}\n{_normalize(query)}"))
+def _entry_id(group: str, query: str) -> str:
+    return str(uuid.uuid5(_NAMESPACE, f"{group}\n{_normalize(query)}"))
 
 
 def init_query_cache_collection(client: QdrantClient) -> None:
@@ -65,7 +64,6 @@ def init_query_cache_collection(client: QdrantClient) -> None:
         )
         logger.info("Created Qdrant query cache collection: %s", name)
     for field_name, schema in (("access_group", models.PayloadSchemaType.KEYWORD),
-                               ("scope", models.PayloadSchemaType.KEYWORD),
                                ("doc_ids", models.PayloadSchemaType.KEYWORD),
                                ("created_at", models.PayloadSchemaType.FLOAT)):
         try:
@@ -80,19 +78,18 @@ def _embed(query: str) -> List[float]:
     return generate_dense_embeddings([_normalize(query)])[0]
 
 
-def lookup(client: QdrantClient, user: User, query: str, scope_key: str = "") -> CacheLookup:
+def lookup(client: QdrantClient, user: User, query: str) -> CacheLookup:
     """The cached chunk ids for this question, within the TTL.
 
     `query` is the user's own message (not the router's rewrite). First an exact match on the
-    normalized text; then the nearest earlier question from the same access group and the same
-    document scope, if similar enough.
+    normalized text; then the nearest earlier question from the same access group, if similar enough.
     """
     name = settings.QDRANT_QUERY_CACHE_COLLECTION
     group = access_group(user)
     fresh_after = time.time() - settings.SEMANTIC_CACHE_TTL_HOURS * 3600
     if not client.collection_exists(name):
         return CacheLookup([], None, _embed(query))
-    exact = client.retrieve(collection_name=name, ids=[_entry_id(group, scope_key, query)], with_payload=True)
+    exact = client.retrieve(collection_name=name, ids=[_entry_id(group, query)], with_payload=True)
     if exact:
         payload = exact[0].payload or {}
         if float(payload.get("created_at") or 0) >= fresh_after:
@@ -103,7 +100,6 @@ def lookup(client: QdrantClient, user: User, query: str, scope_key: str = "") ->
         query=vector,
         query_filter=models.Filter(must=[
             models.FieldCondition(key="access_group", match=models.MatchValue(value=group)),
-            models.FieldCondition(key="scope", match=models.MatchValue(value=scope_key)),
             models.FieldCondition(key="created_at", range=models.Range(gte=fresh_after)),
         ]),
         limit=1,
@@ -118,7 +114,7 @@ def lookup(client: QdrantClient, user: User, query: str, scope_key: str = "") ->
     return CacheLookup(ids, float(best.score), vector)
 
 
-def store(client: QdrantClient, user: User, query: str, scope_key: str, chunk_ids: List[str],
+def store(client: QdrantClient, user: User, query: str, chunk_ids: List[str],
           doc_ids: List[str], vector: Optional[List[float]] = None) -> None:
     """Remember which chunks answered this question. The same question overwrites its entry."""
     ids = [str(i) for i in chunk_ids if i]
@@ -129,9 +125,9 @@ def store(client: QdrantClient, user: User, query: str, scope_key: str, chunk_id
     client.upsert(
         collection_name=settings.QDRANT_QUERY_CACHE_COLLECTION,
         points=[models.PointStruct(
-            id=_entry_id(group, scope_key, query),
+            id=_entry_id(group, query),
             vector=vector or _embed(query),
-            payload={"access_group": group, "scope": scope_key, "query": query[:500], "chunk_ids": ids,
+            payload={"access_group": group, "query": query[:500], "chunk_ids": ids,
                      "doc_ids": [str(d) for d in doc_ids], "created_at": time.time()},
         )],
     )
@@ -144,11 +140,7 @@ def invalidate_query_cache(client: QdrantClient, removed_document_ids: Optional[
       those documents. Other entries never pointed at them, and a re-fetch would drop them anyway.
     - Chunks added or flipped live (removed_document_ids=None): everything, because new text may
       answer any earlier question better than what was cached.
-    The document-name catalogue (doc_scope) is rebuilt in both cases.
     """
-    from backend.services.retrieval.doc_scope import invalidate_catalogue
-
-    invalidate_catalogue()
     name = settings.QDRANT_QUERY_CACHE_COLLECTION
     try:
         if not client.collection_exists(name):
