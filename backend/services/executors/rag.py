@@ -29,8 +29,13 @@ from backend.services.retrieval.retrieval_service import (
     internal_knowledge_search,
 )
 
+# A part that asks for depth gets more chunks. Measured on six "in detail" queries: at 8, three of
+# them kept 3 more chunks scoring 0.39 to 0.99 that a limit of 5 dropped.
+DETAIL_TOP_K = 8
+
+
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
-    top_k = ctx.top_k
+    top_k = DETAIL_TOP_K if task.detail else ctx.top_k
 
     # Cache key: the router's standalone query (task.query). The orchestrator decides which turns may
     # use it. Never under tests or evals, so every measured question runs a real search.

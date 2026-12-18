@@ -105,6 +105,14 @@ def test_decision_has_only_parts():
     assert set(RouterDecision.model_fields) == {"parts"}
 
 
+@pytest.mark.asyncio
+async def test_detail_flag_reaches_the_task():
+    a, b = _patch(RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="x details", detail=True)]))
+    with a, b:
+        result = await route_message("explain in detail")
+    assert result.plan.tasks[0].detail is True
+
+
 def test_unknown_keys_fail_validation():
     from pydantic import ValidationError
 

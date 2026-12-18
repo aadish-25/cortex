@@ -61,6 +61,7 @@ class RouterPart(BaseModel):
     query: str = Field(description="Standalone search phrase or instruction for this part")
     tool_action: ToolAction = Field(default=ToolAction.NONE)
     depends_on: List[int] = Field(default_factory=list)
+    detail: bool = False
     issue_number: Optional[int] = None
     pr_number: Optional[int] = None
     file_path: Optional[str] = None
@@ -180,6 +181,7 @@ def _to_task(part: RouterPart, user_role: Optional[str]) -> PlanTask:
         query=part.query,
         tool_action=tool_action,
         depends_on=list(part.depends_on),
+        detail=bool(part.detail),
         issue_number=part.issue_number if (part.issue_number or 0) > 0 else None,
         pr_number=part.pr_number if (part.pr_number or 0) > 0 else None,
         file_path=_clean(part.file_path),
@@ -239,6 +241,7 @@ Return `parts`, one per separate need in the message (at least one):
 - Same topic, same route ("what is X and how does it help us") -> ONE part. Different needs
   ("summarise X from my docs and search the web for alternatives") -> separate parts.
 - depends_on: an earlier part's id, only when this part needs that part's result.
+- detail: true when the user asks for more depth ("explain in detail", "tell me everything about").
 - tool_action and the typed ids (issue_number, pr_number, file_path, file_name, jira_key,
   ticket_id, department): only on parts that use a tool. Copy ids exactly; never invent one.
 
@@ -264,7 +267,7 @@ Examples:
 "thanks!"                                    -> GENERAL_KNOWLEDGE "thanks"
 "how many leaves do I have left"             -> STRUCTURED_LOOKUP sql_leave_balance
 "what does the dress code say about jeans"  -> INTERNAL_RAG "jeans in the dress code"
-"explain that in more detail" (after a document answer about the holiday party) -> INTERNAL_RAG "holiday party details"
+"explain that in more detail" (after a document answer about the holiday party) -> INTERNAL_RAG "holiday party details", detail=true
 "search that on the web" (after an answer about the holiday party) -> EXTERNAL_WEB "holiday party ideas"
 "best laptops under 50000"                   -> EXTERNAL_WEB
 "what does recursion mean"                   -> GENERAL_KNOWLEDGE

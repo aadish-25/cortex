@@ -152,6 +152,8 @@ class PlanTask(BaseModel):
     query: str
     tool_action: Optional[ToolAction] = None
     depends_on: List[int] = Field(default_factory=list)
+    # The user asked for depth ("explain in detail"): a document search returns more chunks.
+    detail: bool = False
     # Typed arguments emitted by the router so executors never re-parse `query` with regex
     issue_number: Optional[int] = None
     pr_number: Optional[int] = None
