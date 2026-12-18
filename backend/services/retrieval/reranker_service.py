@@ -11,10 +11,11 @@ from backend.core.config import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_MINILM_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
-# ONNX threads: half the logical cores, at most 8, with spin-waiting off so parallel tasks don't
-# fight for the CPU. Measured on a 16-thread Windows machine (25 candidates, cortex_documents):
-# 4 threads 615 ms, 8 threads 500 ms per rerank at batch 64.
-_DEFAULT_ONNX_THREADS: int = max(2, min(8, (os.cpu_count() or 4) // 2))
+# ONNX threads: half the logical cores, at most 4, with spin-waiting off so parallel tasks don't
+# fight for the CPU. Unthrottled on a 16-thread Windows laptop, 8 threads were ~100 ms faster per
+# rerank; under Windows power throttling (see core/process_priority) 4 threads took a median
+# 6.8 s against 17.9 s for 8, so the smaller pool is the safer default.
+_DEFAULT_ONNX_THREADS: int = max(2, min(4, (os.cpu_count() or 4) // 2))
 # Small batches pad each (query, passage) pair to a shorter length. Same scores (checked: max
 # difference 0.0), and 8 threads at batch 4 took 309 ms instead of 500 ms at batch 64.
 RERANK_BATCH_SIZE: int = 4
@@ -190,7 +191,12 @@ def rerank_chunks(
 
     # Sort descending by neural score
     scored_list.sort(key=lambda x: x.score, reverse=True)
-    return scored_list[:top_k]
+    # Only the best chunk decides the confidence tier; every other chunk must clear the FUZZY bar on
+    # its own, or a 0.02 chunk rides along with a 0.99 one into the answer and its sources.
+    # The best chunk is always returned so callers can still read the top score.
+    floor = settings.RERANKER_FUZZY_THRESHOLD
+    kept = scored_list[:1] + [c for c in scored_list[1:] if c.score >= floor]
+    return kept[:top_k]
 
 
 def warmup_reranker() -> None:

@@ -16,6 +16,9 @@ async def lifespan(app: FastAPI):
     from backend.core.logging_config import is_test_environment
     # Initialize enterprise rotating file logging into cortex/logs/general/
     setup_logging(mode="general")
+    # Local rerank/embedding run many threads; Windows power throttling made them ~10x slower.
+    from backend.core.process_priority import disable_power_throttling
+    disable_power_throttling()
     # Initialize database tables on startup
     await init_db()
     # Ensure Qdrant user memories collection and payload indexes exist

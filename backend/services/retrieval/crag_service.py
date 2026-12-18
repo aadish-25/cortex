@@ -5,7 +5,7 @@ import time
 from typing import Optional
 
 from pydantic import BaseModel, Field
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
@@ -69,6 +69,7 @@ async def execute_crag_recovery(
     user: User,
     original_query: str,
     top_k: int = 5,
+    scope_doc_ids: Optional[list[str]] = None,
 ) -> SearchResult:
     """
     Single-Pass Corrective RAG (CRAG) Engine (PRD 6.3):
@@ -86,6 +87,12 @@ async def execute_crag_recovery(
 
     # 2. Secondary hybrid retrieval pass
     rbac_filter = build_3d_rbac_filter(user)
+    if scope_doc_ids:
+        # Same document scope as the search it corrects.
+        rbac_filter = models.Filter(must=[
+            rbac_filter,
+            models.FieldCondition(key="document_id", match=models.MatchAny(any=list(scope_doc_ids))),
+        ])
     dense_hits, sparse_hits = await execute_hybrid_search(client, crag_query, rbac_filter)
     candidates = reciprocal_rank_fusion(dense_hits, sparse_hits, top_k=25)
 

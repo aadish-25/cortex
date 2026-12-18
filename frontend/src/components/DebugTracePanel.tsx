@@ -20,13 +20,23 @@ export interface TurnDebugData {
   entries: TurnDebugEntry[]
 }
 
+// "4.2s" from 1 s up, "480ms" below.
+function formatDuration(ms: number): string {
+  if (ms >= 1000) {
+    const s = ms / 1000
+    return `${s >= 10 ? Math.round(s) : s.toFixed(1).replace(/\.0$/, '')}s`
+  }
+  return `${Math.max(0, Math.round(ms))}ms`
+}
+
 const STATUS_ICON = {
   ok: <CheckCircle2 size={13} color="var(--success, #2f9e44)" />,
   warn: <AlertTriangle size={13} color="var(--warning, #e8a33d)" />,
   error: <XCircle size={13} color="var(--danger, #e03131)" />,
 }
 
-function DebugRow({ entry }: { entry: TurnDebugEntry }) {
+// Each row is stamped when its stage ends, so a stage took the time since the previous row.
+function DebugRow({ entry, stepMs }: { entry: TurnDebugEntry; stepMs: number }) {
   const [open, setOpen] = useState(entry.status !== 'ok')
   const hasDetails = Boolean(entry.details && Object.keys(entry.details).length)
   return <li className={`debug-row debug-${entry.status}`}>
@@ -36,7 +46,7 @@ function DebugRow({ entry }: { entry: TurnDebugEntry }) {
       <code className="debug-stage">{entry.stage}</code>
       <span className="debug-message">{entry.message}</span>
       {entry.reason && <span className="debug-reason">{entry.reason}</span>}
-      <span className="debug-time">{Math.round(entry.at_ms)} ms</span>
+      <span className="debug-time" title={`ended at ${formatDuration(entry.at_ms)} into the turn`}>{formatDuration(stepMs)}</span>
     </button>
     {open && hasDetails && <pre className="debug-details">{JSON.stringify(entry.details, null, 2)}</pre>}
   </li>
@@ -50,11 +60,13 @@ export function DebugTracePanel({ trace }: { trace: TurnDebugData }) {
       <Bug size={13} />
       <span>Debug trace</span>
       <span className="debug-summary">
-        {trace.entries.length} steps · {Math.round(trace.total_ms)} ms
+        {trace.entries.length} steps · {formatDuration(trace.total_ms)}
         {trace.errors > 0 && <> · <span className="debug-count-error">{trace.errors} error{trace.errors > 1 ? 's' : ''}</span></>}
         {trace.warnings > 0 && <> · <span className="debug-count-warn">{trace.warnings} warning{trace.warnings > 1 ? 's' : ''}</span></>}
       </span>
     </button>
-    {open && <ul className="debug-list">{trace.entries.map((entry, i) => <DebugRow key={i} entry={entry} />)}</ul>}
+    {open && <ul className="debug-list">{trace.entries.map((entry, i) => (
+      <DebugRow key={i} entry={entry} stepMs={entry.at_ms - (i > 0 ? trace.entries[i - 1].at_ms : 0)} />
+    ))}</ul>}
   </div>
 }

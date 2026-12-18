@@ -41,6 +41,13 @@ class ExecutorContext:
     seed_chunk_ids: List[str] = field(default_factory=list)
     # Web results ({title, url, snippet}) the earlier answer used, for a follow-up on a web answer.
     seed_web: List[Dict[str, str]] = field(default_factory=list)
+    # Documents this conversation is about (doc_scope.DocScope); document search tries them first.
+    scope: Any = None
+    # The user's own message for this turn. The semantic cache is keyed on it, not on the
+    # router's rewrite, which changes from one run to the next.
+    user_text: str = ""
+    # The turn may use the semantic cache: one fresh document question, no follow-up.
+    cacheable: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,9 @@ class EvidenceBook:
     # Cortex's own notes for this turn (see CortexNote), shown to synthesis in <cortex_notes>.
     notes: List[str] = field(default_factory=list)
 
+    def has_chunk(self, chunk_id: str) -> bool:
+        return bool(chunk_id) and any(c.get("chunk_id") == chunk_id for c in self.evidence_chunks)
+
     def note(self, text: str) -> None:
         if text and text.strip():
             self.notes.append(text.strip())
@@ -110,7 +120,15 @@ class EvidenceBook:
         department: str = "",
         score: Optional[float] = None,
         web: Optional[Dict[str, str]] = None,
+        document_id: str = "",
     ) -> int:
+        if chunk_id:
+            # Two parts of one turn often find the same chunk: one source, one number.
+            for existing in self.evidence_chunks:
+                if existing.get("chunk_id") == chunk_id:
+                    if score is not None and (existing.get("score") or 0) < score:
+                        existing["score"] = score
+                    return int(existing["anchor"])
         anchor = len(self.citation_map) + 1
         self.citation_map[anchor] = citation
         self.evidence_chunks.append({
@@ -121,6 +139,7 @@ class EvidenceBook:
             "department": department,
             "text": text,
             "score": score,
+            "document_id": document_id,
         })
         if web:
             # Kept server-side with the answer, so a follow-up can reuse the same web sources.

@@ -40,6 +40,7 @@ from backend.services.retrieval.citation_markers import (
 from backend.services.retrieval.citation_verifier import (
     remove_unsupported_citations,
     sanitize_out_of_range_citations,
+    reattribute_citations,
     verify_citations,
 )
 from backend.services.retrieval.reranker_service import ConfidenceLevel
@@ -1210,8 +1211,16 @@ class ChatService:
             text_before_check = full_assistant_text
             full_assistant_text = sanitize_out_of_range_citations(full_assistant_text, valid_anchors)
             verification = verify_citations(full_assistant_text, orch_res.evidence_chunks)
+            moved = 0
+            if verification.unsupported_anchors:
+                # A marker on the wrong chunk moves to the chunk that supports the claim; then check again.
+                full_assistant_text, moved = reattribute_citations(full_assistant_text, verification.unsupported_anchors)
+                if moved:
+                    verification = verify_citations(full_assistant_text, orch_res.evidence_chunks)
             verification_summary = verification.model_dump()
-            # A claim its cited chunk does not support loses that [n]; the sentence stays as written.
+            if moved:
+                verification_summary["citations_moved"] = moved
+            # A claim no retrieved chunk supports loses that [n]; the sentence stays as written.
             # No regeneration: the answer has already been shown, only the marker is wrong.
             if verification.unsupported_anchors:
                 full_assistant_text = remove_unsupported_citations(

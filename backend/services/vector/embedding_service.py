@@ -10,7 +10,7 @@ from backend.core.config import settings
 logger = logging.getLogger(__name__)
 
 # Cap ONNX intra-op threads to physical-core range to avoid Windows SMT/CPU contention
-_DEFAULT_ONNX_THREADS: int = max(2, min(8, (os.cpu_count() or 4) // 2))
+_DEFAULT_ONNX_THREADS: int = max(2, min(4, (os.cpu_count() or 4) // 2))
 
 # Singletons for FastEmbed models (prevents reloading ONNX weights on each call)
 _dense_model: Optional[TextEmbedding] = None

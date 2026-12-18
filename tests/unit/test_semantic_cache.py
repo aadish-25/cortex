@@ -26,6 +26,7 @@ def test_access_group_separates_departments_and_clearance():
 def _client_with(score, chunk_ids):
     client = MagicMock()
     client.collection_exists.return_value = True
+    client.retrieve.return_value = []  # no exact match
     point = SimpleNamespace(score=score, payload={"chunk_ids": chunk_ids})
     client.query_points.return_value = SimpleNamespace(points=[point])
     return client
@@ -52,11 +53,35 @@ def test_store_overwrites_the_same_query():
     client = MagicMock()
     client.collection_exists.return_value = True
     with patch.object(semantic_cache, "_embed", return_value=[0.1] * 384):
-        semantic_cache.store(client, _user(), "Notice  period", ["a"])
-        semantic_cache.store(client, _user(), "notice period", ["b"])
+        semantic_cache.store(client, _user(), "Notice  period?", "", ["a"], ["d1"])
+        semantic_cache.store(client, _user(), "notice period", "", ["b"], ["d1"])
+        semantic_cache.store(client, _user(), "notice period", "d1", ["b"], ["d1"])
     first = client.upsert.call_args_list[0].kwargs["points"][0].id
     second = client.upsert.call_args_list[1].kwargs["points"][0].id
+    scoped = client.upsert.call_args_list[2].kwargs["points"][0].id
     assert first == second
+    assert scoped != second  # a different document scope is a different entry
+
+
+def test_exact_match_is_found_without_embedding():
+    client = MagicMock()
+    client.collection_exists.return_value = True
+    client.retrieve.return_value = [SimpleNamespace(payload={"chunk_ids": ["a"], "created_at": 9e12})]
+    with patch.object(semantic_cache, "_embed") as embed:
+        hit = semantic_cache.lookup(client, _user(), "Notice period?", "")
+    assert hit.exact and hit.chunk_ids == ["a"]
+    embed.assert_not_called()
+
+
+def test_removing_documents_clears_only_entries_that_used_them():
+    client = MagicMock()
+    client.collection_exists.return_value = True
+    semantic_cache.invalidate_query_cache(client, ["d1"])
+    client.delete_collection.assert_not_called()
+    cond = client.delete.call_args.kwargs["points_selector"].filter.must[0]
+    assert cond.key == "doc_ids" and cond.match.any == ["d1"]
+    semantic_cache.invalidate_query_cache(client)
+    client.delete_collection.assert_called_once()
 
 
 def _scored(score):
@@ -65,7 +90,8 @@ def _scored(score):
 
 
 def _ctx():
-    return ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace())
+    return ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace(),
+                           user_text="notice period for contractors", cacheable=True)
 
 
 @pytest.mark.asyncio

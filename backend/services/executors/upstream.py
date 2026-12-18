@@ -85,7 +85,7 @@ def format_observations(tasks: List[PlanTask], outputs: Dict[int, Any]) -> str:
         output = outputs.get(task.id)
         if isinstance(output, SearchResult):
             if output.chunks:
-                top = "; ".join(f"{c.citation}: {c.text[:300]}" for c in output.chunks[:3])
+                top = "; ".join(f"{c.citation}: {c.text[:800]}" for c in output.chunks[:3])
                 summary = f"confidence={output.confidence.value}, chunks={len(output.chunks)}, top=[{top}]"
             else:
                 summary = f"confidence={output.confidence.value}, chunks=0 (nothing usable found)"
