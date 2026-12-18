@@ -249,8 +249,9 @@ Routes:
 - INTERNAL_RAG (the default): the user's documents, whatever they are (specs, policies, reports,
   handbooks, contracts, notes). Any question that could be answered from them, follow-ups on a
   document answer, and comparisons of projects, clients or policies.
-- EXTERNAL_WEB: only when the user asks to search the web, or the question is about public or
-  current things no company document holds (news, weather, prices, public products and releases).
+- EXTERNAL_WEB: only when the user asks to search the web or for web sources or links, or the
+  answer depends on live or public data no company document holds (news, weather, prices, public
+  products and releases).
 - GENERAL_KNOWLEDGE: no lookup. Definitions and explanations the model knows, short programming
   help, small talk, questions about Cortex or this conversation, a message too vague to act on
   ("any issues?" as a first message; the answer asks what the user means), and asks Cortex can't
