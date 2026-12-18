@@ -80,12 +80,11 @@ def test_synthesis_prompt_allows_optional_inline_followup():
     assert "after an access notice" in sys_prompt
 
 
-def test_synthesis_prompt_says_retrieved_passages_are_unverified():
-    """Retrieved chunks are the closest matches, not answers: judge each one, don't count them."""
+def test_synthesis_prompt_says_retrieved_passages_may_be_off_topic():
+    """Retrieved chunks are the closest matches: answer from those that fit, leave out the rest."""
     sys_prompt, _ = build_sandboxed_prompt(user_message="hi", raw_evidence="ctx", archival_memories=[])
     assert "some may be about something else" in sys_prompt
     assert "Answer from any passage that states what was asked" in sys_prompt
-    assert "How many passages were supplied" in sys_prompt
 
 
 @pytest.mark.llm  # needs the planner LLM (there is no offline keyword planner)

@@ -98,7 +98,7 @@ class PersistentJiraStubServer:
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (f"TMP-{id(body)}", proj, summary, json.dumps(labels), desc_str, ticket_tag),
                 )
-                seq = cur.lastrowid
+                seq = cur.lastrowid or 0
                 key = f"{proj}-{seq}"
                 conn.execute("UPDATE jira_issues SET issue_key = ? WHERE seq = ?", (key, seq))
                 conn.commit()

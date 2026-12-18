@@ -8,6 +8,7 @@ from backend.services.retrieval.updating_policy_probe import probe_updating_poli
 @pytest.fixture
 def test_user():
     return User(
+        job_title="Tester", hashed_password="x",
         name="Test Employee",
         username="test_emp",
         email="aadishpcs@gmail.com",

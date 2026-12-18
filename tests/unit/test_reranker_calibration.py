@@ -69,6 +69,7 @@ def test_per_model_thresholds_and_fallback_calibration(caplog):
 async def test_retrieval_records_reranker_model():
     """SearchResult records the active reranker model (shown in the debug trace)."""
     user = User(
+        name="Test User", job_title="Tester",
         username="u_tel",
         email="aadishpcs@gmail.com",
         hashed_password="x",

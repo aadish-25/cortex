@@ -14,7 +14,7 @@ import base64
 import codecs
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 EVALS_DIR = Path(__file__).resolve().parent

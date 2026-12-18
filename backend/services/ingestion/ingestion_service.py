@@ -174,7 +174,7 @@ def _body_font_size(pages_lines: List[List[dict]]) -> float:
         for line in lines:
             size = round(line["size"], 1)
             weight[size] = weight.get(size, 0) + len(line["text"])
-    return max(weight, key=weight.get) if weight else 0.0
+    return max(weight, key=lambda s: weight[s]) if weight else 0.0
 
 
 def _parse_pdf_with_headings(content: bytes) -> List[ParsedSection]:

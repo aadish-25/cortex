@@ -93,6 +93,7 @@ async def test_upload_passes_superseded_ids_to_activate_document_version():
     from backend.routers.documents import upload_document
 
     user = User(
+        job_title="Tester", hashed_password="x",
         id=uuid.uuid4(),
         name="Admin",
         username="admin_vflip",

@@ -35,7 +35,7 @@ async def authenticate_user(
         password_ok = False
     else:
         password_ok = await asyncio.to_thread(verify_password, password, user.hashed_password)
-    if not password_ok:
+    if user is None or not password_ok:
         await log_audit_event(
             session=session,
             event_tag="AUTH_LOGIN_FAILED",

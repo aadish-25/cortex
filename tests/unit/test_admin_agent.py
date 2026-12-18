@@ -25,6 +25,7 @@ from backend.services.admin.admin_agent import admin_agent
 @pytest.fixture
 def mock_admin_user() -> User:
     return User(
+        name="Test User", job_title="Tester",
         id=uuid.uuid4(),
         username="admin_test",
         email="admin_test@cortex.local",
@@ -38,6 +39,7 @@ def mock_admin_user() -> User:
 @pytest.fixture
 def mock_employee_user() -> User:
     return User(
+        name="Test User", job_title="Tester",
         id=uuid.uuid4(),
         username="emp_test",
         email="emp_test@cortex.local",

@@ -15,7 +15,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 EVALS_DIR = Path(__file__).resolve().parent
 if str(EVALS_DIR.parent) not in sys.path:
@@ -24,7 +24,7 @@ if str(EVALS_DIR.parent) not in sys.path:
 from evals.env import ensure_eval_database_exists, setup_eval_environment  # noqa: E402
 
 
-EVAL_USERS_SPEC: List[Dict[str, Any]] = [
+EVAL_USERS_SPEC: List[Tuple[str, str, str, str, str, float, float, float]] = [
     ("eval_mgr_eng_pub", "Manager", "Engineering", "Public", "Eval Manager (Engineering)", 10.5, 6.0, 2.0),
     ("eval_mgr_eng_int", "Manager", "Engineering", "Internal", "Eval Manager (Engineering)", 11.5, 7.0, 3.0),
     ("eval_emp_eng_pub", "Employee", "Engineering", "Public", "Eval Employee (Engineering)", 12.5, 8.0, 4.0),

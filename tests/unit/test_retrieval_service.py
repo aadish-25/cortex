@@ -32,6 +32,7 @@ def test_classify_confidence_tiers():
 def test_build_3d_rbac_filter_admin():
     """Admin filter is unscoped by department/clearance; requires only is_live=True."""
     admin = User(
+        name="Test User", job_title="Tester",
         username="admin",
         email="admin@cortex.local",
         hashed_password="x",
@@ -49,6 +50,7 @@ def test_build_3d_rbac_filter_admin():
 def test_build_3d_rbac_filter_employee():
     """Employee filter must enforce clearance ceiling and department match or Public."""
     employee = User(
+        name="Test User", job_title="Tester",
         username="emp_eng",
         email="emp.eng@cortex.local",
         hashed_password="x",
@@ -142,6 +144,7 @@ async def test_internal_knowledge_search_3d_rbac_enforcement():
     """
     client = get_qdrant_client()
     eng_employee = User(
+        name="Test User", job_title="Tester",
         username="emp_eng",
         email="emp.eng@cortex.local",
         hashed_password="x",
@@ -173,6 +176,7 @@ async def test_internal_knowledge_search_high_confidence_match():
     """
     client = get_qdrant_client()
     eng_employee = User(
+        name="Test User", job_title="Tester",
         username="emp_eng",
         email="emp.eng@cortex.local",
         hashed_password="x",

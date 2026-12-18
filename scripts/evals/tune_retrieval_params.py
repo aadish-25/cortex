@@ -227,6 +227,7 @@ def precompute_qdrant_candidates(
     cached: List[Tuple[BenchmarkItem, List[Any], List[Any]]] = []
     for idx, (item, q_dense, q_sparse) in enumerate(zip(item_list, dense_vecs, sparse_vecs)):
         scoped_user = User(
+            job_title="Tester",
             name=f"Eval User {idx}",
             username=f"eval_tune_{idx}",
             email="aadishpcs@gmail.com",

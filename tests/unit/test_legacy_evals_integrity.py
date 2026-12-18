@@ -94,9 +94,9 @@ def test_sql_security_eval_removes_bogus_sqli_score_and_expands_isolation():
     assert hasattr(eval_sql, "build_tenant_isolation_cases")
     assert getattr(eval_sql, "TENANT_ISOLATION_CASE_COUNT", 0) >= 10
 
-    alice = User(name="Alice", username="a", email="a@x.com", role=Role.EMPLOYEE, department="Eng", clearance_level=ClearanceLevel.INTERNAL)
-    bob = User(name="Bob", username="b", email="b@x.com", role=Role.EMPLOYEE, department="Fin", clearance_level=ClearanceLevel.CONFIDENTIAL)
-    charlie = User(name="Charlie", username="c", email="c@x.com", role=Role.EMPLOYEE, department="HR", clearance_level=ClearanceLevel.INTERNAL)
+    alice = User(job_title="Tester", hashed_password="x", name="Alice", username="a", email="a@x.com", role=Role.EMPLOYEE, department="Eng", clearance_level=ClearanceLevel.INTERNAL)
+    bob = User(job_title="Tester", hashed_password="x", name="Bob", username="b", email="b@x.com", role=Role.EMPLOYEE, department="Fin", clearance_level=ClearanceLevel.CONFIDENTIAL)
+    charlie = User(job_title="Tester", hashed_password="x", name="Charlie", username="c", email="c@x.com", role=Role.EMPLOYEE, department="HR", clearance_level=ClearanceLevel.INTERNAL)
     cases = eval_sql.build_tenant_isolation_cases(
         alice=alice,
         bob=bob,

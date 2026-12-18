@@ -175,6 +175,8 @@ async def run_live_retrieval_and_abstention_eval() -> Dict[str, Any]:
             name=f"Eval {case.id}",
             username=f"eval_{case.id}",
             email="aadishpcs@gmail.com",
+            job_title="Eval user",
+            hashed_password="",
             role=Role.EMPLOYEE,
             department=case.department,
             clearance_level=case.clearance,

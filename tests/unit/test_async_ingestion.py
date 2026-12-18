@@ -55,6 +55,7 @@ class TestAsyncIngestionAndSweeper:
         session.execute = AsyncMock(return_value=res_mock)
 
         user = User(
+            job_title="Tester", hashed_password="x",
             name="Eng",
             username="eng_probe",
             email="aadishpcs@gmail.com",
@@ -80,6 +81,7 @@ class TestAsyncIngestionAndSweeper:
         from backend.routers.documents import upload_document
 
         user = User(
+            job_title="Tester", hashed_password="x",
             id=uuid.uuid4(),
             name="Admin",
             username="admin_upload",
@@ -146,6 +148,7 @@ class TestAsyncIngestionAndSweeper:
         from backend.routers.documents import upload_document
 
         user = User(
+            job_title="Tester", hashed_password="x",
             id=uuid.uuid4(),
             name="Admin",
             username="admin_queue",

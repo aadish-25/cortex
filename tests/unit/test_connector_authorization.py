@@ -23,6 +23,7 @@ class TestConnectorAuthorizationAndSanitization:
     @pytest.mark.asyncio
     async def test_public_user_blocked_from_github_and_drive(self):
         public_user = User(
+            job_title="Tester", hashed_password="x",
             name="Public User",
             username="pub_usr",
             email="pub@example.com",
@@ -46,6 +47,7 @@ class TestConnectorAuthorizationAndSanitization:
     @pytest.mark.asyncio
     async def test_non_technical_department_blocked_from_github_repo(self):
         hr_emp = User(
+            job_title="Tester", hashed_password="x",
             name="HR Staff",
             username="hr_staff",
             email="hr@example.com",
@@ -63,6 +65,7 @@ class TestConnectorAuthorizationAndSanitization:
 
     def test_admin_user_authorized_for_github(self):
         admin_user = User(
+            job_title="Tester", hashed_password="x",
             name="Admin",
             username="admin_op",
             email="aadishpcs@gmail.com",
