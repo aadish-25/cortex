@@ -147,6 +147,24 @@ panel under each reply, opened automatically when something failed. Failures car
 `TOOL_ERROR`, `ACCESS_DENIED`, `REFUSED`, `STREAM_FAILED`) instead of one generic error. Turn it
 off for deployment.
 
+## Database load
+
+An SQLAlchemy event counts every statement and commit per request (`backend/db/query_counter.py`);
+with `DEBUG_TRACE` on, the totals are logged and a chat turn writes its count into the turn trace.
+Using it, the queries each chat turn, page load and admin poll sends were cut:
+
+- A turn reads only the recent branch of a conversation (newest messages, without the large
+  citation JSON) with one recursive query, instead of the whole conversation, and saving a
+  message no longer reads the conversation row first.
+- The user's answer style is loaded once per turn instead of twice, and message feedback is
+  written with one insert-or-update statement.
+- The chat page keeps a small per-conversation cache in the browser and no longer reloads the
+  first page and the sidebar after every reply.
+- The documents page, the upload path and the background sweeper ask the database and Qdrant
+  fewer, smaller questions.
+- Migration `0005` adds indexes for paging messages, walking reply branches, the sidebar list, the
+  memory list and document versions.
+
 ## Retrieval and corrective retry
 
 Internal search runs dense embeddings and BM25 keyword search in parallel (top 25 each), fuses
@@ -181,6 +199,10 @@ one corrective retry with a fallback to the first search's FUZZY chunks.*
   cleared whenever a document is indexed, replaced or deleted. A hit is re-fetched through the
   user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
   The cache is off in tests and evaluations.
+- **Citation markers.** Models do not always write `[n]`: some use `【1】`, fullwidth `［１］`,
+  `【2†source】` or footnote carets `[^3]`. These are rewritten to `[n]` as the answer streams
+  (a marker split across tokens is still caught), and a grouped marker becomes `[1][3]`, so every
+  citation is checked, a number with no matching source is removed, and the Sources panel lists it.
 
 ## Prompt-injection defences
 
@@ -261,7 +283,7 @@ To run the pieces yourself:
 
 ```bash
 docker compose up -d postgres redis qdrant   # Postgres, Redis and Qdrant
-uv run alembic upgrade head                   # database migrations (0003 adds route + evidence)
+uv run alembic upgrade head                   # database migrations (0005 adds query indexes)
 uv run python scripts/seed_users.py           # demo users, one per role and department
 uv run python scripts/seed_documents.py       # sample documents
 cd frontend && npm ci && npm run build        # frontend
