@@ -38,7 +38,7 @@ from backend.services.orchestration.router import (
     route_message,
 )
 from backend.services.orchestration.turn_trace import FailureReason, TurnTrace
-from backend.services.retrieval.doc_scope import resolve_scope
+from backend.services.retrieval.doc_scope import get_catalogue, named_documents, resolve_scope
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 from backend.services.retrieval.retrieval_service import SearchResult, fetch_chunks_by_ids
 
@@ -205,6 +205,48 @@ def _tool_failed(task: PlanTask, outputs: Dict[int, Any]) -> bool:
     return o is None or (isinstance(o, dict) and o.get("status") in _FAILED_STATUSES)
 
 
+_ASKED_FOR_WEB_RE = re.compile(r"\b(web|internet|online|google|search engine|news|latest public)\b", re.I)
+
+
+async def _keep_named_documents_in_the_documents(
+    client: QdrantClient, user: User, plan: ExecutionPlan, query: str, trace: TurnTrace
+) -> None:
+    """Checks in code, after the router, two mistakes the model makes:
+
+    - A question that names the user's own documents (a project, a client, a handbook) sent to web
+      search or nowhere. Seen: "Compare Apex Bank and MedCore Diagnostics ..." went to EXTERNAL_WEB
+      because it says "compare", so internal names left for a web search and no document was read.
+      Such a question gets a document search, and the web part is dropped unless the user asked
+      for the web.
+    - A STRUCTURED_LOOKUP with no record type: it can only come back "UNKNOWN", so it is dropped.
+    """
+    dropped = [t for t in plan.tasks if t.type == PlanTaskType.STRUCTURED_LOOKUP and t.tool_action is None]
+    if dropped:
+        plan.tasks = [t for t in plan.tasks if t not in dropped]
+        trace.warn("router.check", "Dropped a records lookup with no record type",
+                   parts=[t.query[:120] for t in dropped])
+    if any(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks):
+        return
+    if any(t.type in (PlanTaskType.ACTION_WORKFLOW, PlanTaskType.ADMIN_OPERATION) or t.needs_clarification for t in plan.tasks):
+        return
+    try:
+        named = await asyncio.to_thread(lambda: named_documents(query, get_catalogue(client), user))
+    except Exception:
+        named = set()
+    if not named and plan.tasks:
+        return
+    if _ASKED_FOR_WEB_RE.search(query):
+        kept = plan.tasks
+    else:
+        kept = [t for t in plan.tasks if t.type != PlanTaskType.EXTERNAL_WEB]
+    next_id = max((t.id for t in plan.tasks), default=0) + 1
+    removed = [t.type.value for t in plan.tasks if t not in kept]
+    plan.tasks = [PlanTask(id=next_id, type=PlanTaskType.INTERNAL_RAG, query=query.strip())] + kept
+    trace.warn("router.check",
+               "The question names your documents; searching them" if named else "No part left; searching the documents",
+               removed=removed or None)
+
+
 _QUERY_WORD_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -334,6 +376,8 @@ async def orchestrate_turn(
             route="REFUSED",
         )
 
+    await _keep_named_documents_in_the_documents(client, user, plan, query, trace)
+
     referenced = _referenced_answer(history, routed.refers_to_turn)
     seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
     seed_web = _web_follow_up(plan, referenced, routed.elaborate, trace)
@@ -352,7 +396,7 @@ async def orchestrate_turn(
         except Exception as exc:
             trace.warn("scope", "Could not resolve the document scope; searching all documents", error=str(exc))
         if scope:
-            trace.ok("scope", f"{len(scope.doc_ids)} document(s) in scope", reason=scope.reason,
+            trace.ok("scope", f"{len(scope.doc_ids)} document(s) in scope", basis=scope.reason,
                      documents=scope.titles, ms=round((time.perf_counter() - t_s) * 1000.0, 1))
     # The cache serves one fresh document question; follow-ups lean on history and are not cached.
     cacheable = len(rag_parts) == 1 and len(plan.tasks) == 1 and not routed.refers_to_turn and not routed.elaborate

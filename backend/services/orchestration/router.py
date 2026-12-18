@@ -322,10 +322,10 @@ Return:
 Routes:
 - INTERNAL_RAG: the user's ingested documents, whatever they are (specs, SRS, reports, notes,
   policies, handbooks, manuals). The default for any question that could be answered from them, or
-  that mentions "my docs", "the document", a file or a project, and for follow-ups on an earlier
-  document answer.
+  that mentions "my docs", "the document", a file, a project or a client, and for follow-ups on an
+  earlier document answer. Comparing projects, clients or policies from the documents is INTERNAL_RAG.
 - EXTERNAL_WEB: information from outside the documents: anything current or public (prices,
-  products, news, weather, releases), recommendations and comparisons, research, best practices,
+  products, news, weather, releases), recommendations and comparisons of public things, research, best practices,
   ideas beyond what the documents say, or whenever the user asks to search the web. Decide this
   yourself: if a good answer needs fresh or outside information, use it.
 - GENERAL_KNOWLEDGE: no lookup. General knowledge the model already knows well (definitions,

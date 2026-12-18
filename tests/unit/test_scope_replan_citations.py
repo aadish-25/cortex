@@ -185,3 +185,41 @@ def test_cache_key_ignores_case_spacing_and_punctuation_but_not_scope():
         _normalize("what service credit applies at 96.5% availability")
     assert _entry_id("admin", "", "How often?") == _entry_id("admin", "", "how often")
     assert _entry_id("admin", "ns", "how often") != _entry_id("admin", "", "how often")
+
+
+def test_trace_payload_survives_scope_details_and_string_reasons():
+    import json as _json
+    trace = TurnTrace()
+    trace.ok("scope", "1 document(s) in scope", basis="named", documents=["northstar"])
+    trace.ok("odd", "a string where a FailureReason belongs", reason="named")
+    payload = trace.to_payload()
+    _json.dumps(payload)
+    assert payload["entries"][1]["reason"] == "named"
+
+
+# ---- router check ----------------------------------------------------------------------------
+import pytest as _pytest
+
+
+@_pytest.mark.asyncio
+async def test_question_naming_documents_is_searched_in_the_documents_not_the_web():
+    cat = _catalogue()
+    plan = ExecutionPlan(original_query="x", tasks=[
+        PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="compare northstar availability"),
+        PlanTask(id=2, type=PlanTaskType.STRUCTURED_LOOKUP, query="sla"),
+    ])
+    with patch.object(orch, "get_catalogue", return_value=cat):
+        await orch._keep_named_documents_in_the_documents(None, ADMIN, plan, "Compare northstar availability SLAs", TurnTrace())
+    assert [t.type for t in plan.tasks] == [PlanTaskType.INTERNAL_RAG]
+
+
+@_pytest.mark.asyncio
+async def test_web_stays_when_the_user_asks_for_it_or_names_no_document():
+    cat = _catalogue()
+    asked = ExecutionPlan(original_query="x", tasks=[PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q")])
+    public = ExecutionPlan(original_query="x", tasks=[PlanTask(id=1, type=PlanTaskType.EXTERNAL_WEB, query="q")])
+    with patch.object(orch, "get_catalogue", return_value=cat):
+        await orch._keep_named_documents_in_the_documents(None, ADMIN, asked, "search the web for northstar news", TurnTrace())
+        await orch._keep_named_documents_in_the_documents(None, ADMIN, public, "best laptops under 50000", TurnTrace())
+    assert [t.type for t in asked.tasks] == [PlanTaskType.INTERNAL_RAG, PlanTaskType.EXTERNAL_WEB]
+    assert [t.type for t in public.tasks] == [PlanTaskType.EXTERNAL_WEB]

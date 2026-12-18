@@ -49,7 +49,8 @@ class TraceEntry:
         if self.details:
             out["details"] = self.details
         if self.reason is not None:
-            out["reason"] = self.reason.value
+            # A plain string slipped in as reason must not break the whole stream's last frames.
+            out["reason"] = getattr(self.reason, "value", str(self.reason))
         return out
 
 

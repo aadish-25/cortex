@@ -70,7 +70,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             ctx.trace.ok(
                 "rag.scope",
                 f"Searched {', '.join(scope.titles)[:160]} first",
-                reason=scope.reason,
+                basis=scope.reason,
                 top_score=round(result.top_score, 3) if result.top_score is not None else None,
                 confidence=result.confidence.value,
             )

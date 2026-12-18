@@ -405,9 +405,15 @@ class ChatService:
                 # Whole request so far: auth, ownership check, history, memory and telemetry sessions
                 trace.ok("db", f"{db_count.statements} SQL statements, {db_count.commits} commits this request",
                          statements=db_count.statements, commits=db_count.commits)
-            payload = trace.to_payload()
-            eid_ = await redis_manager.append_stream_event(stream_key, "turn_debug", json.dumps(payload, default=str))
-            yield format_sse_frame("turn_debug", payload, event_id=eid_)
+            try:
+                payload = trace.to_payload()
+                data = json.dumps(payload, default=str)
+            except Exception:
+                # The debug trace is optional: it must never stop the 'done' frame that follows.
+                logger.exception("Could not build the debug trace for this turn")
+                return
+            eid_ = await redis_manager.append_stream_event(stream_key, "turn_debug", data)
+            yield format_sse_frame("turn_debug", json.loads(data), event_id=eid_)
 
         if append_user_message and not last_event_id and len(user_message.split()) > settings.MAX_PROMPT_WORDS:
             words = len(user_message.split())
