@@ -28,6 +28,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -204,6 +205,15 @@ def _configure_live_pools():
     or_keys_str = env_map.get("OPENROUTER_API_KEYS") or settings.OPENROUTER_API_KEYS
     or_single = env_map.get("OPENROUTER_API_KEY") or settings.OPENROUTER_API_KEY
     llm_service.groq_pool = (KeyPool("Groq", settings.GROQ_EVAL_API_KEYS) if settings.GROQ_EVAL_API_KEYS else KeyPool("Groq", settings.GROQ_API_KEYS, settings.GROQ_API_KEY))
+    if os.environ.get("EVAL_SPREAD_KEYS") == "1":  # round-robin: a used key goes to the back
+        pool = llm_service.groq_pool
+
+        async def _rotate_after_use(key):
+            if key in pool.valid_keys:
+                pool.valid_keys.remove(key)
+                pool.valid_keys.append(key)
+
+        pool.mark_success = _rotate_after_use
     llm_service.openrouter_pool = KeyPool("OpenRouter", or_keys_str, or_single)
     llm_service.gemini_pool = KeyPool("Gemini", settings.GEMINI_API_KEYS, settings.GEMINI_API_KEY)
     return litellm, settings, llm_service
