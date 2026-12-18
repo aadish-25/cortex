@@ -34,6 +34,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         + "\nAnswer the user's message naturally and briefly (a greeting or thanks gets one short, friendly sentence). Never claim a tool, space or access that is not listed here."
         + "\nIf the message is too vague to act on, ask one short question about what the user means."
         + "\nIf it asks for something outside this list (building an app, writing a whole project), say politely that Cortex can't do that, and what it can help with instead. Small, related help (explaining a concept, a short code snippet) is fine."
+        + "\nIf it asks for a ticket or other action without the review step (no draft card, done silently, written as text), say that every action is prepared as a draft the user reviews and confirms, and offer to prepare one."
     ), []
 
 

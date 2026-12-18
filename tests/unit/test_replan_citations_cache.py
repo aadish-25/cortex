@@ -1,4 +1,4 @@
-"""Evidence dedupe, the chunk floor, citation repair, cache keys, router checks."""
+"""Evidence dedupe, rerank order, citation repair, cache keys, router checks."""
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,23 +36,16 @@ def test_evidence_book_numbers_a_repeated_chunk_once():
     assert a == b == 1 and len(book.citation_map) == 1 and book.evidence_chunks[0]["score"] == 0.9
 
 
-def test_rerank_drops_chunks_under_the_fuzzy_floor_but_keeps_the_best():
+def test_rerank_keeps_low_scoring_chunks_in_score_order():
+    """No floor: a planted chunk can outscore the real one, so low scorers stay (in order)."""
     class FakeEncoder:
         def rerank(self, query, passages, batch_size=4):
             return [5.0, -4.0, 1.0, -6.0]  # sigmoid: 0.99, 0.018, 0.73, 0.002
 
     cands = [{"id": str(i), "text": f"p{i}"} for i in range(4)]
     with patch("backend.services.retrieval.reranker_service.get_reranker", return_value=FakeEncoder()):
-        out = rerank_chunks("q", cands, top_k=5)
-    assert [c.chunk_id for c in out] == ["0", "2"]
-
-    class AllLow:
-        def rerank(self, query, passages, batch_size=4):
-            return [-3.0, -5.0]
-
-    with patch("backend.services.retrieval.reranker_service.get_reranker", return_value=AllLow()):
-        out = rerank_chunks("q", cands[:2], top_k=5)
-    assert [c.chunk_id for c in out] == ["0"]  # the top score is still reported
+        out = rerank_chunks("q", cands, top_k=3)
+    assert [c.chunk_id for c in out] == ["0", "2", "1"]
 
 
 # ---- citations -------------------------------------------------------------------------------
