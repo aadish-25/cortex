@@ -43,10 +43,10 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             ctx.trace.warn("rag.seed", "Could not load the earlier answer's chunks", error=str(exc))
     top_k = ELABORATE_TOP_K if seeds else ctx.top_k
 
-    # The cache is for the first question of a conversation only (the orchestrator decides): later
-    # questions can lean on earlier turns, so the same words may not mean the same question. Never under tests or evals, so every measured question runs a real search.
+    # Cache key: the router's standalone query (task.query). The orchestrator decides which turns may
+    # use it. Never under tests or evals, so every measured question runs a real search.
     use_cache = (
-        settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not seeds and bool(ctx.user_text)
+        settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not seeds
         and not is_test_environment()
     )
     cache_vector = None
@@ -136,7 +136,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             ids = [c.chunk_id for c in result.chunks]
             doc_ids = sorted({str(c.payload.get("document_id") or "") for c in result.chunks} - {""})
             await asyncio.to_thread(
-                semantic_cache.store, ctx.client, ctx.user, ctx.user_text, ids, doc_ids, cache_vector
+                semantic_cache.store, ctx.client, ctx.user, task.query, ids, doc_ids, cache_vector
             )
         except Exception as exc:
             ctx.trace.warn("rag.cache", "Could not save this search to the cache", error=str(exc))
@@ -149,7 +149,7 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
     """A cached hit is served only if its chunks still pass RBAC and still rerank HIGH."""
     t0 = time.perf_counter()
     try:
-        hit = await asyncio.to_thread(semantic_cache.lookup, ctx.client, ctx.user, ctx.user_text)
+        hit = await asyncio.to_thread(semantic_cache.lookup, ctx.client, ctx.user, task.query)
     except Exception as exc:
         ctx.trace.warn("rag.cache", "Cache lookup failed; searching normally", error=str(exc))
         return None, None

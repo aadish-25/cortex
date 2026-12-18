@@ -41,9 +41,6 @@ class ExecutorContext:
     seed_chunk_ids: List[str] = field(default_factory=list)
     # Web results ({title, url, snippet}) the earlier answer used, for a follow-up on a web answer.
     seed_web: List[Dict[str, str]] = field(default_factory=list)
-    # The user's own message for this turn. The semantic cache is keyed on it, not on the
-    # router's rewrite, which changes from one run to the next.
-    user_text: str = ""
     # The turn may use the semantic cache: one fresh document question, no follow-up.
     cacheable: bool = False
 

@@ -336,12 +336,10 @@ async def orchestrate_turn(
     first_round_ids = {t.id for t in plan.tasks}
     _keep_query_off_last_answer(plan, history, query, trace)
 
-    # The cache serves only a conversation's first question, asked as one document search: any
-    # later question can lean on earlier turns, so the same words may not mean the same thing.
-    cacheable = (
-        not history and len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
-        and not routed.refers_to_turn and not routed.elaborate
-    )
+    # The cache is keyed on the router's standalone query, which already carries the conversation's
+    # context, so it works on any turn. One document search per message only; "explain more"
+    # follow-ups reuse the earlier chunks instead (they get seeds, which skip the cache).
+    cacheable = len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG and not routed.elaborate
 
     # 2. Execute rounds
     outputs: Dict[int, Any] = {}
@@ -360,7 +358,6 @@ async def orchestrate_turn(
             ctx = ExecutorContext(
                 client=client, session=db, user=user, trace=trace, history=history,
                 upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds, seed_web=web_seeds,
-                user_text=query,
                 cacheable=cacheable and task.id in first_round_ids,
             )
             return await run_part(task, ctx)

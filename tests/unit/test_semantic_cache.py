@@ -87,8 +87,7 @@ def _scored(score):
 
 
 def _ctx():
-    return ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace(),
-                           user_text="notice period for contractors", cacheable=True)
+    return ExecutorContext(client=MagicMock(), session=AsyncMock(), user=_user(), trace=TurnTrace(), cacheable=True)
 
 
 @pytest.mark.asyncio

@@ -1,13 +1,15 @@
-"""Retrieval cache: the user's question (+ access group) -> chunk ids.
+"""Semantic retrieval cache: standalone search query (+ access group) -> chunk ids.
 
 Stores where the evidence was, never an answer. An entry is only visible to
 users in the same access group (admin, or department + clearance), and on a
 hit the chunks are fetched again through the user's RBAC filter (live versions only)
 and re-ranked against the new query; only a HIGH result is served. So a cached id
 can never show a user more than a fresh search would, and an irrelevant hit is
-dropped. The key is the user's own words, never the router's rewrite (which
-differs run to run). Only the first question of a conversation is cached or served:
-later questions can depend on earlier turns (the orchestrator decides). New or changed
+dropped. The key is the router's standalone query: it already carries the conversation's
+context ("Northstar API key rotation frequency", not "how often"), so any turn can
+use the cache. Exact match on the normalized query first, then the nearest earlier
+query from the same access group at >= SEMANTIC_CACHE_THRESHOLD, which absorbs small
+differences between rewrites. New or changed
 documents clear everything; removed documents clear only entries that used them.
 """
 from __future__ import annotations
@@ -81,8 +83,7 @@ def _embed(query: str) -> List[float]:
 def lookup(client: QdrantClient, user: User, query: str) -> CacheLookup:
     """The cached chunk ids for this question, within the TTL.
 
-    `query` is the user's own message (not the router's rewrite). First an exact match on the
-    normalized text; then the nearest earlier question from the same access group, if similar enough.
+    `query` is the router's standalone query. First an exact match on the normalized text; then the nearest earlier question from the same access group, if similar enough.
     """
     name = settings.QDRANT_QUERY_CACHE_COLLECTION
     group = access_group(user)
