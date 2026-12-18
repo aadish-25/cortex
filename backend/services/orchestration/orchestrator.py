@@ -15,6 +15,7 @@ rules: running and waiting, RBAC and step limits, the replan loop, confidence fr
 which chunks an answer used (saved on the message), and the debug trace.
 """
 import asyncio
+import re
 from dataclasses import dataclass, field
 import logging
 import time
@@ -141,7 +142,9 @@ def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], ela
                 has_rag = True
                 trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
                 break
-    return chunk_ids if (elaborate and has_rag) else []
+    # Any follow-up on a document answer ("explain more", "are these from different pages") lets
+    # the earlier chunks compete with a fresh search.
+    return chunk_ids if has_rag else []
 
 
 def _web_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elaborate: bool, trace: TurnTrace) -> List[Dict[str, str]]:
@@ -199,6 +202,63 @@ def _tool_failed(task: PlanTask, outputs: Dict[int, Any]) -> bool:
         return False
     o = outputs.get(task.id)
     return o is None or (isinstance(o, dict) and o.get("status") in _FAILED_STATUSES)
+
+
+def _drop_empty_lookups(plan: ExecutionPlan, query: str, trace: TurnTrace) -> None:
+    """A STRUCTURED_LOOKUP with no record type can only come back "UNKNOWN": drop it. If nothing is
+    left, search the documents with the user's words."""
+    dropped = [t for t in plan.tasks if t.type == PlanTaskType.STRUCTURED_LOOKUP and t.tool_action is None]
+    if not dropped:
+        return
+    plan.tasks = [t for t in plan.tasks if t not in dropped]
+    if not plan.tasks:
+        plan.tasks = [PlanTask(id=1, type=PlanTaskType.INTERNAL_RAG, query=query.strip())]
+    trace.warn("router.check", "Dropped a records lookup with no record type", parts=[t.query[:120] for t in dropped])
+
+
+_QUERY_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _keep_query_off_last_answer(plan: ExecutionPlan, history: List[ChatMessage], user_text: str, trace: TurnTrace) -> None:
+    """A search query that is mostly the previous answer's own words searches for the answer, not
+    the question (seen: a repeated question rewritten into the last reply). Use the user's words."""
+    last = next((m for m in reversed(history) if m.role == ChatRole.ASSISTANT), None)
+    if last is None or not user_text.strip():
+        return
+    answer_words = set(_QUERY_WORD_RE.findall(last.content.lower()))
+    for i, t in enumerate(plan.tasks):
+        if t.type != PlanTaskType.INTERNAL_RAG:
+            continue
+        words = _QUERY_WORD_RE.findall(t.query.lower())
+        if len(words) < 10:
+            continue
+        overlap = sum(1 for w in words if w in answer_words) / len(words)
+        user_overlap = sum(1 for w in words if w in set(_QUERY_WORD_RE.findall(user_text.lower()))) / len(words)
+        if overlap >= 0.7 and overlap > user_overlap + 0.3:
+            plan.tasks[i] = t.model_copy(update={"query": user_text.strip()})
+            trace.warn("router.query", "Search query repeated the last answer; searching the user's words instead",
+                       router_query=t.query[:200])
+
+
+def _needs_replan(last_round: List[PlanTask], outputs: Dict[int, Any]) -> tuple[bool, str]:
+    """Decide in code whether another round can help; the model is asked only when it can.
+
+    - Connector parts (GitHub, Drive, web) can point at things to fetch next: ask.
+    - Document parts: a part whose best chunk is HIGH is answered; the other chunks scoring low
+      is normal (usually one chunk holds the answer). A part that is still FUZZY or LOW after its
+      corrective pass may need a differently worded search: ask.
+    """
+    if any(t.type in (PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH, PlanTaskType.EXTERNAL_WEB) for t in last_round):
+        return True, "a connector part ran"
+    weak = [
+        t.id for t in last_round
+        if t.type == PlanTaskType.INTERNAL_RAG
+        and isinstance(outputs.get(t.id), SearchResult)
+        and outputs[t.id].confidence != ConfidenceLevel.HIGH
+    ]
+    if weak:
+        return True, f"part(s) {weak} not HIGH"
+    return False, "every document part is HIGH"
 
 
 async def orchestrate_turn(
@@ -268,10 +328,18 @@ async def orchestrate_turn(
             route="REFUSED",
         )
 
+    _drop_empty_lookups(plan, query, trace)
+
     referenced = _referenced_answer(history, routed.refers_to_turn)
     seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
     seed_web = _web_follow_up(plan, referenced, routed.elaborate, trace)
     first_round_ids = {t.id for t in plan.tasks}
+    _keep_query_off_last_answer(plan, history, query, trace)
+
+    # The cache is keyed on the router's standalone query, which already carries the conversation's
+    # context, so it works on any turn. One document search per message only; "explain more"
+    # follow-ups reuse the earlier chunks instead (they get seeds, which skip the cache).
+    cacheable = len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG and not routed.elaborate
 
     # 2. Execute rounds
     outputs: Dict[int, Any] = {}
@@ -290,6 +358,7 @@ async def orchestrate_turn(
             ctx = ExecutorContext(
                 client=client, session=db, user=user, trace=trace, history=history,
                 upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds, seed_web=web_seeds,
+                cacheable=cacheable and task.id in first_round_ids,
             )
             return await run_part(task, ctx)
 
@@ -323,6 +392,7 @@ async def orchestrate_turn(
     await run_batch(list(plan.tasks))
 
     # 3. Replan loop: look at the results and add parts while they point at something unfetched.
+    #    Whether to ask the model is decided in code (_needs_replan); a fully HIGH turn costs no call.
     last_round = list(plan.tasks)
     for round_no in range(1, MAX_EXTRA_ROUNDS + 1):
         if any(isinstance(o, dict) and o.get("status") == "ACTION_DRAFT_PENDING" for o in outputs.values()):
@@ -332,31 +402,39 @@ async def orchestrate_turn(
         budget = min(MAX_NEW_PARTS_PER_ROUND, MAX_TOTAL_PARTS - len(plan.tasks))
         if budget <= 0:
             break
-        await emit("replanning", "Checking whether anything else is needed")
+        next_id = max((t.id for t in plan.tasks), default=0) + 1
+        needed, why = _needs_replan(last_round, outputs)
+        new_tasks: List[PlanTask] = []
+        note: Optional[str] = None
         t_r = time.perf_counter()
-        new_tasks, note = await replan(
-            query=query,
-            completed=list(plan.tasks),
-            observations=format_observations(plan.tasks, outputs),
-            next_id=max((t.id for t in plan.tasks), default=0) + 1,
-            max_new=budget,
-            user_role=user.role.value,
-            seen=seen,
-            # Web follow-ups only when the whole turn is web search, so no internal text leaves.
-            allow_web=all(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks),
-            allowed_connectors=set(routed.tools_mentioned),
-        )
+        if needed:
+            await emit("replanning", "Checking whether anything else is needed")
+            new_tasks, note = await replan(
+                query=query,
+                completed=list(plan.tasks),
+                observations=format_observations(plan.tasks, outputs),
+                next_id=next_id,
+                max_new=budget,
+                user_role=user.role.value,
+                seen=seen,
+                # Web follow-ups only when the whole turn is web search, so no internal text leaves.
+                allow_web=all(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks),
+                allowed_connectors=set(routed.tools_mentioned),
+            )
         if not new_tasks:
             # File links are not an answer: a file that was found but not read gets read.
-            new_tasks = _read_found_files(
-                last_round, outputs, max((t.id for t in plan.tasks), default=0) + 1, budget, seen,
-            )
+            new_tasks = _read_found_files(last_round, outputs, next_id, budget, seen)
             if new_tasks:
                 note = "Only file links came back; reading the file."
+        if new_tasks:
+            message = f"Round {round_no + 1}: {len(new_tasks)} new part(s)"
+        else:
+            message = "Results are sufficient" if needed else f"Skipped: {why}"
         trace.ok(
             "replan",
-            f"Round {round_no + 1}: {len(new_tasks)} new part(s)" if new_tasks else "Results are sufficient",
+            message,
             ms=round((time.perf_counter() - t_r) * 1000.0, 1),
+            why=why,
             note=note,
             parts=[{"id": t.id, "route": t.type.value, "query": t.query} for t in new_tasks] or None,
         )
@@ -405,6 +483,7 @@ async def orchestrate_turn(
     evidence_record = {
         "chunk_ids": [c["chunk_id"] for c in book.evidence_chunks if c.get("chunk_id")],
         "scores": {c["chunk_id"]: c.get("score") for c in book.evidence_chunks if c.get("chunk_id")},
+        "doc_ids": sorted({c["document_id"] for c in book.evidence_chunks if c.get("document_id")}),
         "queries": [t.query for t in plan.tasks if t.type in (PlanTaskType.INTERNAL_RAG, PlanTaskType.EXTERNAL_WEB)],
         "confidence": confidence.value if levels else None,
     }

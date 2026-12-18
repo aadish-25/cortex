@@ -296,7 +296,10 @@ Understand English, Hinglish, slang and typos.
 Return:
 - parts: one part per separate need in the message, however many there are. Each part has a route
   and a `query` that stands alone (pronouns and "it"/"that"/"the above ones" resolved from the
-  conversation).
+  conversation). Keep the names the user is asking about in the query: the product, project,
+  client or document named in the message or the recent turns ("how often must keys rotate" after
+  talking about Northstar -> "Northstar API key rotation frequency"). A query without the name
+  finds the same topic in other documents.
   - Small talk (hi, thanks, ok, bye, how are you) is a GENERAL_KNOWLEDGE part.
   - Same topic, same route ("what is X and how does it help us") -> ONE part.
   - Different needs ("summarise X from my docs and search the web for alternatives") -> separate parts.
@@ -322,10 +325,10 @@ Return:
 Routes:
 - INTERNAL_RAG: the user's ingested documents, whatever they are (specs, SRS, reports, notes,
   policies, handbooks, manuals). The default for any question that could be answered from them, or
-  that mentions "my docs", "the document", a file or a project, and for follow-ups on an earlier
-  document answer.
+  that mentions "my docs", "the document", a file, a project or a client, and for follow-ups on an
+  earlier document answer. Comparing projects, clients or policies from the documents is INTERNAL_RAG.
 - EXTERNAL_WEB: information from outside the documents: anything current or public (prices,
-  products, news, weather, releases), recommendations and comparisons, research, best practices,
+  products, news, weather, releases), recommendations and comparisons of public things, research, best practices,
   ideas beyond what the documents say, or whenever the user asks to search the web. Decide this
   yourself: if a good answer needs fresh or outside information, use it.
 - GENERAL_KNOWLEDGE: no lookup. General knowledge the model already knows well (definitions,

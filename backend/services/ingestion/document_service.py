@@ -309,7 +309,7 @@ async def delete_document(
             )
         ),
     )
-    await asyncio.to_thread(invalidate_query_cache, qdrant_client)
+    await asyncio.to_thread(invalidate_query_cache, qdrant_client, [str(doc.id)])
 
     # 2. Delete row from SQL database
     doc_id_value = doc.id

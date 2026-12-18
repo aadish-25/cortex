@@ -5,7 +5,7 @@ import time
 from typing import Optional
 
 from pydantic import BaseModel, Field
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings

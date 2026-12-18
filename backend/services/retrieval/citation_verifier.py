@@ -3,8 +3,10 @@ Citation Lexical & Factual Grounding Verifier
 
 Verifies post-synthesis that every inline citation anchor `[N]` in the assistant response
 references a valid retrieved evidence chunk and is substantiated by lexical overlap plus
-numeric and named-entity grounding against chunk `N`'s passage text. A marker that fails is
-removed from its sentence by `remove_unsupported_citations`; the sentence itself stays.
+numeric and named-entity grounding against chunk `N` (its text, title and section path).
+A marker that fails is first moved to another retrieved chunk that does support the claim
+(`reattribute_citations`); only when none does is it removed by `remove_unsupported_citations`.
+The sentence itself stays: the answer has already been streamed.
 """
 
 from dataclasses import dataclass, field
@@ -136,6 +138,65 @@ def _split_claims(answer_text: str) -> List[str]:
     return [answer_text[start:end] for start, end in _claim_spans(answer_text)]
 
 
+_LEADING_MARKUP_RE = re.compile(r"^(?:\s*(?:[-*+•]|\d+[.)])\s+|\s*[*_#>]+\s*)+")
+
+
+def _strip_leading_markup(claim: str) -> str:
+    """'- **General** API keys' -> 'General** API keys': the first word is the sentence start."""
+    return _LEADING_MARKUP_RE.sub("", claim).lstrip("*_ ")
+
+
+def _check_claim_against_chunk(
+    claim_clean: str,
+    chunk: Dict[str, Any],
+    overlap_threshold: float,
+) -> Tuple[bool, Dict[str, Any]]:
+    """(supported, details). Details carry the failure reason and its evidence."""
+    claim_tokens = _tokenize_for_grounding(claim_clean)
+    claim_numbers = _extract_normalized_numbers(claim_clean)
+    claim_entities = _extract_named_entities(_strip_leading_markup(claim_clean))
+
+    chunk_body = _extract_chunk_body(chunk)
+    # The document title and section path are part of what the chunk says: "Section 20.1",
+    # "2026" or "Version 4.0" in an answer come from there as often as from the body.
+    chunk_source = " ".join(
+        part
+        for part in (chunk_body, str(chunk.get("citation") or ""), str(chunk.get("section") or ""))
+        if part
+    )
+    chunk_tokens = _tokenize_for_grounding(chunk_source)
+    chunk_numbers = _extract_normalized_numbers(chunk_source)
+    chunk_lower = re.sub(r"\s+", " ", chunk_source.lower())
+
+    if not claim_tokens:
+        return True, {}
+    containment = len(claim_tokens & chunk_tokens) / len(claim_tokens)
+    if containment < overlap_threshold:
+        return False, {"reason": "insufficient_evidence_overlap", "overlap": round(containment, 4)}
+    missing_numbers = sorted(n for n in claim_numbers if n not in chunk_numbers)
+    if missing_numbers:
+        return False, {"reason": "ungrounded_numeric_claim", "overlap": round(containment, 4),
+                       "missing_numbers": missing_numbers}
+    missing_entities = sorted(
+        ent for ent in claim_entities
+        if not re.search(rf"(?<![a-z0-9]){re.escape(ent)}(?![a-z0-9])", chunk_lower)
+    )
+    if missing_entities:
+        return False, {"reason": "ungrounded_entity_claim", "overlap": round(containment, 4),
+                       "missing_entities": missing_entities}
+    return True, {"overlap": round(containment, 4)}
+
+
+def _chunks_by_anchor(evidence_chunks: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    out: Dict[int, Dict[str, Any]] = {}
+    for idx, chunk in enumerate(evidence_chunks or [], start=1):
+        try:
+            out[int(chunk.get("anchor", idx))] = chunk
+        except (TypeError, ValueError):
+            out[idx] = chunk
+    return out
+
+
 def verify_citations(
     answer_text: str,
     evidence_chunks: List[Dict[str, Any]],
@@ -144,27 +205,14 @@ def verify_citations(
     """
     Extracts every `[N]` citation anchor from claim sentences and checks:
       1. Token containment >= `overlap_threshold`
-      2. Every number in the claim exists in chunk `N`'s passage body text
+      2. Every number in the claim exists in chunk `N` (body, title or section path)
       3. Every named entity/acronym in the claim exists in chunk `N`
+    A failed anchor carries `better_anchor` when another retrieved chunk passes all three.
     """
     if not answer_text or not answer_text.strip():
-        return CitationVerificationResult(
-            total_citations_checked=0,
-            supported_count=0,
-            unsupported_anchors=[],
-            faithfulness_score=1.0,
-            is_faithful=True,
-        )
+        return CitationVerificationResult(0, 0, [], 1.0, True)
 
-    chunks_by_anchor: Dict[int, Dict[str, Any]] = {}
-    for idx, chunk in enumerate(evidence_chunks or [], start=1):
-        anchor_raw = chunk.get("anchor", idx)
-        try:
-            anchor_id = int(anchor_raw)
-        except (TypeError, ValueError):
-            anchor_id = idx
-        chunks_by_anchor[anchor_id] = chunk
-
+    chunks = _chunks_by_anchor(evidence_chunks)
     total_checked = 0
     supported = 0
     unsupported: List[Dict[str, Any]] = []
@@ -173,104 +221,79 @@ def verify_citations(
         matches = _CITATION_BRACKET_RE.findall(claim)
         if not matches:
             continue
-
         claim_clean = _CITATION_BRACKET_RE.sub("", claim).strip()
-        claim_tokens = _tokenize_for_grounding(claim_clean)
-        claim_numbers = _extract_normalized_numbers(claim_clean)
-        claim_entities = _extract_named_entities(claim_clean)
-
-        referenced_anchors: List[int] = []
-        for group in matches:
-            for num_str in group.split(","):
-                num_str = num_str.strip()
-                if num_str.isdigit():
-                    referenced_anchors.append(int(num_str))
-
+        referenced_anchors: List[int] = [
+            int(n.strip()) for group in matches for n in group.split(",") if n.strip().isdigit()
+        ]
         for anchor in referenced_anchors:
             total_checked += 1
-            chunk = chunks_by_anchor.get(anchor)
+            chunk = chunks.get(anchor)
             if chunk is None:
-                unsupported.append({
-                    "anchor": anchor,
-                    "reason": "out_of_range_anchor",
-                    "overlap": 0.0,
-                    "claim": claim_clean[:160],
-                    "claim_index": claim_index,
-                })
+                unsupported.append({"anchor": anchor, "reason": "out_of_range_anchor", "overlap": 0.0,
+                                    "claim": claim_clean[:160], "claim_index": claim_index})
                 continue
-
-            chunk_body = _extract_chunk_body(chunk)
-            chunk_entity_source = " ".join(
-                part
-                for part in (chunk_body, str(chunk.get("citation") or ""), str(chunk.get("section") or ""))
-                if part
-            )
-            chunk_tokens = _tokenize_for_grounding(chunk_entity_source)
-            chunk_numbers = _extract_normalized_numbers(chunk_body)
-            chunk_lower = re.sub(r"\s+", " ", chunk_entity_source.lower())
-
-            if not claim_tokens:
+            ok, details = _check_claim_against_chunk(claim_clean, chunk, overlap_threshold)
+            if ok:
                 supported += 1
                 continue
-
-            containment = len(claim_tokens & chunk_tokens) / len(claim_tokens)
-            if containment < overlap_threshold:
-                unsupported.append({
-                    "anchor": anchor,
-                    "reason": "insufficient_evidence_overlap",
-                    "overlap": round(containment, 4),
-                    "claim": claim_clean[:160],
-                    "claim_index": claim_index,
-                })
-                continue
-
-            missing_numbers = sorted(n for n in claim_numbers if n not in chunk_numbers)
-            if missing_numbers:
-                unsupported.append({
-                    "anchor": anchor,
-                    "reason": "ungrounded_numeric_claim",
-                    "overlap": round(containment, 4),
-                    "missing_numbers": missing_numbers,
-                    "claim": claim_clean[:160],
-                    "claim_index": claim_index,
-                })
-                continue
-
-            missing_entities = sorted(
-                ent
-                for ent in claim_entities
-                if not re.search(rf"(?<![a-z0-9]){re.escape(ent)}(?![a-z0-9])", chunk_lower)
-            )
-            if missing_entities:
-                unsupported.append({
-                    "anchor": anchor,
-                    "reason": "ungrounded_entity_claim",
-                    "overlap": round(containment, 4),
-                    "missing_entities": missing_entities,
-                    "claim": claim_clean[:160],
-                    "claim_index": claim_index,
-                })
-                continue
-
-            supported += 1
+            item = {"anchor": anchor, **details, "claim": claim_clean[:160], "claim_index": claim_index}
+            # The model often puts the right fact next to the wrong number: look for the chunk
+            # that does support it.
+            best = None
+            for other, other_chunk in chunks.items():
+                if other in referenced_anchors:
+                    continue
+                other_ok, other_details = _check_claim_against_chunk(claim_clean, other_chunk, overlap_threshold)
+                if other_ok and (best is None or other_details.get("overlap", 0) > best[1]):
+                    best = (other, other_details.get("overlap", 0))
+            if best is not None:
+                item["better_anchor"] = best[0]
+            unsupported.append(item)
 
     if total_checked == 0:
-        return CitationVerificationResult(
-            total_citations_checked=0,
-            supported_count=0,
-            unsupported_anchors=[],
-            faithfulness_score=1.0,
-            is_faithful=True,
-        )
-
-    faithfulness = round(supported / total_checked, 4)
+        return CitationVerificationResult(0, 0, [], 1.0, True)
     return CitationVerificationResult(
         total_citations_checked=total_checked,
         supported_count=supported,
         unsupported_anchors=unsupported,
-        faithfulness_score=faithfulness,
+        faithfulness_score=round(supported / total_checked, 4),
         is_faithful=(len(unsupported) == 0),
     )
+
+
+def reattribute_citations(answer_text: str, unsupported_anchors: List[Dict[str, Any]]) -> Tuple[str, int]:
+    """Points a failed `[N]` at the chunk that supports the claim (`better_anchor`), in that claim
+    only. Returns (text, how many markers moved). Markers with no better chunk are left for
+    remove_unsupported_citations."""
+    moves: Dict[int, Dict[int, int]] = {}
+    for item in unsupported_anchors:
+        ci, a, b = item.get("claim_index"), item.get("anchor"), item.get("better_anchor")
+        if isinstance(ci, int) and isinstance(a, int) and isinstance(b, int):
+            moves.setdefault(ci, {})[a] = b
+    if not moves:
+        return answer_text, 0
+    spans = _claim_spans(answer_text)
+    result = answer_text
+    moved = 0
+    for ci in sorted(moves, reverse=True):
+        if ci >= len(spans):
+            continue
+        start, end = spans[ci]
+        mapping = moves[ci]
+
+        def _swap(match: re.Match, mapping: Dict[int, int] = mapping) -> str:
+            nonlocal moved
+            nums = [int(n.strip()) for n in match.group(2).split(",") if n.strip().isdigit()]
+            out: List[int] = []
+            for n in nums:
+                m = mapping.get(n, n)
+                moved += m != n
+                if m not in out:
+                    out.append(m)
+            return f"{match.group(1)}[{', '.join(str(n) for n in out)}]"
+
+        result = result[:start] + _CITATION_WITH_SPACE_RE.sub(_swap, result[start:end]) + result[end:]
+    return result, moved
 
 
 def remove_unsupported_citations(answer_text: str, unsupported_anchors: List[Dict[str, Any]]) -> str:

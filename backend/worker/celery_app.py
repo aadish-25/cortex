@@ -55,6 +55,9 @@ import redis
 # Fast worker health check & non-blocking observability via Redis heartbeat key
 @worker_ready.connect
 def on_worker_ready(sender=None, **kwargs):
+    # Ingestion embeds on local ONNX models: keep Windows from throttling this process.
+    from backend.core.process_priority import disable_power_throttling
+    disable_power_throttling()
     try:
         r = redis.Redis.from_url(settings.REDIS_URL)
         r.set("cortex:celery:worker_heartbeat", str(time.time()), ex=60)

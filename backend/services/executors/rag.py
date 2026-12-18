@@ -43,9 +43,11 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             ctx.trace.warn("rag.seed", "Could not load the earlier answer's chunks", error=str(exc))
     top_k = ELABORATE_TOP_K if seeds else ctx.top_k
 
-    # The cache is for fresh questions only; an elaborate follow-up searches with seeds.
+    # Cache key: the router's standalone query (task.query). The orchestrator decides which turns may
+    # use it. A repeated question the router marks as "refers to an earlier turn" still looks up
+    # (that was why a pasted-twice question missed), but only a search without seeds is stored.
     # Never under tests or evals, so every measured question runs a real search.
-    use_cache = settings.SEMANTIC_CACHE_ENABLED and not ctx.seed_chunk_ids and not is_test_environment()
+    use_cache = settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not is_test_environment()
     cache_vector = None
     if use_cache:
         cached, cache_vector = await _from_cache(task, ctx, top_k)
@@ -128,10 +130,13 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             top_score=round(result.top_score, 3) if result.top_score is not None else None,
         )
 
-    if use_cache and result.confidence == ConfidenceLevel.HIGH and result.chunks:
+    if use_cache and not seeds and result.confidence == ConfidenceLevel.HIGH and result.chunks:
         try:
             ids = [c.chunk_id for c in result.chunks]
-            await asyncio.to_thread(semantic_cache.store, ctx.client, ctx.user, task.query, ids, cache_vector)
+            doc_ids = sorted({str(c.payload.get("document_id") or "") for c in result.chunks} - {""})
+            await asyncio.to_thread(
+                semantic_cache.store, ctx.client, ctx.user, task.query, ids, doc_ids, cache_vector
+            )
         except Exception as exc:
             ctx.trace.warn("rag.cache", "Could not save this search to the cache", error=str(exc))
 
@@ -164,7 +169,8 @@ async def _from_cache(task: PlanTask, ctx: ExecutorContext, top_k: int):
         return None, hit.vector
 
     elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-    ctx.trace.ok("rag.cache", "Served from the semantic cache", similarity=round(hit.similarity or 0, 3),
+    ctx.trace.ok("rag.cache", "Served from the cache",
+                 similarity=round(hit.similarity or 0, 3),
                  chunks=len(reranked), top_score=round(top, 3), cache_ms=elapsed)
     return SearchResult(
         query=task.query,
@@ -186,21 +192,26 @@ def render(output: Any, book: EvidenceBook) -> str:
     blocks: List[str] = []
     first_anchor = len(book.citation_map) + 1
     for chunk in output.chunks:
+        chunk_id = getattr(chunk, "chunk_id", "")
+        if book.has_chunk(chunk_id):
+            continue  # another part of this turn already showed this chunk
         anchor = book.add(
             citation=chunk.citation,
             text=chunk.text,
-            chunk_id=getattr(chunk, "chunk_id", ""),
+            chunk_id=chunk_id,
             section=getattr(chunk, "section", ""),
             department=getattr(chunk, "department", ""),
             score=round(float(chunk.score), 4),
+            document_id=str((getattr(chunk, "payload", None) or {}).get("document_id") or ""),
         )
         section = getattr(chunk, "section", "") or ""
         # The heading path tells the model which branch of the document this
         # came from (e.g. "Leave > Contractors" vs "Leave > Employees").
         where = f" (Section: {section})" if section and not section.startswith("Page ") else ""
         blocks.append(f"[{anchor}] [{chunk.citation}]{where}\n{chunk.text}")
-    index = "\n".join(f"[{n}] {c}" for n, c in book.citation_map.items() if n >= first_anchor)
-    text = "\n\n".join(blocks) + f"\n\nCitation Map:\n{index}"
     if output.notice:
         book.note(f"Document Search Note: {output.notice}")
-    return text
+    if not blocks:
+        return ""
+    index = "\n".join(f"[{n}] {c}" for n, c in book.citation_map.items() if n >= first_anchor)
+    return "\n\n".join(blocks) + f"\n\nCitation Map:\n{index}"

@@ -121,7 +121,7 @@ def purge_superseded_versions(
             )
         ),
     )
-    invalidate_query_cache(client)
+    invalidate_query_cache(client, removed_document_ids=id_strings)
     logger.info("Purged superseded Qdrant vectors for %d document version(s).", len(id_strings))
     return len(id_strings)
 

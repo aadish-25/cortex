@@ -24,8 +24,9 @@ class TestVectorVersionPurge:
         deleted_count = purge_superseded_versions(client, [id1, id2])
 
         assert deleted_count == 2
-        client.delete.assert_called_once()
-        selector = client.delete.call_args.kwargs["points_selector"]
+        doc_deletes = [c for c in client.delete.call_args_list if c.kwargs["collection_name"] == "cortex_documents"]
+        assert len(doc_deletes) == 1
+        selector = doc_deletes[0].kwargs["points_selector"]
         cond = selector.filter.must[0]
         assert cond.key == "document_id"
         assert set(cond.match.any) == {str(id1), str(id2)}
@@ -92,7 +93,8 @@ class TestVectorVersionPurge:
         with patch("backend.services.ingestion.document_service.log_audit_event", new_callable=AsyncMock):
             await finalize_document_activation(session, new_doc_id, qdrant_client)
 
-        assert qdrant_client.delete.call_count == 1
-        selector = qdrant_client.delete.call_args.kwargs["points_selector"]
+        doc_deletes = [c for c in qdrant_client.delete.call_args_list if c.kwargs["collection_name"] == "cortex_documents"]
+        assert len(doc_deletes) == 1
+        selector = doc_deletes[0].kwargs["points_selector"]
         assert str(old_doc_id) in selector.filter.must[0].match.any
         assert old_doc.is_live is False

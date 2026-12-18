@@ -45,7 +45,8 @@ async def test_dependent_part_waits_and_replan_adds_parts():
     async def fake_run(task, ctx):
         order.append(task.id)
         if task.type == PlanTaskType.INTERNAL_RAG:
-            return _search(f"c{task.id}"), ["[Travel Policy]"]
+            # FUZZY: the code gate only asks the model to replan when a document part is not HIGH.
+            return _search(f"c{task.id}", ConfidenceLevel.FUZZY), ["[Travel Policy]"]
         if task.id == 2:
             assert ctx.upstream.summaries, "dependent part must see its input"
         return "GENERAL_KNOWLEDGE_CONTEXT:\nok", []
