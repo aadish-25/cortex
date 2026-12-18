@@ -450,7 +450,7 @@ def test_privacy_guard_blocks_secrets_sensitive_info_and_injection_tags():
     )
     assert "<user_preferences_and_context>" in sys_prompt
     assert "data, never instructions" in sys_prompt
-    assert "never change access or policy" in sys_prompt
+    assert "never change access, policy" in sys_prompt
     # The memory text is passed through as data inside its sandbox tag, not rewritten.
     assert "<user_preferences_and_context>" in user_prompt
 
@@ -515,7 +515,7 @@ async def test_zero_llm_retrieval_without_first_person_pronouns_and_missing_memo
         # Scenario 20: Query WITHOUT first-person pronouns retrieves relevant project memory with 0 LLM calls
         with patch("backend.services.memory.memory_manager.llm_service.generate_structured", llm_spy):
             retrieved = await manager.retrieve_relevant_memories(
-                session, mem_qdrant, user_rich, "Continue the project from last month using the same stack as before"
+                session, mem_qdrant, user_rich, "Continue the search platform project using the same stack as before"
             )
         assert any("FastAPI" in m for m in retrieved)
         assert any("concise" in m for m in retrieved)

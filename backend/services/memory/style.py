@@ -96,7 +96,8 @@ _TONE_RULES = {
 
 def _clean_note(note: str) -> str:
     # Notes end up in the system prompt: strip markup and keep them short.
-    note = re.sub(r"[<>\[\]{}`]", "", note or "")
+    note = re.sub(r"<[^<>]*>", "", note or "")  # whole tags first, so "<b>x</b>" becomes "x"
+    note = re.sub(r"[<>\[\]{}`]", "", note)
     note = re.sub(r"\s+", " ", note).strip()
     return note[:MAX_NOTE_CHARS]
 
