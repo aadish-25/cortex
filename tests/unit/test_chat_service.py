@@ -83,8 +83,8 @@ def test_synthesis_prompt_allows_optional_inline_followup():
 def test_synthesis_prompt_says_retrieved_passages_are_unverified():
     """Retrieved chunks are the closest matches, not answers: judge each one, don't count them."""
     sys_prompt, _ = build_sandboxed_prompt(user_message="hi", raw_evidence="ctx", archival_memories=[])
-    assert "closest matches the search found, not verified answers" in sys_prompt
-    assert "Judge each one against the question" in sys_prompt
+    assert "some may be about something else" in sys_prompt
+    assert "Answer from any passage that states what was asked" in sys_prompt
     assert "How many passages were supplied" in sys_prompt
 
 

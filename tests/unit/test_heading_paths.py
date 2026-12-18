@@ -1,4 +1,5 @@
 """Heading paths in parsed sections."""
+from backend.services.ingestion.chunking_service import stamp_identity_header
 from backend.services.ingestion.ingestion_service import (
     HeadingPath,
     _docx_heading_level,
@@ -38,3 +39,17 @@ def test_docx_heading_levels():
     assert _docx_heading_level("Heading 1") == 2
     assert _docx_heading_level("Heading 3") == 4
     assert _docx_heading_level("Normal") is None
+
+
+def test_chunk_header_does_not_repeat_the_title_in_the_section_path():
+    """A document's top heading usually is its title. Saying it twice lowers reranker scores."""
+    header = stamp_identity_header("Leave Policy", 1, "HR", "Leave Policy > Contractors > Notice", "x")
+    assert "Section: Contractors > Notice]" in header
+    # Case and punctuation differences are the same title.
+    assert "Section: Notice]" in stamp_identity_header("leave-policy", 1, "HR", "Leave Policy > Notice", "x")
+
+
+def test_chunk_header_keeps_paths_that_do_not_start_with_the_title():
+    assert "Section: Leave > Contractors]" in stamp_identity_header("Handbook", 1, "HR", "Leave > Contractors", "x")
+    # A section that is only the title stays, so the header never has an empty section.
+    assert "Section: Leave Policy]" in stamp_identity_header("Leave Policy", 1, "HR", "Leave Policy", "x")
