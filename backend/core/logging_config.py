@@ -4,6 +4,7 @@ import logging
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 import queue
+import re
 from pathlib import Path
 import sys
 import time
@@ -20,6 +21,34 @@ GENERAL_LOGS_DIR.mkdir(parents=True, exist_ok=True)
 TEST_LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 _is_configured = False
+
+# Secrets never reach a log file. Provider SDK and httpx errors echo the full request URL (a Google
+# API key travels as ?key=...) and sometimes headers, so every file handler formats through this.
+_SECRET_PATTERNS = [
+    re.compile(r"(?i)([?&](?:key|api_key|apikey|access_token|token|client_secret|refresh_token)=)[^&\s'\"]+"),
+    re.compile(r"(?i)\b(authorization['\"]?\s*[:=]\s*['\"]?(?:bearer|token|basic)\s+)[^\s'\",]+"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    re.compile(r"\b(?:gsk_|sk-or-v1-|sk-ant-|sk-|ghp_|gho_|ghs_|github_pat_|xox[baprs]-|tvly-|AIza|ya29\.)[A-Za-z0-9._-]{12,}"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Replaces API keys, bearer tokens and secret-bearing query parameters with a marker."""
+    if not text:
+        return text
+    text = _SECRET_PATTERNS[0].sub(r"\1***", text)
+    text = _SECRET_PATTERNS[1].sub(r"\1***", text)
+    for pattern in _SECRET_PATTERNS[2:]:
+        text = pattern.sub("***", text)
+    return text
+
+
+class RedactingFormatter(logging.Formatter):
+    """A Formatter whose output (message, args and traceback) has secrets removed."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
 
 
 def is_test_environment() -> bool:
@@ -61,7 +90,7 @@ def setup_logging(mode: Optional[str] = None) -> None:
             root_logger.removeHandler(handler)
 
     # Standard rotating file handler (10 MB per file, up to 5 backups)
-    file_formatter = logging.Formatter(
+    file_formatter = RedactingFormatter(
         "%(asctime)s | %(levelname)-8s | [%(name)s:%(lineno)d] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
@@ -158,7 +187,7 @@ def _get_llm_call_logger() -> Optional[logging.Logger]:
             backupCount=settings.LLM_LOG_BACKUP_COUNT,
             encoding="utf-8",
         )
-        file_handler.setFormatter(logging.Formatter("[%(asctime)s UTC] %(message)s"))
+        file_handler.setFormatter(RedactingFormatter("[%(asctime)s UTC] %(message)s"))
         file_handler.formatter.converter = time.gmtime  # type: ignore[union-attr]
         log_queue: "queue.SimpleQueue[logging.LogRecord]" = queue.SimpleQueue()
         listener = QueueListener(log_queue, file_handler, respect_handler_level=False)
