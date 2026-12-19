@@ -160,6 +160,9 @@ async def test_outbox_retry_after_post_timeout_creates_only_one_jira_issue(async
             assert refreshed.status == TicketStatus.CREATED
             assert refreshed.jira_key == f"Jira-{fake_jira.created_issues[0]['key']}"
         finally:
+            # A failed assert can leave the session mid-transaction; without this the cleanup fails
+            # too, and the leftover OUTBOX_PENDING rows break the next run's drain.
+            await session.rollback()
             row_t = (await session.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one_or_none()
             if row_t is not None:
                 await session.delete(row_t)
@@ -245,6 +248,7 @@ async def test_confirm_draft_crash_then_outbox_recovery_creates_single_jira_issu
             ticket = (await session.execute(select(Ticket).where(Ticket.draft_id == draft_id))).scalar_one()
             assert ticket.status == TicketStatus.OUTBOX_PENDING
             assert ticket.jira_key is None
+            ticket_id = ticket.id  # read now: the drain's commit expires the row
             ticket.created_at = datetime.now(timezone.utc) - timedelta(seconds=OUTBOX_CRASH_RECOVERY_AGE_SECONDS + 15)
             session.add(ticket)
             await orig_commit()
@@ -257,13 +261,16 @@ async def test_confirm_draft_crash_then_outbox_recovery_creates_single_jira_issu
             assert len(fake_jira.created_issues) == 1, (
                 f"Crash recovery created duplicate Jira issues: {[i['key'] for i in fake_jira.created_issues]}"
             )
-            refreshed_ticket = (await session.execute(select(Ticket).where(Ticket.id == ticket.id))).scalar_one()
+            refreshed_ticket = (await session.execute(select(Ticket).where(Ticket.id == ticket_id))).scalar_one()
             refreshed_draft = (await session.execute(select(ActionDraft).where(ActionDraft.id == draft_id))).scalar_one()
             assert refreshed_ticket.status == TicketStatus.CREATED
             assert refreshed_ticket.jira_key == f"Jira-{created_key}"
             assert refreshed_draft.is_committed is True
             assert refreshed_draft.parsed_payload.jira_key == f"Jira-{created_key}"
         finally:
+            # A failed assert can leave the session mid-transaction; without this the cleanup fails
+            # too, and the leftover OUTBOX_PENDING rows break the next run's drain.
+            await session.rollback()
             row_t = (await session.execute(select(Ticket).where(Ticket.draft_id == draft_id))).scalar_one_or_none()
             if row_t is not None:
                 await session.delete(row_t)

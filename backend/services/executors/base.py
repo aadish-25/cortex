@@ -37,11 +37,7 @@ class ExecutorContext:
     history: List[ChatMessage] = field(default_factory=list)
     upstream: UpstreamContext = field(default_factory=UpstreamContext)
     top_k: int = 5
-    # Chunk ids of the earlier answer an "explain in detail" follow-up refers to.
-    seed_chunk_ids: List[str] = field(default_factory=list)
-    # Web results ({title, url, snippet}) the earlier answer used, for a follow-up on a web answer.
-    seed_web: List[Dict[str, str]] = field(default_factory=list)
-    # The turn may use the semantic cache: one fresh document question, no follow-up.
+    # The turn may use the semantic cache: one document question.
     cacheable: bool = False
 
 

@@ -228,7 +228,7 @@ def _supports_reasoning_effort(model: str) -> bool:
 
 class LLMService:
     """
-    Multi-provider LLM gateway on LiteLLM (Groq -> OpenRouter -> Gemini).
+    Multi-provider LLM gateway on LiteLLM (Groq -> Gemini -> OpenRouter free models).
 
     Every call has a role (planner, helper or synthesis) with its own preferred models. Before each
     attempt the gateway skips any model or key that is cooling down after a rate limit or outage
@@ -249,11 +249,14 @@ class LLMService:
         return self.groq_pool.has_keys() or self.openrouter_pool.has_keys() or self.gemini_pool.has_keys()
 
     def _get_provider_cascade(self) -> List[Tuple[str, KeyPool, List[str]]]:
-        """Provider priority order and the models each may serve. Evals override this to pin models."""
+        """Provider priority order and the models each may serve. Evals override this to pin models.
+
+        OpenRouter's free models come last: they are the slowest (one router call took 18 s there on
+        2026-12-18), so they only serve when every Groq and Gemini model is unavailable."""
         return [
             ("groq", self.groq_pool, settings.GROQ_MODELS),
-            ("openrouter", self.openrouter_pool, settings.OPENROUTER_FREE_MODELS),
             ("gemini", self.gemini_pool, settings.GEMINI_MODELS),
+            ("openrouter", self.openrouter_pool, settings.OPENROUTER_FREE_MODELS),
         ]
 
     @staticmethod

@@ -174,11 +174,11 @@ def test_drive_folder_link_is_read_as_its_id(store_rows):
 # ---------- Jira tools ----------
 
 def test_registry_kinds_and_router_prompt():
-    from backend.services.orchestration.router import router_system_prompt
+    from backend.services.orchestration.router import _named_connectors_block
 
     assert {n for n, t in JIRA_TOOLS.items() if t.kind == "read"} == {"jira_list_projects", "jira_search_issues", "jira_get_issue"}
     assert {n for n, t in JIRA_TOOLS.items() if t.kind == "write"} == {"jira_create_issue", "jira_add_comment", "jira_transition_issue"}
-    prompt = router_system_prompt()
+    prompt = _named_connectors_block({"jira"})
     for name in JIRA_TOOLS:
         assert name in prompt
 

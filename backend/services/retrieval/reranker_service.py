@@ -191,12 +191,10 @@ def rerank_chunks(
 
     # Sort descending by neural score
     scored_list.sort(key=lambda x: x.score, reverse=True)
-    # Only the best chunk decides the confidence tier; every other chunk must clear the FUZZY bar on
-    # its own, or a 0.02 chunk rides along with a 0.99 one into the answer and its sources.
-    # The best chunk is always returned so callers can still read the top score.
-    floor = settings.RERANKER_FUZZY_THRESHOLD
-    kept = scored_list[:1] + [c for c in scored_list[1:] if c.score >= floor]
-    return kept[:top_k]
+    # No per-chunk score floor: a planted chunk written to look relevant can outscore the real one
+    # by orders of magnitude (0.999 vs 0.03), and a floor would then drop the real one. The best
+    # chunk decides the confidence tier; the citation check removes sources the answer didn't use.
+    return scored_list[:top_k]
 
 
 def warmup_reranker() -> None:

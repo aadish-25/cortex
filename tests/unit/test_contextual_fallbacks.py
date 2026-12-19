@@ -8,23 +8,6 @@ from backend.services.orchestration.orchestrator import OrchestratorResponse
 from backend.services.retrieval.reranker_service import ConfidenceLevel
 
 
-def test_fallback_disambiguation():
-    """Verifies that an ambiguous query requiring clarification returns the polite disambiguation prompt."""
-    plan = ExecutionPlan(
-        original_query="what are the bugs",
-        tasks=[
-            PlanTask(
-                id=1,
-                type=PlanTaskType.GENERAL_KNOWLEDGE,
-                query="I couldn't get your message, do you mean GitHub issues or do you mean something else?",
-            )
-        ],
-    )
-    orch_res = OrchestratorResponse(plan=plan, final_response="", confidence=ConfidenceLevel.LOW)
-    msg = resolve_contextual_fallback(orch_res, "what are the bugs")
-    assert "do you mean GitHub issues" in msg
-
-
 def test_fallback_github_search():
     """Verifies that a GitHub search with zero results returns repository-specific notice."""
     plan = ExecutionPlan(

@@ -152,6 +152,8 @@ class PlanTask(BaseModel):
     query: str
     tool_action: Optional[ToolAction] = None
     depends_on: List[int] = Field(default_factory=list)
+    # The user asked for depth ("explain in detail"): a document search returns more chunks.
+    detail: bool = False
     # Typed arguments emitted by the router so executors never re-parse `query` with regex
     issue_number: Optional[int] = None
     pr_number: Optional[int] = None
@@ -160,8 +162,6 @@ class PlanTask(BaseModel):
     jira_key: Optional[str] = None
     ticket_id: Optional[str] = None
     department: Optional[str] = None
-    needs_clarification: bool = False
-    clarification_question: Optional[str] = None
     status: str = "PENDING"
     output: Optional[Any] = None
     citations: List[str] = Field(default_factory=list)

@@ -100,7 +100,6 @@ class SearchResult:
     dense_hits: int = 0
     sparse_hits: int = 0
     candidates: int = 0
-    seeded: int = 0
     # Served from the semantic cache (chunks re-fetched with RBAC and re-ranked).
     cache_hit: bool = False
 
@@ -217,7 +216,6 @@ async def internal_knowledge_search(
     top_k: int = 5,
     alpha: Optional[float] = None,
     rrf_top_k: int = settings.RRF_TOP_K,
-    extra_candidates: Optional[List[Dict[str, Any]]] = None,
 ) -> SearchResult:
     """
     End-to-End Enterprise Retrieval Pipeline (Phase 2.5):
@@ -240,20 +238,10 @@ async def internal_knowledge_search(
         top_k=rrf_top_k,
         alpha=alpha,
     )
-    # Chunks an earlier answer was built from ("explain in detail") compete in the same rerank.
-    seeded = 0
-    if extra_candidates:
-        known = {str(c.get("id")) for c in candidates}
-        for extra in extra_candidates:
-            if str(extra.get("id")) not in known:
-                candidates.append(extra)
-                known.add(str(extra.get("id")))
-                seeded += 1
     counts = {
         "dense_hits": len(dense_hits),
         "sparse_hits": len(sparse_hits),
         "candidates": len(candidates),
-        "seeded": seeded,
     }
     if not candidates:
         return SearchResult(

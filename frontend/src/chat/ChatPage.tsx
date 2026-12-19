@@ -248,7 +248,10 @@ function formatMessageTime(createdAt?: string | Date): string {
   return isToday ? `Today, ${timeStr}` : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
 }
 
-const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSelectVariant, feedbackState, busy }: {
+/** The backend's fixed reply when the documents hold nothing usable (retrieval_service.FALLBACK_STRING). */
+const NOT_FOUND_REPLY = "I couldn't find verified information in the documents you have access to."
+
+const AssistantMessage = memo(function AssistantMessage({ message, variants, allMessages, onOpenSources, onRegenerate, onFeedback, onSelectVariant, onSearchWeb, feedbackState, busy }: {
   message: UIMessage
   variants: UIMessage[]
   allMessages: UIMessage[]
@@ -256,6 +259,8 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
   onRegenerate: (message: UIMessage, customInstruction?: string) => void
   onFeedback: (message: UIMessage, positive: boolean) => void
   onSelectVariant?: (variantId: string) => void
+  /** Only on the latest answer: offers a web search when the documents found nothing. */
+  onSearchWeb?: () => void
   feedbackState?: Record<string, { positive: boolean; category?: string; comment?: string }>
   busy: boolean
 }) {
@@ -288,6 +293,9 @@ const AssistantMessage = memo(function AssistantMessage({ message, variants, all
       {active.corpusGap && <div className="corpus-gap-card"><ShieldAlert size={17} /><div><strong>Knowledge gap detected</strong><p>{active.corpusGap.message}</p><small>Confidence: {active.corpusGap.confidence} · Score: {active.corpusGap.top_reranker_score ?? '—'}</small></div></div>}
       {active.actionDraft && <ActionDraftCard draft={active.actionDraft} />}
       {active.error && <div className="inline-error">{active.error}</div>}
+      {onSearchWeb && !active.streaming && active.content.startsWith(NOT_FOUND_REPLY) && (
+        <button type="button" className="search-web-offer" disabled={busy} onClick={onSearchWeb}><Search size={14} /> Search the web</button>
+      )}
       {active.interrupted && <div className="partial-note">This response was interrupted. The partial answer has been saved.</div>}
       {active.debugTrace && <DebugTracePanel trace={active.debugTrace} />}
       {!active.streaming && <div className="message-toolbar">
@@ -1487,7 +1495,7 @@ export function ChatPage() {
         <button onClick={() => void sendMessage('What information do you have access to?')}><span className="prompt-icon"><Search size={17} /></span><strong>Explore knowledge</strong><small>Search across the information available to you.</small></button>
       </div></div> : <div className="message-thread">
         {historyPages > historyPage && <div className="older-messages"><button className="secondary-button" disabled={loadingHistory} onClick={() => conversationId && void loadMessages(conversationId, historyPage + 1, true)}>{loadingHistory ? 'Loading…' : 'Load earlier messages'}</button></div>}
-        {activeBranch.nodes.map((node) => (
+        {activeBranch.nodes.map((node, nodeIndex) => (
           <div className="message-group" key={node.user.id}>
             <div className="user-message">
               {editingUserId === node.user.id ? (
@@ -1591,6 +1599,7 @@ export function ChatPage() {
                 onRegenerate={regenerate}
                 onFeedback={feedback}
                 onSelectVariant={(variantId) => selectBranchVariant(node.user.id, variantId)}
+                onSearchWeb={nodeIndex === activeBranch.nodes.length - 1 ? () => void sendMessage('Search that on the web') : undefined}
                 feedbackState={feedbackState}
                 busy={isStreaming}
               />

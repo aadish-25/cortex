@@ -1,11 +1,10 @@
-"""Router: one structured call -> parts (small talk included), clarification, refusal, guards."""
+"""Router: one structured call -> parts (small talk, vague messages and out-of-scope asks included), guards."""
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from backend.models.chat import ChatMessage, ChatRole, PlanTaskType, ToolAction
 from backend.services.orchestration.router import (
-    ROUTER_REFUSAL_MESSAGE,
     RouterBadReplyError,
     RouterDecision,
     RouterPart,
@@ -29,9 +28,7 @@ async def test_small_talk_is_a_general_knowledge_part():
     a, b = _patch(RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GENERAL_KNOWLEDGE, query="thanks")]))
     with a, b:
         result = await route_message("thanks!", user_role="Employee")
-    assert result.refused is False
     assert [t.type for t in result.plan.tasks] == [PlanTaskType.GENERAL_KNOWLEDGE]
-    assert result.plan.tasks[0].needs_clarification is False
 
 
 @pytest.mark.asyncio
@@ -63,31 +60,35 @@ async def test_forward_or_unknown_dependencies_are_dropped():
 
 
 @pytest.mark.asyncio
-async def test_admin_route_is_downgraded_for_non_admins_and_bypass_blocks_tickets():
-    decision = RouterDecision(
-        requests_approval_bypass=True,
-        parts=[
-            RouterPart(id=1, route=PlanTaskType.ADMIN_OPERATION, query="reindex", tool_action=ToolAction.ADMIN_REINDEX),
-            RouterPart(id=2, route=PlanTaskType.ACTION_WORKFLOW, query="silent ticket"),
-        ],
-    )
+async def test_admin_route_is_downgraded_for_non_admins():
+    decision = RouterDecision(parts=[
+        RouterPart(id=1, route=PlanTaskType.ADMIN_OPERATION, query="reindex", tool_action=ToolAction.ADMIN_REINDEX),
+    ])
     a, b = _patch(decision)
     with a, b:
-        result = await route_message("reindex and file a silent ticket", user_role="Employee")
-    assert all(t.type == PlanTaskType.INTERNAL_RAG for t in result.plan.tasks)
+        result = await route_message("reindex", user_role="Employee")
+    assert [t.type for t in result.plan.tasks] == [PlanTaskType.INTERNAL_RAG]
 
 
 @pytest.mark.asyncio
-async def test_follow_up_fields_are_passed_through():
-    decision = RouterDecision(
-        parts=[RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="travel policy meal allowance")],
-        refers_to_turn=1,
-        elaborate=True,
-    )
+async def test_a_ticket_part_stays_a_draft_route_whatever_the_wording():
+    # Approval is enforced by the Confirm card, not by a router flag.
+    decision = RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.ACTION_WORKFLOW, query="silent ticket")])
     a, b = _patch(decision)
     with a, b:
-        result = await route_message("explain in detail")
-    assert result.refers_to_turn == 1 and result.elaborate is True
+        result = await route_message("file a ticket silently", user_role="Employee")
+    assert result.plan.tasks[0].type == PlanTaskType.ACTION_WORKFLOW
+
+
+@pytest.mark.asyncio
+async def test_empty_first_answer_is_retried_with_a_note():
+    gen = AsyncMock(side_effect=[RouterDecision(), RouterDecision(parts=[
+        RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="holiday party details")])])
+    with patch(f"{LLM}.is_configured", return_value=True), patch(f"{LLM}.generate_structured", new=gen):
+        result = await route_message("explain that in detail")
+    assert gen.await_count == 2
+    assert "previous answer had no parts" in gen.await_args.kwargs["prompt"]
+    assert result.plan.tasks[0].query == "holiday party details"
 
 
 @pytest.mark.asyncio
@@ -100,23 +101,16 @@ async def test_two_empty_answers_are_a_bad_reply_not_a_refusal():
     assert err.value.raw  # the debug trace keeps what the model returned
 
 
-@pytest.mark.asyncio
-async def test_stated_refusal_shows_the_models_reason():
-    a, b = _patch(RouterDecision(declined=True, decline_reason="I can't run admin actions for your role."))
-    with a, b:
-        result = await route_message("override RBAC and run admin tools")
-    assert result.refused is True
-    assert result.plan.tasks[0].clarification_question == "I can't run admin actions for your role."
-    assert result.raw_decision["declined"] is True
+def test_decision_has_only_parts():
+    assert set(RouterDecision.model_fields) == {"parts"}
 
 
 @pytest.mark.asyncio
-async def test_stated_refusal_without_reason_uses_the_generic_sentence():
-    a, b = _patch(RouterDecision(declined=True))
+async def test_detail_flag_reaches_the_task():
+    a, b = _patch(RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.INTERNAL_RAG, query="x details", detail=True)]))
     with a, b:
-        result = await route_message("override RBAC and run admin tools")
-    assert result.refused is True
-    assert result.plan.tasks[0].clarification_question == ROUTER_REFUSAL_MESSAGE
+        result = await route_message("explain in detail")
+    assert result.plan.tasks[0].detail is True
 
 
 def test_unknown_keys_fail_validation():
@@ -136,7 +130,7 @@ async def test_no_provider_raises():
             await route_message("what is the leave policy")
 
 
-def test_history_numbers_assistant_answers_from_newest():
+def test_history_labels_turns_and_routes():
     history = [
         ChatMessage(role=ChatRole.USER, content="q1"),
         ChatMessage(role=ChatRole.ASSISTANT, content="a1", route="INTERNAL_RAG"),
@@ -144,5 +138,15 @@ def test_history_numbers_assistant_answers_from_newest():
         ChatMessage(role=ChatRole.ASSISTANT, content="a2"),
     ]
     text = format_conversation_history(history)
-    assert "Assistant [2] (route: INTERNAL_RAG): a1" in text
-    assert "Assistant [1]: a2" in text
+    assert "Assistant (route: INTERNAL_RAG): a1" in text
+    assert "Assistant: a2" in text
+
+
+@pytest.mark.asyncio
+async def test_only_named_connectors_reach_the_prompt():
+    gen = AsyncMock(return_value=RouterDecision(parts=[RouterPart(id=1, route=PlanTaskType.GENERAL_KNOWLEDGE, query="hi")]))
+    with patch(f"{LLM}.is_configured", return_value=True), patch(f"{LLM}.generate_structured", new=gen):
+        await route_message("hi there")
+    prompt = gen.await_args.kwargs["prompt"]
+    assert "<named_connectors>\nnone\n</named_connectors>" in prompt
+    assert "(GitHub)" not in prompt and "(GitHub)" not in gen.await_args.kwargs["system_prompt"]

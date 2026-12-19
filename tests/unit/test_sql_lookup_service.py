@@ -93,9 +93,9 @@ async def test_get_my_tickets_isolation():
         await session.refresh(user_b)
 
         # 2 tickets for Alice, 1 ticket for Bob
-        t_a1 = Ticket(user_id=user_a.id, title="AWS VPC Access", description="Need access", department="Engineering")
-        t_a2 = Ticket(user_id=user_a.id, title="Laptop charger issue", description="Cable damaged", department="IT")
-        t_b1 = Ticket(user_id=user_b.id, title="Q3 Expense reimbursement", description="Invoice attached", department="Finance")
+        t_a1 = Ticket(user_id=user_a.id, title="AWS VPC Access", description="Need access", department="Engineering", status=TicketStatus.CREATED)
+        t_a2 = Ticket(user_id=user_a.id, title="Laptop charger issue", description="Cable damaged", department="IT", status=TicketStatus.CREATED)
+        t_b1 = Ticket(user_id=user_b.id, title="Q3 Expense reimbursement", description="Invoice attached", department="Finance", status=TicketStatus.CREATED)
         session.add_all([t_a1, t_a2, t_b1])
         await session.commit()
 
@@ -152,7 +152,7 @@ async def test_get_ticket_status_isolation():
         await session.refresh(user_b)
         await session.refresh(admin_user)
 
-        ticket_a = Ticket(user_id=user_a.id, title="HR Benefits Query", description="Health policy query", department="HR")
+        ticket_a = Ticket(user_id=user_a.id, title="HR Benefits Query", description="Health policy query", department="HR", status=TicketStatus.CREATED)
         session.add(ticket_a)
         await session.commit()
         await session.refresh(ticket_a)

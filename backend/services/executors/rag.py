@@ -29,24 +29,16 @@ from backend.services.retrieval.retrieval_service import (
     internal_knowledge_search,
 )
 
-# An elaborate follow-up gets more room than a fresh question.
-ELABORATE_TOP_K = 8
+# A part that asks for depth gets more chunks. Measured on six "in detail" queries: at 8, three of
+# them kept 3 more chunks scoring 0.39 to 0.99 that a limit of 5 dropped.
+DETAIL_TOP_K = 8
 
 
 async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
-    seeds: List[dict] = []
-    if ctx.seed_chunk_ids:
-        try:
-            seeds = await fetch_chunks_by_ids(ctx.client, ctx.user, ctx.seed_chunk_ids)
-            ctx.trace.ok("rag.seed", f"Reused {len(seeds)} of {len(ctx.seed_chunk_ids)} chunks from the earlier answer")
-        except Exception as exc:
-            ctx.trace.warn("rag.seed", "Could not load the earlier answer's chunks", error=str(exc))
-    top_k = ELABORATE_TOP_K if seeds else ctx.top_k
+    top_k = DETAIL_TOP_K if task.detail else ctx.top_k
 
     # Cache key: the router's standalone query (task.query). The orchestrator decides which turns may
-    # use it. A repeated question the router marks as "refers to an earlier turn" still looks up
-    # (that was why a pasted-twice question missed), but only a search without seeds is stored.
-    # Never under tests or evals, so every measured question runs a real search.
+    # use it. Never under tests or evals, so every measured question runs a real search.
     use_cache = settings.SEMANTIC_CACHE_ENABLED and ctx.cacheable and not is_test_environment()
     cache_vector = None
     if use_cache:
@@ -60,7 +52,6 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             user=ctx.user,
             query=task.query,
             top_k=top_k,
-            extra_candidates=seeds or None,
         )
     except Exception as exc:
         ctx.trace.error("rag.search", "Document search failed", reason=FailureReason.RETRIEVAL_DOWN, error=str(exc))
@@ -73,7 +64,6 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
         dense_hits=result.dense_hits,
         bm25_hits=result.sparse_hits,
         candidates=result.candidates,
-        seeded=result.seeded or None,
         top_score=round(result.top_score, 3) if result.top_score is not None else None,
         confidence=result.confidence.value,
         rerank_ms=result.rerank_latency_ms,
@@ -107,7 +97,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             result = initial
         else:
             recovered.rerank_latency_ms = round(initial.rerank_latency_ms + recovered.rerank_latency_ms, 2)
-            for name in ("dense_hits", "sparse_hits", "candidates", "seeded"):
+            for name in ("dense_hits", "sparse_hits", "candidates"):
                 setattr(recovered, name, getattr(initial, name))
             result = recovered
         result.crag_latency_ms = round((time.perf_counter() - crag_t0) * 1000.0, 2)
@@ -130,7 +120,7 @@ async def run(task: PlanTask, ctx: ExecutorContext) -> tuple[Any, List[str]]:
             top_score=round(result.top_score, 3) if result.top_score is not None else None,
         )
 
-    if use_cache and not seeds and result.confidence == ConfidenceLevel.HIGH and result.chunks:
+    if use_cache and result.confidence == ConfidenceLevel.HIGH and result.chunks:
         try:
             ids = [c.chunk_id for c in result.chunks]
             doc_ids = sorted({str(c.payload.get("document_id") or "") for c in result.chunks} - {""})

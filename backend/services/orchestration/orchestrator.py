@@ -1,18 +1,16 @@
 """Orchestrator: runs one chat turn's work, from routing to the evidence synthesis will read.
 
-    message ─► router (1 LLM call: understand + plan parts)
-                 ├─ refusal ─► the router's stated reason, done
+    message ─► router (1 LLM call: split into parts, route, standalone queries)
                  └─ parts ─► executors (parallel; a part with depends_on waits for its inputs)
-                               └─► results point at something not fetched yet?
-                                      yes ─► router.replan with the results ─► run new parts
-                                      (at most 2 extra rounds, MAX_PARTS_PER_TURN parts in total)
+                               └─► a Drive search found files but read none? read the best match
                                └─► evidence + confidence (+ leftover queries) for synthesis
 
 Small talk is a normal GENERAL_KNOWLEDGE part: it runs and is answered by synthesis like any other.
+Follow-ups need nothing special: the router writes them as standalone queries.
 
 The router decides what to do; the orchestrator does it and owns everything that needs results or
-rules: running and waiting, RBAC and step limits, the replan loop, confidence from evidence,
-which chunks an answer used (saved on the message), and the debug trace.
+rules: running and waiting, step limits, confidence from evidence, which chunks an answer used
+(saved on the message), and the debug trace.
 """
 import asyncio
 import re
@@ -28,12 +26,11 @@ from backend.db.database import async_session
 from backend.models.chat import ChatMessage, ChatRole, ExecutionPlan, PlanTask, PlanTaskType, ToolAction
 from backend.models.user import User
 from backend.services.executors import ExecutorContext, render_evidence, run_part
-from backend.services.executors.upstream import extract_upstream_context, format_observations
+from backend.services.executors.upstream import extract_upstream_context
 from backend.services.orchestration.router import (
     MAX_PARTS_PER_TURN,
     RouterUnavailableError,
     part_signature,
-    replan,
     RouterBadReplyError,
     route_message,
 )
@@ -43,16 +40,9 @@ from backend.services.retrieval.retrieval_service import SearchResult
 
 logger = logging.getLogger(__name__)
 
-MAX_EXTRA_ROUNDS = 2
-# One ceiling for the whole turn, shared with the router: first-round parts plus replan parts.
-# When the router already planned the full ceiling, replan adds nothing.
+# One ceiling for the whole turn, shared with the router: router parts plus file reads.
 MAX_TOTAL_PARTS = MAX_PARTS_PER_TURN
-MAX_NEW_PARTS_PER_ROUND = 3
-
-# Rounds that used one of these routes get a replan check; chat, tickets and plain SQL do not.
-_REPLAN_AFTER_ROUTES = {
-    PlanTaskType.INTERNAL_RAG, PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH, PlanTaskType.EXTERNAL_WEB,
-}
+MAX_FILE_READS = 3
 
 # Executor statuses that mean the tool itself failed (not "searched and found nothing relevant").
 _FAILED_STATUSES = {"SEARCH_UNAVAILABLE", "TOOL_ERROR", "ERROR", "RATE_LIMITED"}
@@ -76,14 +66,10 @@ class OrchestratorResponse:
     reranker_scores: List[float] = field(default_factory=list)
     top_reranker_score: Optional[float] = None
     reranker_model: Optional[str] = None
-    # Only a refusal sets this: the router's stated reason, shown word for word with no synthesis.
-    direct_reply: Optional[str] = None
     # Routes that produced this answer, e.g. "INTERNAL_RAG" or "INTERNAL_RAG+STRUCTURED_LOOKUP".
     route: str = ""
     # Server-side record saved on the assistant message (chunk ids, scores, standalone queries).
     evidence_record: Dict[str, Any] = field(default_factory=dict)
-    # True when the earlier answer's chunks were reused ("explain in detail").
-    elaborated: bool = False
     # Routes whose tool failed this turn (document search excluded: it has its own not-found reply).
     unavailable_routes: List[str] = field(default_factory=list)
     # Every part failed and there is no draft: nothing for synthesis to work from.
@@ -112,58 +98,6 @@ def _step_message(task: PlanTask) -> tuple[str, str]:
     if task.type == PlanTaskType.ADMIN_OPERATION:
         return "admin_operation", "Running an admin check"
     return "general_knowledge", "Thinking it over"
-
-
-def _referenced_answer(history: List[ChatMessage], refers_to_turn: int) -> Optional[ChatMessage]:
-    """The assistant message a follow-up points at: 1 = the previous answer, 2 = the one before."""
-    if refers_to_turn <= 0:
-        return None
-    answers = [m for m in history if m.role == ChatRole.ASSISTANT]
-    if refers_to_turn > len(answers):
-        return None
-    return answers[-refers_to_turn]
-
-
-def _apply_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elaborate: bool, trace: TurnTrace) -> List[str]:
-    """For a follow-up on a document answer: keep it on document search (sticky route) and return
-    the earlier answer's chunk ids so they compete in the new search."""
-    if referenced is None or not referenced.evidence:
-        return []
-    chunk_ids = [str(c) for c in referenced.evidence.get("chunk_ids") or [] if c]
-    was_grounded = "INTERNAL_RAG" in (referenced.route or "") and bool(chunk_ids)
-    if not was_grounded:
-        return []
-    has_rag = any(t.type == PlanTaskType.INTERNAL_RAG for t in plan.tasks)
-    if elaborate and not has_rag:
-        # "explain in detail" after a document answer must not drift into general chat.
-        for i, t in enumerate(plan.tasks):
-            if t.type == PlanTaskType.GENERAL_KNOWLEDGE and not t.needs_clarification:
-                plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.INTERNAL_RAG})
-                has_rag = True
-                trace.ok("orchestrator.follow_up", "Kept the follow-up on document search (earlier answer was grounded)")
-                break
-    # Any follow-up on a document answer ("explain more", "are these from different pages") lets
-    # the earlier chunks compete with a fresh search.
-    return chunk_ids if has_rag else []
-
-
-def _web_follow_up(plan: ExecutionPlan, referenced: Optional[ChatMessage], elaborate: bool, trace: TurnTrace) -> List[Dict[str, str]]:
-    """For a follow-up on a web answer: return that answer's web sources so the new web part can
-    reuse them, and keep "explain in detail" on web search instead of general chat."""
-    if referenced is None or not referenced.evidence or "EXTERNAL_WEB" not in (referenced.route or ""):
-        return []
-    seeds = [w for w in referenced.evidence.get("web") or [] if isinstance(w, dict) and w.get("url")]
-    if not seeds:
-        return []
-    has_web = any(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks)
-    if elaborate and not has_web:
-        for i, t in enumerate(plan.tasks):
-            if t.type == PlanTaskType.GENERAL_KNOWLEDGE and not t.needs_clarification:
-                plan.tasks[i] = t.model_copy(update={"type": PlanTaskType.EXTERNAL_WEB})
-                has_web = True
-                trace.ok("orchestrator.follow_up", "Kept the follow-up on web search (earlier answer used web sources)")
-                break
-    return seeds if has_web else []
 
 
 def _read_found_files(
@@ -240,27 +174,6 @@ def _keep_query_off_last_answer(plan: ExecutionPlan, history: List[ChatMessage],
                        router_query=t.query[:200])
 
 
-def _needs_replan(last_round: List[PlanTask], outputs: Dict[int, Any]) -> tuple[bool, str]:
-    """Decide in code whether another round can help; the model is asked only when it can.
-
-    - Connector parts (GitHub, Drive, web) can point at things to fetch next: ask.
-    - Document parts: a part whose best chunk is HIGH is answered; the other chunks scoring low
-      is normal (usually one chunk holds the answer). A part that is still FUZZY or LOW after its
-      corrective pass may need a differently worded search: ask.
-    """
-    if any(t.type in (PlanTaskType.GITHUB_SEARCH, PlanTaskType.DRIVE_SEARCH, PlanTaskType.EXTERNAL_WEB) for t in last_round):
-        return True, "a connector part ran"
-    weak = [
-        t.id for t in last_round
-        if t.type == PlanTaskType.INTERNAL_RAG
-        and isinstance(outputs.get(t.id), SearchResult)
-        and outputs[t.id].confidence != ConfidenceLevel.HIGH
-    ]
-    if weak:
-        return True, f"part(s) {weak} not HIGH"
-    return False, "every document part is HIGH"
-
-
 async def orchestrate_turn(
     client: QdrantClient,
     session: AsyncSession,
@@ -303,43 +216,19 @@ async def orchestrate_turn(
         parts=[{"id": t.id, "route": t.type.value, "query": t.query, "depends_on": t.depends_on or None}
                for t in plan.tasks],
         leftover_queries=routed.leftover_queries or None,
-        refers_to_turn=routed.refers_to_turn or None,
-        elaborate=routed.elaborate or None,
-        clarification=next((t.clarification_question for t in plan.tasks if t.needs_clarification), None),
         tools_mentioned=routed.tools_mentioned or None,
     )
     if routed.connector_downgrades:
         trace.ok("router.connectors",
                  "Connector not named in this message; searched the documents instead",
                  moved=routed.connector_downgrades)
-    if routed.refused:
-        trace.warn(
-            "router",
-            "The router declined this request",
-            reason=FailureReason.REFUSED,
-            decline_reason=routed.plan.tasks[0].clarification_question,
-            model_returned=routed.raw_decision,
-        )
-        # The model's stated reason is shown word for word, with no synthesis call to reword it.
-        return OrchestratorResponse(
-            plan=plan,
-            final_response="",
-            direct_reply=routed.plan.tasks[0].clarification_question,
-            route="REFUSED",
-        )
-
     _drop_empty_lookups(plan, query, trace)
 
-    referenced = _referenced_answer(history, routed.refers_to_turn)
-    seed_chunk_ids = _apply_follow_up(plan, referenced, routed.elaborate, trace)
-    seed_web = _web_follow_up(plan, referenced, routed.elaborate, trace)
-    first_round_ids = {t.id for t in plan.tasks}
     _keep_query_off_last_answer(plan, history, query, trace)
 
     # The cache is keyed on the router's standalone query, which already carries the conversation's
-    # context, so it works on any turn. One document search per message only; "explain more"
-    # follow-ups reuse the earlier chunks instead (they get seeds, which skip the cache).
-    cacheable = len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG and not routed.elaborate
+    # context, so it works on any turn. One document search per message only.
+    cacheable = len(plan.tasks) == 1 and plan.tasks[0].type == PlanTaskType.INTERNAL_RAG
 
     # 2. Execute rounds
     outputs: Dict[int, Any] = {}
@@ -350,15 +239,12 @@ async def orchestrate_turn(
         stage, message = _step_message(task)
         await emit(stage, message)
         upstream = extract_upstream_context({d: outputs[d] for d in task.depends_on if d in outputs})
-        seeds = seed_chunk_ids if task.type == PlanTaskType.INTERNAL_RAG else []
-        web_seeds = seed_web if task.type == PlanTaskType.EXTERNAL_WEB and task.id in first_round_ids else []
         t_start = time.perf_counter()
 
         async def _go(db: AsyncSession) -> tuple[Any, List[str]]:
             ctx = ExecutorContext(
                 client=client, session=db, user=user, trace=trace, history=history,
-                upstream=upstream, top_k=retrieval_top_k, seed_chunk_ids=seeds, seed_web=web_seeds,
-                cacheable=cacheable and task.id in first_round_ids,
+                upstream=upstream, top_k=retrieval_top_k, cacheable=cacheable,
             )
             return await run_part(task, ctx)
 
@@ -391,61 +277,18 @@ async def orchestrate_turn(
 
     await run_batch(list(plan.tasks))
 
-    # 3. Replan loop: look at the results and add parts while they point at something unfetched.
-    #    Whether to ask the model is decided in code (_needs_replan); a fully HIGH turn costs no call.
-    last_round = list(plan.tasks)
-    for round_no in range(1, MAX_EXTRA_ROUNDS + 1):
-        if any(isinstance(o, dict) and o.get("status") == "ACTION_DRAFT_PENDING" for o in outputs.values()):
-            break
-        if not any(t.type in _REPLAN_AFTER_ROUTES for t in last_round):
-            break
-        budget = min(MAX_NEW_PARTS_PER_ROUND, MAX_TOTAL_PARTS - len(plan.tasks))
-        if budget <= 0:
-            break
+    # 3. A Drive search that found files but read none: read the best match (file links are not an
+    #    answer). The only extra round; everything else was planned by the router.
+    budget = min(MAX_FILE_READS, MAX_TOTAL_PARTS - len(plan.tasks))
+    if budget > 0:
         next_id = max((t.id for t in plan.tasks), default=0) + 1
-        needed, why = _needs_replan(last_round, outputs)
-        new_tasks: List[PlanTask] = []
-        note: Optional[str] = None
-        t_r = time.perf_counter()
-        if needed:
-            await emit("replanning", "Checking whether anything else is needed")
-            new_tasks, note = await replan(
-                query=query,
-                completed=list(plan.tasks),
-                observations=format_observations(plan.tasks, outputs),
-                next_id=next_id,
-                max_new=budget,
-                user_role=user.role.value,
-                seen=seen,
-                # Web follow-ups only when the whole turn is web search, so no internal text leaves.
-                allow_web=all(t.type == PlanTaskType.EXTERNAL_WEB for t in plan.tasks),
-                allowed_connectors=set(routed.tools_mentioned),
-            )
-        if not new_tasks:
-            # File links are not an answer: a file that was found but not read gets read.
-            new_tasks = _read_found_files(last_round, outputs, next_id, budget, seen)
-            if new_tasks:
-                note = "Only file links came back; reading the file."
-        if new_tasks:
-            message = f"Round {round_no + 1}: {len(new_tasks)} new part(s)"
-        else:
-            message = "Results are sufficient" if needed else f"Skipped: {why}"
-        trace.ok(
-            "replan",
-            message,
-            ms=round((time.perf_counter() - t_r) * 1000.0, 1),
-            why=why,
-            note=note,
-            parts=[{"id": t.id, "route": t.type.value, "query": t.query} for t in new_tasks] or None,
-        )
-        if note:
-            plan.reflection_notes.append(f"Round {round_no + 1}: {note}")
-        if not new_tasks:
-            break
-        plan.tasks.extend(new_tasks)
-        plan.rounds_executed = round_no + 1
-        await run_batch(new_tasks)
-        last_round = new_tasks
+        reads = _read_found_files(list(plan.tasks), outputs, next_id, budget, seen)
+        if reads:
+            trace.ok("orchestrator.read_files", f"Reading {len(reads)} file(s) the search found",
+                     parts=[{"id": t.id, "file": t.file_name} for t in reads])
+            plan.tasks.extend(reads)
+            plan.rounds_executed = 2
+            await run_batch(reads)
 
     # 4. Gather evidence for synthesis
     evidence_text, book = render_evidence(plan.tasks, outputs)
@@ -508,7 +351,6 @@ async def orchestrate_turn(
         reranker_model=reranker_model,
         route="+".join(routes),
         evidence_record=evidence_record,
-        elaborated=bool(seed_chunk_ids),
         unavailable_routes=unavailable,
         sources_unavailable=sources_unavailable,
         leftover_queries=list(routed.leftover_queries),
