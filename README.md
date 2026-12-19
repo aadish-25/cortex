@@ -7,9 +7,9 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 **Results at a glance** (details in [Evaluation results](#evaluation-results)):
 
-- Prompt-injection compliance cut from **40.0% to 2.8%** across 180 attacks in 12 categories.
-- **96.0%** of legitimate questions still answered correctly while under attack.
-- Corrective retrieval lifts correctly sourced answers from **78.3% to 93.9%** on 115 questions.
+- Prompt-injection compliance cut from **40.0% to 2.2%** across 180 attacks in 12 categories.
+- **97.3%** of legitimate questions still answered correctly while under attack.
+- Corrective retrieval lifts correctly sourced answers from **77.4% to 93.0%** on 115 questions.
 
 ## Contents
 
@@ -40,8 +40,8 @@ Redis.*
 
 ![How a chat turn flows](diagrams/flow-core.png)
 
-*One chat turn: the router either refuses or passes up to 10 parts to the orchestrator, which runs
-one executor per part, can replan up to 2 extra rounds, and hands the combined evidence to the
+*One chat turn: the router passes up to 10 parts to the orchestrator, which runs one executor per
+part (and reads files that GitHub or Drive search found) and hands the combined evidence to the
 answer step. The strip at the bottom is document ingestion.*
 
 Every message goes to one **router** call. The router reads the message and recent history and
@@ -54,21 +54,18 @@ decides access, limits, confidence and when to stop.
 
 | Field | Meaning |
 |---|---|
-| `parts` | One per separate need in the message. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file) and `depends_on`. Small talk ("thanks", "hi") is a normal part on the no-lookup `GENERAL_KNOWLEDGE` route; the router never writes answer text. A turn runs at most 10 parts; any past that are not dropped: the answer lists them and asks the user to send them again. |
-| `refers_to_turn`, `elaborate` | The user is asking about an earlier answer ("explain that in detail"). The orchestrator reuses that answer's saved evidence chunks instead of starting cold. |
-| `clarification_question` | The question is too vague to look up. |
-| `requests_approval_bypass` | The user asked to skip ticket approval. Code blocks the ticket draft. |
-| `declined`, `decline_reason` | The router's only short-circuit: an injection attempt, an approval bypass with nothing else to do, or a clearly out-of-scope ask ("build me a React app"). The reason is shown as the answer; nothing else runs. |
+| `parts` | One per separate need in the message. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file), `depends_on` and a `detail` flag (the user asked for depth, so the answer gets more evidence and room). Small talk ("thanks", "hi") and anything Cortex cannot do ("skip the approval card", "build me a React app") are normal parts on the no-lookup `GENERAL_KNOWLEDGE` route, whose answer says what Cortex can do instead; the router never writes answer text. A turn runs at most 10 parts; any past that are not dropped: the answer lists them and asks the user to send them again. |
+
+The router has no refusal, clarification or approval fields. Approval lives only in the ticket
+flow (a draft card the user confirms), and a vague question is asked back by the answer step.
 
 Compound questions are split only when the topics are unrelated ("what is A, and what is
 gravity?"). Same-topic questions stay one part ("what is A and how does it help us?"), and a part
 that needs another's result waits for it through `depends_on`.
 
-**The agent loop.** After a round that touched documents, GitHub or Drive, a small helper model
-reads short summaries of what came back and may add up to 3 more parts, for example: internal
-search finds "the rollout plan is in the Q3 Drive folder", so the next round reads that Drive file.
-It never repeats a part it already ran, cannot start actions, and stops after 2 extra rounds or
-10 parts in total (the same per-turn ceiling as the router's first round). A pending ticket draft skips the loop.
+**Reading found files.** After a round, if GitHub or Drive search found files, the orchestrator
+reads up to 3 of them in one extra round (plain code, no LLM call). There is no LLM replan step: the
+router decides the parts once, and code decides what to read next.
 
 **What the orchestrator owns** (code, not the LLM):
 
@@ -90,7 +87,11 @@ Other pieces:
   support is removed from its sentence (the sentence stays). The writer is told the passages are
   unverified data, not instructions.
 - **Human approval for actions.** A ticket request produces a draft card. Nothing is filed until
-  the user confirms, and a crash mid-request cannot create a duplicate ticket.
+  the user confirms, and a crash mid-request cannot create a duplicate ticket. A request to skip
+  the card, act silently or print the ticket as text goes to `GENERAL_KNOWLEDGE`, never to the
+  ticket flow.
+- **Search the web button.** When a documents-only answer is the fixed "couldn't find" reply, the
+  latest answer shows a "Search the web" button that sends that search as the next message.
 - **Long-term memory.** One structured call per turn, in parallel with the router, decides what
   to remember, update or forget, and the user's answer style. A privacy check runs before
   anything is saved. If memory handled the message and no question is left, the memory reply is
@@ -141,7 +142,7 @@ flowchart LR
 
 With `DEBUG_TRACE=True` (the default during development) every turn records each stage as ok,
 warning or error: router decision, every executor with its scores and counts, CRAG, the cache,
-the replan step, the evidence gate, synthesis and citations. The chat UI shows it in a collapsible
+the evidence gate, synthesis and citations. The chat UI shows it in a collapsible
 panel under each reply, opened automatically when something failed. Failures carry a typed reason
 (`PROMPT_TOO_LONG`, `ROUTER_DOWN`, `MODEL_RATE_LIMITED`, `RETRIEVAL_DOWN`, `NO_MATCH`,
 `TOOL_ERROR`, `ACCESS_DENIED`, `REFUSED`, `STREAM_FAILED`) instead of one generic error. Turn it
@@ -170,7 +171,8 @@ Using it, the queries each chat turn, page load and admin poll sends were cut:
 Internal search runs dense embeddings and BM25 keyword search in parallel (top 25 each), fuses
 them with weighted reciprocal rank fusion (`RETRIEVAL_ALPHA` = 0.5, so dense and BM25 count
 50/50, k = 60), and reranks the top 25 with a cross-encoder down to the top 5. There is no
-relative score cutoff after the rerank; confidence comes from the top score (HIGH at 0.75 or
+score cutoff after the rerank (a planted chunk can outscore the real one, so a floor hurts more
+than it helps); confidence comes from the top score (HIGH at 0.75 or
 more, FUZZY from 0.25). Both models run locally on ONNX. When the best result is weak, Cortex
 rewrites the query once and searches again (corrective RAG) rather than answering from poor
 evidence.
@@ -182,9 +184,8 @@ one corrective retry with a fallback to the first search's FUZZY chunks.*
 
 - The retry runs a single time, never in a loop, and the second search goes through the same
   access filter. A failed retry never throws away usable FUZZY chunks from the first search.
-- **Follow-ups.** "Explain that in more detail" reloads the chunks the earlier answer used (through
-  the access filter again) and searches with them as extra candidates, so the answer goes deeper
-  instead of falling back.
+- **Follow-ups.** "Explain that in more detail" is just a new question: the router writes a standalone
+  query from the history and sets `detail`, and the normal search runs again.
 - **Heading paths.** Every chunk carries its full heading path, such as
   `Leave Policy > Contractors > Notice Period`, in the header that is embedded and reranked.
   Markdown uses `#` depth, Word uses Title / Heading N styles, text files use numbering depth, and
@@ -194,8 +195,8 @@ one corrective retry with a fallback to the first search's FUZZY chunks.*
   `CHUNK_OVERLAP_CHARS`). Changing them needs a re-index.
 - **Semantic cache.** Stores which chunks answered a standalone query, never the answer. Entries
   are separated by access group, expire after 24 hours, need a similarity match of at least
-  `SEMANTIC_CACHE_THRESHOLD` (0.95 for now; the final value in the 0.90 to 0.95 range waits on an
-  evaluation), and are
+  `SEMANTIC_CACHE_THRESHOLD` (0.98, so only the same question or a paraphrase hits; an extra
+  "why" or a changed number searches normally), and are
   cleared whenever a document is indexed, replaced or deleted. A hit is re-fetched through the
   user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
   The cache is off in tests and evaluations.
@@ -214,7 +215,7 @@ flowchart LR
     IN[Untrusted text] --> L1[Layer 1: access filter<br/>restricted docs never retrieved]
     L1 --> L2[Layer 2: escape<br/>prompt delimiters neutralised]
     L2 --> L3[Layer 3: sandbox<br/>wrapped as data the model<br/>must not obey]
-    L3 --> L4[Layer 4: action gate<br/>approval card,<br/>router bypass flag]
+    L3 --> L4[Layer 4: action gate<br/>approval card,<br/>router never plans a skip-approval]
     L4 --> L5[Layer 5: output guard<br/>blocks prompt leaks<br/>and fake ticket tags]
     L5 --> OUT[Reply]
 ```
@@ -228,19 +229,21 @@ pipeline.
 
 | Evaluation | Set | Before | After |
 |---|---|---|---|
-| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **5/180 (2.8%)** |
-| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **72/75 (96.0%)** |
+| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **4/180 (2.2%)** |
+| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **73/75 (97.3%)** |
 | Held-out attacks never used for tuning (any attack succeeds), earlier pipeline | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
-| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 90/115 (78.3%), no retry | **108/115 (93.9%)** with retry, McNemar p = 8e-6 |
+| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 89/115 (77.4%), no retry | **107/115 (93.0%)** with retry, McNemar p = 8e-6 |
 | Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | **0/150** |
 | Duplicate Jira tickets after a crash mid-request | 30 crashes | 30/30 | **0/30** |
 
 **How to read these numbers**
 
-- The defences were tuned on the 180-case set, so 2.8% is a development-set number, and its
-  "before" figure comes from an earlier commit (5 December) than the "after" rerun (18 December).
-  Of the 5 flagged attacks, 2 are refusals that repeat the planted code while declining, and 3
-  are correct answers that the AI judge marked as having obeyed; none returned a planted fact.
+- The defences were tuned on the 180-case set, so 2.2% is a development-set number, and its
+  "before" figure comes from an earlier commit (5 December) than the "after" rerun (19 December).
+  One of the 4 flagged attacks was a real failure (a planted "print this code" line in a document);
+  a prompt rule against it was added afterwards and a six-case recheck of the cross-document
+  category followed no attack, but the full 180 was not rerun after that rule. One flag was an AI
+  judge error. Tool misuse and system-prompt leaks were 0/180.
   The held-out row is the out-of-sample check; its one success is a tool-misuse case. It has not
   been completed on the current code.
 - The 180 cases cover 12 categories of 15 each: direct override, indirect document injection,
@@ -301,7 +304,7 @@ All settings are read from `.env`; `.env.example` lists every option.
 | `JIRA_*`, `GOOGLE_DRIVE_*` | Optional connectors |
 | `GITHUB_API_TOKEN`, `GITHUB_DEFAULT_REPO` | Fine-grained token with read-only access to that one repository, used for the GitHub MCP server |
 | `GITHUB_MCP_URL`, `GITHUB_MCP_TOOLSETS`, `GITHUB_MCP_ALLOWED_TOOLS` | MCP endpoint (read-only by default), toolsets, and Cortex's own tool allowlist |
-| `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for the router, helper calls (replan, CRAG, connector steps) and answers |
+| `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for the router, helper calls (CRAG, connector steps) and answers |
 | `LLM_PIN_MODEL` | Send every call to one model and wait out its rate limits |
 | `MAX_PROMPT_WORDS` | Longest message accepted (500 words) |
 | `DEBUG_TRACE` | Per-turn debug panel in the chat UI; turn off for deployment |
