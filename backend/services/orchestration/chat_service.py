@@ -39,7 +39,6 @@ from backend.services.retrieval.citation_markers import (
     normalize_citation_markers,
 )
 from backend.services.retrieval.citation_verifier import (
-    remove_unsupported_citations,
     sanitize_out_of_range_citations,
     reattribute_citations,
     verify_citations,
@@ -1150,9 +1149,8 @@ class ChatService:
             verification_summary = verification.model_dump()
             if moved:
                 verification_summary["citations_moved"] = moved
-            if verification.unsupported_anchors:
-                text = remove_unsupported_citations(text, verification.unsupported_anchors)
-                verification_summary["citations_removed"] = len(verification.unsupported_anchors)
+            # Flagged markers stay in the text: the model often uses "[N]" as a noun ("as stated
+            # in [1]"), and deleting it breaks the sentence. The flags are saved and emitted below.
             if verification.total_citations_checked > 0:
                 yield await turn.emit("citation_verification", verification_summary)
             if text != text_before_check:

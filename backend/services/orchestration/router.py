@@ -228,6 +228,10 @@ def _gate_connectors(tasks: List[PlanTask], allowed: Set[str]) -> tuple[List[Pla
 # Routing
 # ==========================================
 
+# TODO: this prompt is still general-purpose. Cortex is an enterprise chatbot, so the routing
+# rules and examples below (including the multi-subject split line) must be rewritten to be
+# enterprise-specific later. Keep examples generic: never name the org's departments, uploaded
+# documents or eval cases here, or the router overfits to them.
 ROUTER_SYSTEM_PROMPT = """\
 You are Cortex's router. Read the user's latest message, with the conversation for context, and
 split it into parts. You never write the answer. Understand English, Hinglish, slang and typos.
@@ -240,6 +244,9 @@ Return `parts`, one per separate need in the message (at least one):
   Write the query from what the user asks, never by copying the last answer.
 - Same topic, same route ("what is X and how does it help us") -> ONE part. Different needs
   ("summarise X from my docs and search the web for alternatives") -> separate parts.
+- A question that asks about or compares the same thing across several distinct subjects,
+  entities or policies ("the renewal terms for X, Y and Z") -> one INTERNAL_RAG part per subject,
+  so each subject gets its own search.
 - depends_on: an earlier part's id, only when this part needs that part's result.
 - detail: true when the user asks for more depth ("explain in detail", "tell me everything about").
 - tool_action and the typed ids (issue_number, pr_number, file_path, file_name, jira_key,
@@ -277,6 +284,7 @@ Examples:
 "best laptops under 50000"                   -> EXTERNAL_WEB
 "what does recursion mean"                   -> GENERAL_KNOWLEDGE
 "the dress code and my leave balance"       -> INTERNAL_RAG + STRUCTURED_LOOKUP sql_leave_balance
+"compare the renewal terms for X, Y and Z"  -> 3 INTERNAL_RAG parts ("X renewal terms", "Y ...", "Z ...")
 "build me a React app"                       -> GENERAL_KNOWLEDGE "build me a React app"
 "find the party budget sheet in @drive"     -> DRIVE_SEARCH drive_search (drive named)
 "@github list open issues"                   -> GITHUB_SEARCH (github named)

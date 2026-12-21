@@ -118,8 +118,8 @@ def test_render_evidence_numeric_citation_map_and_evidence():
     assert evidence_chunks[1]["anchor"] == 2
 
     # Formatted response text contains numeric anchors
-    assert "[1] [HR Policy v2, Section: Sick Leave]" in response_text
-    assert "[2] [HR Policy v2, Section: Casual Leave]" in response_text
+    assert "[1] [HR Policy v2, Section: Sick Leave | HR] (Section: Sick Leave)" in response_text
+    assert "[2] [HR Policy v2, Section: Casual Leave | HR] (Section: Casual Leave)" in response_text
 
 
 def test_evidence_tokens_are_user_bound_and_opaque():

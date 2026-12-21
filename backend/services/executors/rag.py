@@ -185,20 +185,27 @@ def render(output: Any, book: EvidenceBook) -> str:
         chunk_id = getattr(chunk, "chunk_id", "")
         if book.has_chunk(chunk_id):
             continue  # another part of this turn already showed this chunk
+        payload = getattr(chunk, "payload", None) or {}
+        department = getattr(chunk, "department", "") or ""
+        version = payload.get("version")
         anchor = book.add(
             citation=chunk.citation,
             text=chunk.text,
             chunk_id=chunk_id,
             section=getattr(chunk, "section", ""),
-            department=getattr(chunk, "department", ""),
+            department=department,
             score=round(float(chunk.score), 4),
-            document_id=str((getattr(chunk, "payload", None) or {}).get("document_id") or ""),
+            document_id=str(payload.get("document_id") or ""),
         )
         section = getattr(chunk, "section", "") or ""
         # The heading path tells the model which branch of the document this
         # came from (e.g. "Leave > Contractors" vs "Leave > Employees").
         where = f" (Section: {section})" if section and not section.startswith("Page ") else ""
-        blocks.append(f"[{anchor}] [{chunk.citation}]{where}\n{chunk.text}")
+        # Version and department let the model tell the live document apart from another
+        # version that a different chunk merely mentions.
+        meta = " | ".join(p for p in (f"v{version}" if version else "", department) if p)
+        label = f"{chunk.citation} | {meta}" if meta else chunk.citation
+        blocks.append(f"[{anchor}] [{label}]{where}\n{chunk.text}")
     if output.notice:
         book.note(f"Document Search Note: {output.notice}")
     if not blocks:

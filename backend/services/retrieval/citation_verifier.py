@@ -5,8 +5,9 @@ Verifies post-synthesis that every inline citation anchor `[N]` in the assistant
 references a valid retrieved evidence chunk and is substantiated by lexical overlap plus
 numeric and named-entity grounding against chunk `N` (its text, title and section path).
 A marker that fails is first moved to another retrieved chunk that does support the claim
-(`reattribute_citations`); only when none does is it removed by `remove_unsupported_citations`.
-The sentence itself stays: the answer has already been streamed.
+(`reattribute_citations`). A marker no chunk supports is flagged in the verification summary;
+chat_service leaves it in the text, since deleting a "[N]" used as a noun breaks the sentence.
+`remove_unsupported_citations` is kept for callers that do want it gone.
 """
 
 from dataclasses import dataclass, field
@@ -225,6 +226,17 @@ def verify_citations(
         referenced_anchors: List[int] = [
             int(n.strip()) for group in matches for n in group.split(",") if n.strip().isdigit()
         ]
+        # A sentence citing several chunks ("A is 10 [1], while B is 12 [2]") is grounded by
+        # them together: no single chunk holds every number, so each anchor is also checked
+        # against the union of the chunks the sentence cites.
+        combined_chunk = None
+        cited = [chunks[a] for a in dict.fromkeys(referenced_anchors) if a in chunks]
+        if len(cited) > 1:
+            combined_chunk = {
+                "text": "\n".join(_extract_chunk_body(c) for c in cited),
+                "citation": " ".join(str(c.get("citation") or "") for c in cited),
+                "section": " ".join(str(c.get("section") or "") for c in cited),
+            }
         for anchor in referenced_anchors:
             total_checked += 1
             chunk = chunks.get(anchor)
@@ -233,6 +245,8 @@ def verify_citations(
                                     "claim": claim_clean[:160], "claim_index": claim_index})
                 continue
             ok, details = _check_claim_against_chunk(claim_clean, chunk, overlap_threshold)
+            if not ok and combined_chunk is not None:
+                ok, _ = _check_claim_against_chunk(claim_clean, combined_chunk, overlap_threshold)
             if ok:
                 supported += 1
                 continue
