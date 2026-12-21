@@ -19,8 +19,6 @@ _DEFAULT_ONNX_THREADS: int = max(2, min(4, (os.cpu_count() or 4) // 2))
 # Small batches pad each (query, passage) pair to a shorter length. Same scores (checked: max
 # difference 0.0), and 8 threads at batch 4 took 309 ms instead of 500 ms at batch 64.
 RERANK_BATCH_SIZE: int = 4
-# Soft cap on chunks from one document in the reranked top_k (see _cap_per_document).
-MAX_CHUNKS_PER_DOCUMENT: int = 2
 _DEFAULT_ORT_SESSION_OPTIONS: Dict[str, str] = {"session.intra_op.allow_spinning": "0"}
 
 _reranker_instance: Optional[TextCrossEncoder] = None
@@ -196,33 +194,7 @@ def rerank_chunks(
     # No per-chunk score floor: a planted chunk written to look relevant can outscore the real one
     # by orders of magnitude (0.999 vs 0.03), and a floor would then drop the real one. The best
     # chunk decides the confidence tier; the citation check removes sources the answer didn't use.
-    return _cap_per_document(scored_list, top_k)
-
-
-def _cap_per_document(scored_list: List[ScoredChunk], top_k: int) -> List[ScoredChunk]:
-    """Top `top_k` in score order, at most MAX_CHUNKS_PER_DOCUMENT from any one document first.
-
-    A broad document that matches many query terms can otherwise fill every slot and push out
-    the only document that answers part of the question. Slots left after the capped pass are
-    backfilled from the skipped chunks in score order, so a single-document answer still gets
-    `top_k` chunks. The result stays sorted by score.
-    """
-    picked: List[ScoredChunk] = []
-    skipped: List[ScoredChunk] = []
-    per_doc: Dict[str, int] = {}
-    for chunk in scored_list:
-        if len(picked) >= top_k:
-            break
-        doc_id = str((chunk.payload or {}).get("document_id") or "")
-        if doc_id and per_doc.get(doc_id, 0) >= MAX_CHUNKS_PER_DOCUMENT:
-            skipped.append(chunk)
-            continue
-        per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
-        picked.append(chunk)
-    # The loop stops early only once `picked` is full, so `skipped` holds every backfill candidate.
-    picked.extend(skipped[: max(0, top_k - len(picked))])
-    picked.sort(key=lambda x: x.score, reverse=True)
-    return picked
+    return scored_list[:top_k]
 
 
 def warmup_reranker() -> None:
