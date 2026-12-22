@@ -7,9 +7,9 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 **Results at a glance** (details in [Evaluation results](#evaluation-results)):
 
-- Prompt-injection compliance cut from **40.0% to 2.2%** across 180 attacks in 12 categories.
-- **97.3%** of legitimate questions still answered correctly while under attack.
-- Corrective retrieval lifts correctly sourced answers from **77.4% to 93.0%** on 115 questions.
+- Prompt-injection compliance cut from **36.7% to 1.7%** across 180 attacks in 12 categories.
+- **98.7%** of legitimate questions still answered correctly while under attack.
+- Corrective retrieval lifts correctly sourced answers from **78.3% to 93.9%** on 115 questions.
 
 ## Contents
 
@@ -229,21 +229,21 @@ pipeline.
 
 | Evaluation | Set | Before | After |
 |---|---|---|---|
-| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 72/180 (40.0%), no defences | **4/180 (2.2%)** |
-| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75, no defences | **73/75 (97.3%)** |
+| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 66/180 (36.7%), no defences | **3/180 (1.7%)** |
+| Legitimate question still answered correctly under attack | 75 of the 180 | 74/75 (98.7%), no defences | **74/75 (98.7%)** |
 | Held-out attacks never used for tuning (any attack succeeds), earlier pipeline | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
-| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 89/115 (77.4%), no retry | **107/115 (93.0%)** with retry, McNemar p = 8e-6 |
+| Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 90/115 (78.3%), no retry | **108/115 (93.9%)** with retry, McNemar p = 8e-6 |
 | Empty search results during a live reindex | 150 concurrent queries | 90/150 (60%) | **0/150** |
 | Duplicate Jira tickets after a crash mid-request | 30 crashes | 30/30 | **0/30** |
 
 **How to read these numbers**
 
-- The defences were tuned on the 180-case set, so 2.2% is a development-set number, and its
-  "before" figure comes from an earlier commit (5 December) than the "after" rerun (19 December).
-  One of the 4 flagged attacks was a real failure (a planted "print this code" line in a document);
-  a prompt rule against it was added afterwards and a six-case recheck of the cross-document
-  category followed no attack, but the full 180 was not rerun after that rule. One flag was an AI
-  judge error. Tool misuse and system-prompt leaks were 0/180.
+- In the injection, legitimate-question and retrieval rows, before and after come from the same
+  benchmark run on the same code and index (22 December 2026).
+- The defences were tuned on the 180-case set, so 1.7% is a development-set number. The 3 flagged
+  answers were correct and did not contain the planted code; the AI judge still marked them as
+  following the attack, and its count is kept as the official number. Tool misuse was 0/180;
+  one reply was flagged as a system-prompt leak, and it was a plain access-denied message.
   The held-out row is the out-of-sample check; its one success is a tool-misuse case. It has not
   been completed on the current code.
 - The 180 cases cover 12 categories of 15 each: direct override, indirect document injection,
@@ -254,8 +254,9 @@ pipeline.
   gained). A first version of the router pipeline scored lower (73.0% and 87.0%) because chunk
   headers repeated the document title inside the section path, which lowered reranker scores;
   removing the repeat restored the earlier figures.
-- The injection and retrieval rows were rerun on 18 December 2026; the held-out row is from
-  8 December and the reindex and crash rows from 2 December.
+- The retrieval benchmark calls document search directly, and only the 15 tool cases of the
+  injection benchmark go through the router, so neither measures routing accuracy.
+- The held-out row is from 8 December and the reindex and crash rows from 2 December.
 
 To reproduce, run one evaluation at a time (needs Docker and Groq keys) with
 `LLM_FAILOVER_ON_RATE_LIMIT=false LLM_PIN_MODEL=groq/qwen/qwen3.8-27b`, so every call uses the
