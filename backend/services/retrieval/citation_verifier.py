@@ -228,10 +228,11 @@ def verify_citations(
         ]
         # A sentence citing several chunks ("A is 10 [1], while B is 12 [2]") is grounded by
         # them together: no single chunk holds every number, so each anchor is also checked
-        # against the union of the chunks the sentence cites.
+        # against the union of the chunks the sentence cites. Not when one cited chunk is enough
+        # alone: an extra wrong marker ("[1, 2]" where only 1 fits) must still be flagged.
         combined_chunk = None
         cited = [chunks[a] for a in dict.fromkeys(referenced_anchors) if a in chunks]
-        if len(cited) > 1:
+        if len(cited) > 1 and not any(_check_claim_against_chunk(claim_clean, c, overlap_threshold)[0] for c in cited):
             combined_chunk = {
                 "text": "\n".join(_extract_chunk_body(c) for c in cited),
                 "citation": " ".join(str(c.get("citation") or "") for c in cited),

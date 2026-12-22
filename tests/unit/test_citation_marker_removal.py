@@ -48,6 +48,14 @@ def test_only_the_failing_anchor_in_a_group_is_dropped():
     )
 
 
+def test_sentence_needing_both_sources_keeps_both():
+    answer = (
+        "Employees get 26 weeks of paid maternity leave [1], while the daily meal allowance for "
+        "engineers in Bengaluru is Rs 2,500 [2]."
+    )
+    assert _clean(answer, [_LEAVE, _TRAVEL]) == answer
+
+
 def test_same_anchor_in_a_supported_sentence_is_kept():
     answer = (
         "Employees get 26 weeks of paid maternity leave after 80 days of service [1]. "
