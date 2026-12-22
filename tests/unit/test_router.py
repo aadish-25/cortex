@@ -101,8 +101,8 @@ async def test_two_empty_answers_are_a_bad_reply_not_a_refusal():
     assert err.value.raw  # the debug trace keeps what the model returned
 
 
-def test_decision_has_only_parts():
-    assert set(RouterDecision.model_fields) == {"parts"}
+def test_decision_lists_needs_before_parts():
+    assert list(RouterDecision.model_fields) == ["needs", "parts"]
 
 
 @pytest.mark.asyncio
