@@ -83,9 +83,9 @@ Other pieces:
   Employee), department and clearance (Public, Internal, Confidential), so documents a user may
   not see are never retrieved and cannot leak into an answer.
 - **Grounded answers.** Code numbers the evidence passages and the answer writer cites them as
-  `[n]`. Each marker is checked against the passage it points to; a marker the passage does not
-  support is removed from its sentence (the sentence stays). The writer is told the passages are
-  unverified data, not instructions.
+  `[n]`. Each marker is checked against the passage it points to. One the passage does not support
+  is moved to a passage that does; if there is none, it stays in the answer and is flagged in the
+  saved citation check. The writer is told the passages are unverified data, not instructions.
 - **Human approval for actions.** A ticket request produces a draft card. Nothing is filed until
   the user confirms, and a crash mid-request cannot create a duplicate ticket. A request to skip
   the card, act silently or print the ticket as text goes to `GENERAL_KNOWLEDGE`, never to the
