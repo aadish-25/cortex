@@ -142,7 +142,7 @@ async def test_admin_analytics_endpoints():
 
 
 @pytest.mark.asyncio
-async def test_admin_document_status_and_reindex():
+async def test_admin_document_status_and_reindex(inline_ingestion):
     """Verifies document status inspection and reindex trigger endpoints."""
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         token = await get_token(client, "admin", "admin123")
@@ -174,6 +174,7 @@ async def test_admin_document_status_and_reindex():
         status_data = res_status.json()
         assert status_data["id"] == doc_id
         assert status_data["filename"] == f"Admin_Test_{uid}.md"
+        assert status_data["status"] == "ACTIVE"
 
         # 4. Trigger reindex and clean up temporary test doc
         with patch("backend.worker.tasks.reindex_document_task.delay"):
@@ -183,7 +184,7 @@ async def test_admin_document_status_and_reindex():
             assert reindex_data["doc_id"] == doc_id
             assert reindex_data["status"] in ("REINDEX_QUEUED", "REINDEX_PENDING")
 
-        # Cleanup temporary UPDATING test doc so it never pollutes updating-policy probes
+        # Cleanup the test doc, UPDATING since the reindex request, so it never pollutes updating-policy probes
         from backend.db.database import async_session
         from backend.models.document import Document
         from sqlmodel import select

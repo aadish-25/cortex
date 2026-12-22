@@ -5,6 +5,8 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.main import app
 
+pytestmark = pytest.mark.usefixtures("inline_ingestion")
+
 
 async def get_token(client: AsyncClient, identifier: str, password: str) -> str:
     res = await client.post(

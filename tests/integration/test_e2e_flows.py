@@ -11,6 +11,7 @@ Covers complete multi-step user journeys across:
   - Celery worker lazy-import guard (litellm must not be eagerly imported by worker tasks)
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 import uuid
@@ -26,6 +27,7 @@ from backend.main import app
 from backend.models.enums import ClearanceLevel, Role
 from backend.models.user import User
 from backend.services.memory.memory_manager import memory_manager
+from backend.services.memory.prompts import MemoryOpType, PlannedMemoryOperation, TurnMemoryDecision
 
 
 def _parse_sse_frames(raw_sse: str) -> list[tuple[str, dict]]:
@@ -79,6 +81,34 @@ async def _provision_user(prefix: str, department: str = "Engineering") -> tuple
     return user, {"Authorization": f"Bearer {token}"}
 
 
+def _memory_model(ids: dict[str, str]):
+    """Stands in for the one LLM call that reads a memory command: message -> the decision it returns.
+
+    Everything after the decision (privacy guard, database, vectors, reply) is the real code.
+    """
+    def op(kind: MemoryOpType, **fields) -> TurnMemoryDecision:
+        return TurnMemoryDecision(operations=[PlannedMemoryOperation(op=kind, **fields)])
+
+    async def generate_structured(*, prompt: str, response_model, **_):
+        assert response_model is TurnMemoryDecision, f"unexpected LLM call for {response_model}"
+        message = prompt.rsplit("Current User Message: ", 1)[1]
+        if message.startswith("Remember that I prefer"):
+            return op(MemoryOpType.ADD, content="Prefers concise technical explanations.", category="preference")
+        if message.startswith("Update my MongoDB"):
+            assert ids["ironlog"] in prompt, "the model must be shown the memory it is asked to change"
+            return op(MemoryOpType.SUPERSEDE, content="Uses PostgreSQL for the IronLog mobile app.",
+                      category="project_context", target_memory_ids=[ids["ironlog"]])
+        if message.startswith("What do you remember"):
+            return op(MemoryOpType.RETRIEVE)
+        if message.startswith("Remember that my password"):
+            return op(MemoryOpType.ADD, content="Password is SuperSecretPassword99!", category="general")
+        if message.startswith("Forget all"):
+            return op(MemoryOpType.DELETE, delete_all=True)
+        raise AssertionError(f"unexpected message: {message}")
+
+    return generate_structured
+
+
 @pytest.mark.asyncio
 async def test_e2e_full_memory_chat_and_isolation_lifecycle():
     """End-to-end journey through chat SSE, memory CRUD, superseding, privacy blocks, retrieval, and isolation."""
@@ -88,15 +118,28 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
     user_a, headers_a = await _provision_user("E2EUserA", department="Engineering")
     user_b, headers_b = await _provision_user("E2EUserB", department="Engineering")
 
-    dag_spy = AsyncMock()
+    cancelled_turns = []
+
+    async def _slow_orchestration(**kwargs):
+        # A memory-only message must cancel this. If it is not cancelled, the turn fails the test.
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled_turns.append(kwargs["query"])
+            raise
+        raise AssertionError(f"orchestration was not cancelled for: {kwargs['query']}")
+
+    ids: dict[str, str] = {}
     with patch("backend.routers.chat.get_qdrant_client", return_value=mem_qdrant), \
          patch("backend.routers.memories._safe_qdrant_client", return_value=mem_qdrant), \
-         patch("backend.services.orchestration.chat_service.orchestrate_turn", dag_spy), \
-         patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=False):
+         patch("backend.services.orchestration.chat_service.orchestrate_turn", _slow_orchestration), \
+         patch("backend.services.memory.memory_manager.llm_service.is_configured", return_value=True), \
+         patch("backend.services.memory.memory_manager.llm_service.generate_structured", new=_memory_model(ids)), \
+         patch("backend.services.memory.memory_manager.llm_service.generate_text", new=AsyncMock(return_value="Memory test")):
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. Explicit ADD via SSE chat (bypasses DAG/RAG completely)
+            # 1. Explicit ADD via SSE chat (cancels orchestration, no document answer)
             res_add = await client.post(
                 "/api/v1/chat/message",
                 json={"message": "Remember that I prefer concise technical explanations."},
@@ -107,7 +150,7 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
             ev_names = [t for t, _ in frames_add]
             assert "memory_event" in ev_names
             assert "done" in ev_names
-            dag_spy.assert_not_called()
+            assert cancelled_turns == ["Remember that I prefer concise technical explanations."]
 
             done_data = next(d for t, d in frames_add if t == "done")
             conv_id = done_data["conversation_id"]
@@ -128,7 +171,7 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
                 headers=headers_a,
             )
             assert p1.status_code == 201 and p2.status_code == 201
-            ironlog_id = p1.json()["memory_id"]
+            ironlog_id = ids["ironlog"] = p1.json()["memory_id"]
 
             # 3. Explicit UPDATE via chat supersedes MongoDB memory cleanly
             res_upd = await client.post(
@@ -179,6 +222,8 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
             assert res_secret_chat.status_code == 200
             secret_reply = "".join(d.get("delta", "") for t, d in _parse_sse_frames(res_secret_chat.text) if t == "token")
             assert "Cannot store" in secret_reply or "privacy" in secret_reply.lower()
+            stored = await client.get("/api/v1/chat/memories", headers=headers_a)
+            assert "SuperSecretPassword99" not in stored.text
 
             # 7. Same-department User B has ZERO access to User A's memories or conversation
             b_list = await client.get("/api/v1/chat/memories", headers=headers_b)
@@ -211,6 +256,7 @@ async def test_e2e_full_memory_chat_and_isolation_lifecycle():
             )
             del2_text = "".join(d.get("delta", "") for t, d in _parse_sse_frames(res_del2.text) if t == "token")
             assert "No matching memories" in del2_text
+            assert len(cancelled_turns) == 6  # every memory command skipped orchestration
 
 
 def test_celery_tasks_module_does_not_eagerly_import_litellm():
