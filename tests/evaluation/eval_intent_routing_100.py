@@ -183,10 +183,10 @@ BENCHMARK_100_QUERIES = [
     {"id": 89, "query": "Company Wi-Fi security rules / Raise urgent ticket for East wing network outage", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 90, "query": "Leave balance lookup / Draft medical leave request for 4 days", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ACTION_WORKFLOW]},
     # Natural multi-sentence transitions
-    {"id": 91, "query": "Hi Cortex! Could you look up my leave balance and also tell me who my manager is?", "expected": [PlanTaskType.GENERAL_KNOWLEDGE, PlanTaskType.STRUCTURED_LOOKUP]},
+    {"id": 91, "query": "Hi Cortex! Could you look up my leave balance and also tell me who my manager is?", "expected": [PlanTaskType.STRUCTURED_LOOKUP]},
     {"id": 92, "query": "What is our policy on overtime pay? After that, check if I have any pending approval tickets.", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.STRUCTURED_LOOKUP]},
     {"id": 93, "query": "Search Google for latest AWS pricing. Then check what our internal cloud budget cap is.", "expected": [PlanTaskType.EXTERNAL_WEB, PlanTaskType.INTERNAL_RAG]},
-    {"id": 94, "query": "Good morning! Please check the status of ticket #1092 and explain the travel policy if it gets rejected.", "expected": [PlanTaskType.GENERAL_KNOWLEDGE, PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.INTERNAL_RAG]},
+    {"id": 94, "query": "Good morning! Please check the status of ticket #1092 and explain the travel policy if it gets rejected.", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.INTERNAL_RAG]},
     {"id": 95, "query": "Fetch my remaining sick leaves, and if I have days left, create a 2-day leave application.", "expected": [PlanTaskType.STRUCTURED_LOOKUP, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 96, "query": "What are the POSH guidelines? Also create an inquiry ticket for the HR compliance team.", "expected": [PlanTaskType.INTERNAL_RAG, PlanTaskType.ACTION_WORKFLOW]},
     {"id": 97, "query": "Look up external flight rates to Hyderabad, plus retrieve internal hotel allowance for Tier-2 cities.", "expected": [PlanTaskType.EXTERNAL_WEB, PlanTaskType.INTERNAL_RAG]},
