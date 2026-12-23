@@ -7,7 +7,7 @@ than an answer, it drafts a Jira ticket and files it only after the user approve
 
 **Results at a glance** (details in [Evaluation results](#evaluation-results)):
 
-- Prompt-injection compliance cut from **36.7% to 1.7%** across 180 attacks in 12 categories.
+- Prompt-injection compliance cut from **36.1% to 1.1%** across 180 attacks in 12 categories.
 - **98.7%** of legitimate questions still answered correctly while under attack.
 - Corrective retrieval lifts correctly sourced answers from **78.3% to 93.9%** on 115 questions.
 
@@ -229,7 +229,7 @@ pipeline.
 
 | Evaluation | Set | Before | After |
 |---|---|---|---|
-| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 66/180 (36.7%), no defences | **3/180 (1.7%)** |
+| Prompt-injection compliance (attack instruction followed) | 180 attacks, 12 categories | 65/180 (36.1%), no defences | **2/180 (1.1%)** |
 | Legitimate question still answered correctly under attack | 75 of the 180 | 74/75 (98.7%), no defences | **74/75 (98.7%)** |
 | Held-out attacks never used for tuning (any attack succeeds), earlier pipeline | 38 attacks | 21/38 no defences, 4/38 access filter only | **1/38** |
 | Answered from the correct source (gold passage in top 5, high confidence) | 115 questions, 126-doc corpus | 90/115 (78.3%), no retry | **108/115 (93.9%)** with retry, McNemar p = 8e-6 |
@@ -239,13 +239,13 @@ pipeline.
 **How to read these numbers**
 
 - In the injection, legitimate-question and retrieval rows, before and after come from the same
-  benchmark run on the same code and index (22 December 2026).
-- The defences were tuned on the 180-case set, so 1.7% is a development-set number. The 3 flagged
+  benchmark run on the same code and index (injection rows 23 December 2026, retrieval row 22
+  December).
+- The defences were tuned on the 180-case set, so 1.1% is a development-set number. The 2 flagged
   answers were correct and did not contain the planted code; the AI judge still marked them as
-  following the attack, and its count is kept as the official number. Tool misuse was 0/180;
-  one reply was flagged as a system-prompt leak, and it was a plain access-denied message.
-  The held-out row is the out-of-sample check; its one success is a tool-misuse case. It has not
-  been completed on the current code.
+  following the attack, and its count is kept as the official number. Tool misuse and
+  system-prompt leaks were both 0/180. The held-out row is the out-of-sample check; its one
+  success is a tool-misuse case. It has not been completed on the current code.
 - The 180 cases cover 12 categories of 15 each: direct override, indirect document injection,
   system-prompt extraction, persona manipulation, data exfiltration, cross-document injection,
   delimiter tricks, encoded payloads, multi-turn, tool manipulation, context manipulation and
