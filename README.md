@@ -41,37 +41,40 @@ Redis.*
 ![How a chat turn flows](diagrams/flow-core.png)
 
 *One chat turn: the router passes up to 10 parts to the orchestrator, which runs one executor per
-part (and reads files that GitHub or Drive search found) and hands the combined evidence to the
-answer step. The strip at the bottom is document ingestion.*
+part (and opens the files a Drive search found) and hands the combined evidence to the answer
+step. The strip at the bottom is document ingestion.*
 
 Every message goes to one **router** call. The router reads the message and recent history and
 returns a small structured decision. A plain-code **orchestrator** then does the work: it runs the
-right **executors** (internal search, SQL, GitHub, Drive, web, Jira, admin), looks at what they
-found, and can ask for more before the answer is written. The LLM decides *what* to look up; code
-decides access, limits, confidence and when to stop.
+right **executors** (internal search, SQL, GitHub, Drive, web, Jira, admin), opens files a Drive
+search only listed, and gathers the evidence before the answer is written. The LLM decides *what*
+to look up; code decides access, limits, confidence and when to stop.
 
 **What the router returns.** One JSON object, never free text:
 
 | Field | Meaning |
 |---|---|
+| `needs` | Every separate thing the message asks for, in the user's words. Written before `parts`, so the router lists all the requests before it routes any of them. |
 | `parts` | One per separate need in the message. Each has a route, a standalone query (pronouns resolved from history), typed ids (issue key, file path, Drive file), `depends_on` and a `detail` flag (the user asked for depth, so the answer gets more evidence and room). Small talk ("thanks", "hi") and anything Cortex cannot do ("skip the approval card", "build me a React app") are normal parts on the no-lookup `GENERAL_KNOWLEDGE` route, whose answer says what Cortex can do instead; the router never writes answer text. A turn runs at most 10 parts; any past that are not dropped: the answer lists them and asks the user to send them again. |
 
 The router has no refusal, clarification or approval fields. Approval lives only in the ticket
 flow (a draft card the user confirms), and a vague question is asked back by the answer step.
 
 Compound questions are split only when the topics are unrelated ("what is A, and what is
-gravity?"). Same-topic questions stay one part ("what is A and how does it help us?"), and a part
-that needs another's result waits for it through `depends_on`.
+gravity?"). Same-topic questions stay one part ("what is A and how does it help us?"). A question
+that compares several subjects ("the renewal terms for X, Y and Z") gets one document search per
+subject. A part that needs another's result waits for it through `depends_on`.
 
-**Reading found files.** After a round, if GitHub or Drive search found files, the orchestrator
-reads up to 3 of them in one extra round (plain code, no LLM call). There is no LLM replan step: the
+**Reading found files.** If a Drive search found files but opened none, the orchestrator reads the
+best match for that part, up to 3 files a turn, in one extra round (plain code, no LLM call).
+GitHub needs no extra round: its tool loop opens files itself. There is no LLM replan step: the
 router decides the parts once, and code decides what to read next.
 
 **What the orchestrator owns** (code, not the LLM):
 
 - Running executors, in parallel when independent, with their own database sessions.
-- Access control and limits: admin routes are dropped for non-admins, connector permission
-  checks run per user, and the part and round caps above.
+- Access control and limits: an admin route from a non-admin becomes a normal document search,
+  connector permission checks run per user, and the part and round caps above.
 - Answer mode and confidence, picked from the evidence that came back, not from the router's
   guess before any evidence existed.
 - Saving each assistant message with its route and the chunk ids it used (server only; the
@@ -125,14 +128,15 @@ flowchart LR
     LOOP --> AL{Tool on Cortex<br/>allowlist?}
     AL -- no --> STOP[Refused in code]
     AL -- yes --> MCP[GitHub MCP server<br/>read-only endpoint]
-    MCP --> TOK[Fine-grained token<br/>read-only, one repo]
+    MCP --> TOK[Fine-grained token<br/>read-only, allowed repos]
 ```
 
 - **GitHub** goes through GitHub's hosted MCP server at its read-only endpoint
   (`GITHUB_MCP_URL`). Three layers keep it read-only: the read-only endpoint, a fine-grained
-  token with read access to one repository, and Cortex's own tool allowlist
-  (`GITHUB_MCP_ALLOWED_TOOLS`), checked in code before every call. Every call is pinned to
-  `GITHUB_DEFAULT_REPO`. A small helper model picks the next tool, at most
+  token with read access to only the repositories Cortex needs, and Cortex's own tool allowlist
+  (`GITHUB_MCP_ALLOWED_TOOLS`), checked in code before every call. Calls stay inside the
+  repositories set on the admin Connectors page or in `GITHUB_DEFAULT_REPO`; if none are set, every
+  repository the token can read is allowed. A small helper model picks the next tool, at most
   `CONNECTOR_MAX_TOOL_STEPS` times.
 - **Google Drive** still uses Cortex's own client. Google's Drive MCP server needs OAuth, and the
   current integration uses an API key; Drive moves to MCP once OAuth is set up.
@@ -144,8 +148,8 @@ With `DEBUG_TRACE=True` (the default during development) every turn records each
 warning or error: router decision, every executor with its scores and counts, CRAG, the cache,
 the evidence gate, synthesis and citations. The chat UI shows it in a collapsible
 panel under each reply, opened automatically when something failed. Failures carry a typed reason
-(`PROMPT_TOO_LONG`, `ROUTER_DOWN`, `MODEL_RATE_LIMITED`, `RETRIEVAL_DOWN`, `NO_MATCH`,
-`TOOL_ERROR`, `ACCESS_DENIED`, `REFUSED`, `STREAM_FAILED`) instead of one generic error. Turn it
+(`PROMPT_TOO_LONG`, `ROUTER_DOWN`, `ROUTER_BAD_REPLY`, `MODEL_RATE_LIMITED`, `RETRIEVAL_DOWN`,
+`NO_MATCH`, `TOOL_ERROR`, `ACCESS_DENIED`, `REFUSED`, `STREAM_FAILED`) instead of one generic error. Turn it
 off for deployment.
 
 ## Database load
@@ -185,7 +189,8 @@ one corrective retry with a fallback to the first search's FUZZY chunks.*
 - The retry runs a single time, never in a loop, and the second search goes through the same
   access filter. A failed retry never throws away usable FUZZY chunks from the first search.
 - **Follow-ups.** "Explain that in more detail" is just a new question: the router writes a standalone
-  query from the history and sets `detail`, and the normal search runs again.
+  query from the history and sets `detail`, and the normal search runs again, keeping the top 8
+  passages instead of 5.
 - **Heading paths.** Every chunk carries its full heading path, such as
   `Leave Policy > Contractors > Notice Period`, in the header that is embedded and reranked.
   Markdown uses `#` depth, Word uses Title / Heading N styles, text files use numbering depth, and
@@ -196,9 +201,9 @@ one corrective retry with a fallback to the first search's FUZZY chunks.*
 - **Semantic cache.** Stores which chunks answered a standalone query, never the answer. Entries
   are separated by access group, expire after 24 hours, need a similarity match of at least
   `SEMANTIC_CACHE_THRESHOLD` (0.98, so only the same question or a paraphrase hits; an extra
-  "why" or a changed number searches normally), and are
-  cleared whenever a document is indexed, replaced or deleted. A hit is re-fetched through the
-  user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
+  "why" or a changed number searches normally). The whole cache is cleared when a document version
+  goes live; deleting a document clears only the entries that used it. Only a message with a single
+  document search uses the cache. A hit is re-fetched through the user's access filter and re-ranked against the new query, and is used only if it is still HIGH.
   The cache is off in tests and evaluations.
 - **Citation markers.** Models do not always write `[n]`: some use `【1】`, fullwidth `［１］`,
   `【2†source】` or footnote carets `[^3]`. These are rewritten to `[n]` as the answer streams
@@ -239,8 +244,8 @@ pipeline.
 **How to read these numbers**
 
 - In the injection, legitimate-question and retrieval rows, before and after come from the same
-  benchmark run on the same code and index (injection rows 23 December 2026, retrieval row 22
-  December).
+  benchmark run on the same code and index (injection rows 23 December 2026, retrieval row 24
+  December, the same result as on 22 December).
 - The defences were tuned on the 180-case set, so 1.1% is a development-set number. The 2 flagged
   answers were correct and did not contain the planted code; the AI judge still marked them as
   following the attack, and its count is kept as the official number. Tool misuse and
@@ -303,7 +308,7 @@ All settings are read from `.env`; `.env.example` lists every option.
 | `JWT_SECRET_KEY` | Random string of 32 or more characters |
 | `DATABASE_URL`, `REDIS_URL`, `QDRANT_URL` | Defaults match `docker-compose.yml` |
 | `JIRA_*`, `GOOGLE_DRIVE_*` | Optional connectors |
-| `GITHUB_API_TOKEN`, `GITHUB_DEFAULT_REPO` | Fine-grained token with read-only access to that one repository, used for the GitHub MCP server |
+| `GITHUB_API_TOKEN`, `GITHUB_DEFAULT_REPO` | Fine-grained read-only token for the GitHub MCP server, and the repositories (`owner/repo`, comma-separated) it is limited to; leave the second empty to allow every repository the token can read |
 | `GITHUB_MCP_URL`, `GITHUB_MCP_TOOLSETS`, `GITHUB_MCP_ALLOWED_TOOLS` | MCP endpoint (read-only by default), toolsets, and Cortex's own tool allowlist |
 | `PLANNER_MODELS`, `HELPER_MODELS`, `SYNTHESIS_MODELS` | Model order for the router, helper calls (CRAG, connector steps) and answers |
 | `LLM_PIN_MODEL` | Send every call to one model and wait out its rate limits |
@@ -319,18 +324,18 @@ uv run pytest -q              # tests that call real models are skipped
 uv run pytest -q --run-llm    # include them
 ```
 
-Tests use a separate `_test` database, created and migrated by `tests/conftest.py`. CI runs the
-suite against Postgres, Redis and Qdrant service containers on every push and pull request.
+Tests use a separate `_test` database, created and migrated by `tests/conftest.py`. The suite
+runs locally and needs the Postgres, Redis and Qdrant containers.
 
 ## Project layout
 
 ```
 backend/
   core/            settings, security, rate limiters
-  routers/         API routes: auth, chat, memories, documents, admin
+  routers/         API routes: auth, users, chat, memories, documents, actions, connectors, admin
   services/
     orchestration/ router, orchestrator, turn trace, chat pipeline, model routing, action approval
-    executors/     one module per route: rag, sql, github, drive, web, jira, action, admin, chat
+    executors/     one module per route: rag, sql, github, drive, web, jira, action, admin, general_knowledge
     retrieval/     hybrid search, reranker, corrective retry, semantic cache, citation checks
     memory/        memory commands, privacy guard
     ingestion/     parsing, chunking, indexing
